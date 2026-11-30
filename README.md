@@ -195,6 +195,7 @@ contract, and Burl asset provenance are in [effects](docs/effects.md).
 
 ```sh
 cargo run -- --workspaces
+cargo run -- --workspaces --monitor DP-1
 cargo run -- --workspace-state fixtures/workspaces.json --monitor DP-1 --snapshot artifacts/workspaces.png
 ```
 
@@ -207,8 +208,10 @@ height at the right edge, alongside Burl’s existing left bar.
 Compositor discovery matches the current Wayland display. An ambiguous match
 requires `--hyprland-instance SIGNATURE`. Snapshot requests are bounded; a lost
 connection is shown explicitly while reconnecting to the same instance. Monitor
-selection is available for headless snapshots; native placement determines its
-monitor. The workspace strip uses Burl’s tarot atlas, graded bark and branch ornaments.
+selection with `--monitor NAME` works for native bars and headless snapshots.
+A native bar binds the named Wayland output and fails if it is missing; without
+`--monitor`, the compositor chooses placement. Run one process per output to
+show independent bars. The workspace strip uses Burl’s tarot atlas, graded bark and branch ornaments.
 Occupied sockets show window counts; application-specific icons and popout
 behavior remain separate integrations. Asset provenance and QML capture recipes
 are in [woodland assets](assets/woodland/README.md).

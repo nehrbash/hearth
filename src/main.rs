@@ -103,7 +103,7 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
@@ -156,8 +156,8 @@ fn main() -> Result<()> {
         "Workspace bar cannot be combined with Weft or scene modes"
     );
     anyhow::ensure!(
-        monitor.is_none() || (workspace_mode && snapshot.is_some()),
-        "--monitor is supported only for headless workspace snapshots; native bars follow their actual output"
+        monitor.is_none() || workspace_mode,
+        "--monitor requires a workspace bar"
     );
     anyhow::ensure!(
         options.hyprland_instance.is_none() || options.workspaces,
@@ -270,5 +270,6 @@ fn main() -> Result<()> {
         options.height = 400;
         options.scene = Some(scene::demo()?);
     }
+    options.monitor = monitor;
     run(options)
 }

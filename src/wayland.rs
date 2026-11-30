@@ -14,7 +14,7 @@ use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat,
-    output::{OutputHandler, OutputState},
+    output::{OutputData, OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -59,6 +59,7 @@ pub struct SurfaceOptions {
     pub workspaces: bool,
     pub workspace_snapshot: Option<WorkspaceSnapshot>,
     pub hyprland_instance: Option<String>,
+    pub monitor: Option<String>,
     pub owner_controls: bool,
     pub view: panel::View,
     pub width: u32,
@@ -78,6 +79,7 @@ impl Default for SurfaceOptions {
             workspaces: false,
             workspace_snapshot: None,
             hyprland_instance: None,
+            monitor: None,
             owner_controls: false,
             view: panel::View::Zones,
             width: 480,
@@ -89,6 +91,54 @@ impl Default for SurfaceOptions {
             listen: None,
         }
     }
+}
+
+struct OutputProbe {
+    registry: RegistryState,
+    outputs: OutputState,
+}
+
+impl OutputHandler for OutputProbe {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ProvidesRegistryState for OutputProbe {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState];
+}
+
+delegate_output!(OutputProbe);
+delegate_registry!(OutputProbe);
+
+fn named_output(outputs: &OutputState, name: &str) -> Result<wl_output::WlOutput> {
+    // Resolve names before App exists; its queue also carries surface/GPU events.
+    let conn = Connection::connect_to_env().context("Cannot inspect Wayland outputs")?;
+    let (globals, mut queue) = registry_queue_init(&conn)?;
+    let mut probe = OutputProbe {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &queue.handle()),
+    };
+    queue.roundtrip(&mut probe)?;
+    let id = probe.outputs.outputs().find_map(|output| {
+        let info = probe.outputs.info(&output)?;
+        (info.name.as_deref() == Some(name)).then_some(info.id)
+    });
+    let id = id.with_context(|| format!("Wayland output not found: {name}"))?;
+    outputs
+        .outputs()
+        .find(|output| {
+            output
+                .data::<OutputData>()
+                .is_some_and(|data| data.with_output_info(|info| info.id == id))
+        })
+        .with_context(|| format!("Wayland output changed during startup: {name}"))
 }
 
 struct Shutdown {
@@ -163,12 +213,18 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let qh = events.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
     let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
+    let outputs = OutputState::new(&globals, &qh);
+    let target = options
+        .monitor
+        .as_deref()
+        .map(|name| named_output(&outputs, name))
+        .transpose()?;
     let layer = shell.create_layer_surface(
         &qh,
         compositor.create_surface(&qh),
         Layer::Top,
         Some("hearth"),
-        None,
+        target.as_ref(),
     );
     if workspace_mode {
         layer.set_size(options.width, 0);
@@ -277,7 +333,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         listener,
         configured: false,
         registry: RegistryState::new(&globals),
-        outputs: OutputState::new(&globals, &qh),
+        outputs,
         frames: 0,
         limit: options.frames,
         exit: false,
