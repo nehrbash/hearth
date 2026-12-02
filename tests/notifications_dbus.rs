@@ -284,7 +284,8 @@ fn replacing_timer_cancels_original_expiry_and_raw_images_are_copied() -> Result
     let server = Server::start(f.config())?;
     let c = f.connection()?;
     let p = proxy(&c)?;
-    let id = notify(&p, 0, "original", vec![], HashMap::new(), 30)?;
+    // The replacement must survive a D-Bus round trip before the original expires.
+    let id = notify(&p, 0, "original", vec![], HashMap::new(), 1000)?;
     let image = Value::from((1i32, 1i32, 3i32, false, 8i32, 3i32, vec![10u8, 20, 30]));
     notify(
         &p,
@@ -294,7 +295,7 @@ fn replacing_timer_cancels_original_expiry_and_raw_images_are_copied() -> Result
         HashMap::from([("image-data", image)]),
         0,
     )?;
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(1100));
     let state = server.snapshot()?;
     assert_eq!(state.active.len(), 1);
     assert_eq!(
