@@ -34,4 +34,5 @@ wgpu = { version = "28", default-features = false, features = ["std", "vulkan", 
 unwrap_used = "deny"
 
 [profile.dev]
-debug = 1
+debug = "line-tables-only"
+incremental = false
