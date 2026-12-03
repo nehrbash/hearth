@@ -1,5 +1,6 @@
 use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
+    image_data,
     scene::{Bounds, ImageAsset, Node, Scene},
     text::Label,
 };
@@ -16,28 +17,62 @@ enum Kind {
     Group,
     Image,
 }
+/// `rgba` is raw pixels from Scheme; `png` is base64 PNG from a stage image zone.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 struct ImageDefinition {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    #[serde(default)]
+    rgba: Option<Vec<u8>>,
+    #[serde(default)]
+    png: Option<String>,
+}
+enum ImageSource<'a> {
+    Rgba(&'a [u8]),
+    Png(&'a str),
 }
 impl ImageDefinition {
+    fn source(&self) -> Result<ImageSource<'_>> {
+        match (&self.rgba, &self.png) {
+            (Some(rgba), None) => Ok(ImageSource::Rgba(rgba)),
+            (None, Some(png)) => Ok(ImageSource::Png(png)),
+            _ => anyhow::bail!("image needs exactly one of rgba or png"),
+        }
+    }
+    /// Checks dimensions and encoded size without decoding; returns decoded RGBA bytes.
     fn validate(&self) -> Result<usize> {
+        let side = match self.source()? {
+            ImageSource::Rgba(_) => 256,
+            ImageSource::Png(png) => {
+                ensure!(
+                    png.len() <= image_data::MAX_PNG_BASE64,
+                    "PNG base64 is {} characters; limit is {}",
+                    png.len(),
+                    image_data::MAX_PNG_BASE64
+                );
+                image_data::MAX_PNG_SIDE
+            }
+        };
         ensure!(
-            (1..=256).contains(&self.width) && (1..=256).contains(&self.height),
-            "Image dimensions must be 1..256"
+            (1..=side).contains(&self.width) && (1..=side).contains(&self.height),
+            "Image dimensions must be 1..{side}"
         );
-        let bytes = self
-            .width
-            .checked_mul(self.height)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow::anyhow!("Image size overflow"))? as usize;
-        ensure!(
-            self.rgba.len() == bytes,
-            "Image RGBA byte length does not match dimensions"
-        );
+        let bytes = self.width as usize * self.height as usize * 4;
+        if let ImageSource::Rgba(rgba) = self.source()? {
+            ensure!(
+                rgba.len() == bytes,
+                "Image RGBA byte length does not match dimensions"
+            );
+        }
         Ok(bytes)
+    }
+    fn asset(&self) -> Result<ImageAsset> {
+        match self.source()? {
+            ImageSource::Rgba(rgba) => {
+                ImageAsset::from_rgba(self.width, self.height, rgba.to_vec())
+            }
+            ImageSource::Png(png) => image_data::decode_cached(png, self.width, self.height),
+        }
     }
 }
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -108,30 +143,43 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
         .map(serde_json::from_value)
         .collect::<std::result::Result<_, _>>()?;
     let mut keys = HashMap::new();
-    let mut image_bytes = 0usize;
+    let (mut rgba_bytes, mut png_bytes) = (0usize, 0usize);
     let mut unique_images = HashSet::new();
     for (index, node) in nodes.iter().enumerate() {
         if node.kind == Kind::Image {
+            let keyed =
+                |error: anyhow::Error| anyhow::anyhow!("image node {}: {error:#}", node.key);
             let image = node
                 .image
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Image node requires image data"))?;
-            unique_images.insert(image);
+                .ok_or_else(|| anyhow::anyhow!("image node {} requires image data", node.key))?;
+            let bytes = image.validate().map_err(keyed)?;
+            ensure!(
+                node.bounds[2] > 0.0 && node.bounds[3] > 0.0,
+                "image node {}: display bounds must be positive",
+                node.key
+            );
+            let first = unique_images.insert(image);
             ensure!(
                 unique_images.len() <= 128,
                 "Interactive scene exceeds 128 unique images"
             );
-            image_bytes = image_bytes
-                .checked_add(image.validate()?)
-                .ok_or_else(|| anyhow::anyhow!("Image budget overflow"))?;
-            ensure!(
-                image_bytes <= 1024 * 1024,
-                "Interactive images exceed 1 MiB decoded budget"
-            );
-            ensure!(
-                node.bounds[2] > 0.0 && node.bounds[3] > 0.0,
-                "Image display bounds must be positive"
-            );
+            // Raw RGBA and PNG zones have separate budgets: the PNG one matches the host's.
+            if image.png.is_none() {
+                rgba_bytes += bytes;
+                ensure!(
+                    rgba_bytes <= 1024 * 1024,
+                    "Interactive images exceed 1 MiB decoded budget"
+                );
+            } else if first {
+                png_bytes += bytes;
+                ensure!(
+                    png_bytes <= image_data::MAX_PNG_SCENE_RGBA,
+                    "image node {}: PNG images exceed the {} byte decoded scene budget",
+                    node.key,
+                    image_data::MAX_PNG_SCENE_RGBA
+                );
+            }
         } else {
             ensure!(
                 values[index].get("image").is_none(),
@@ -188,6 +236,14 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                     && style.offset.as_ref().is_none_or(|offset| bounded(offset)),
                 "Invalid state style"
             );
+        }
+    }
+    // Budgets are settled before any decode; decoding here makes a channel ack mean "decoded".
+    for node in &nodes {
+        if let Some(image) = node.image.as_ref().filter(|i| i.png.is_some()) {
+            image
+                .asset()
+                .map_err(|error| anyhow::anyhow!("image node {}: {error:#}", node.key))?;
         }
     }
     for node in &nodes {
@@ -346,7 +402,9 @@ impl InteractiveScene {
                     let image = if let Some(old) = previous_images.get(data) {
                         (*old).clone()
                     } else {
-                        ImageAsset::from_rgba(data.width, data.height, data.rgba.clone())?
+                        data.asset().map_err(|error| {
+                            anyhow::anyhow!("image node {}: {error:#}", definition.key)
+                        })?
                     };
                     images.insert(data.clone(), image.clone());
                     Some(image)
@@ -656,6 +714,49 @@ impl InteractiveScene {
 
 #[cfg(test)]
 mod tests {
+    use crate::image_data::{base64_encode, decode_count};
+
+    fn png_node(key: &str, side: u32, shade: u8) -> Value {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, side, side);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let data = vec![shade; (side * side * 3) as usize];
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&data))
+            .expect("encode");
+        serde_json::json!({"key":key,"kind":"image","bounds":[0,0,8,8],
+            "image":{"width":side,"height":side,"png":base64_encode(&png)}})
+    }
+
+    // The only lib test that decodes through the shared cache, so its counter is exact.
+    #[test]
+    fn png_nodes_decode_once_across_ack_apply_and_patches() -> Result<()> {
+        let before = decode_count();
+        let mut nodes = vec![
+            serde_json::json!({"key":"bg","kind":"rect","bounds":[0,0,8,8]}),
+            png_node("photo", 3, 7),
+            png_node("again", 3, 7),
+        ];
+        let mut scene = InteractiveScene::new();
+        validate_nodes(&nodes)?;
+        scene.apply(&nodes)?;
+        nodes[0]["color"] = serde_json::json!([0.5, 0.5, 0.5, 1]);
+        validate_nodes(&nodes)?;
+        scene.apply(&nodes)?;
+        assert_eq!(decode_count() - before, 1);
+        let full: Vec<Value> = (0..3)
+            .map(|i| png_node(&format!("f{i}"), 1024, i))
+            .collect();
+        validate_nodes(&full[..2])?;
+        let decoded = decode_count();
+        let refused = validate_nodes(&full).expect_err("over 8 MiB");
+        assert!(format!("{refused:#}").starts_with("image node f2:"));
+        assert_eq!(decode_count(), decoded, "budget refusal precedes decoding");
+        Ok(())
+    }
+
     use super::*;
     use serde_json::json;
     fn button() -> Vec<Value> {

@@ -37,6 +37,7 @@ pub mod audio;
 pub mod audio_pipewire;
 
 pub mod icons;
+pub mod image_data;
 pub mod notification_fullscreen;
 pub mod notification_images;
 pub mod pam;

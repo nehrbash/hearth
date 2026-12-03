@@ -94,3 +94,33 @@ fn image_pixels_preserve_alpha_group_offsets_and_painter_order() -> Result<()> {
     snapshot("image", &pixels)?;
     Ok(())
 }
+
+#[test]
+fn png_image_nodes_render_the_same_pixels_as_raw_rgba() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let rgba = [
+        255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0,
+    ];
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 2, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&rgba)?;
+    let frame = |image: Value| -> Result<Vec<u8>> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0.04,0.06,0.1,1]}),
+            json!({"key":"icon","kind":"image","bounds":[40,64,96,96],"image":image.clone()}),
+            json!({"key":"half","kind":"image","bounds":[220,64,96,96],"image":image,"color":[1,1,1,0.5]}),
+        ])?;
+        pixels(&gpu, &scene)
+    };
+    let raw = frame(json!({"width":2,"height":2,"rgba":rgba}))?;
+    let encoded =
+        frame(json!({"width":2,"height":2,"png":hearth::image_data::base64_encode(&png)}))?;
+    assert!(
+        raw == encoded,
+        "PNG and raw RGBA nodes must render identically"
+    );
+    Ok(())
+}

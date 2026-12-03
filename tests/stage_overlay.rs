@@ -1,9 +1,11 @@
 use anyhow::Result;
 use hearth::{
     channels::{ChannelListener, ChannelsSnapshot},
+    gpu::Gpu,
+    image_data::{MAX_CROP_PNG, base64_decode, base64_encode, decode_png_rgba},
     interactive::{InteractiveScene, PointerKind},
     render,
-    stage_overlay::snapshot_nodes,
+    stage_overlay::{Command, CropRequest, crop_report, snapshot_nodes},
 };
 use serde_json::{Value, json};
 use std::{
@@ -286,5 +288,146 @@ fn offline_snapshot_renders_nonblank_png_at_scale() -> Result<()> {
         "existing screenshot is replaced"
     );
     assert!(snapshot_nodes(&form(), (0, 240), 1, &path).is_err());
+    Ok(())
+}
+
+#[test]
+fn inspect_crops_parse_bounded_rectangles_and_require_inline() -> Result<()> {
+    let crop = |zone: &str, rect: Value| json!({"zone":zone,"rect":rect});
+    let parse = |crops: Value, inline: bool| {
+        Command::parse(&json!({"command":"inspect","inline":inline,"crops":crops}))
+    };
+    assert_eq!(
+        parse(json!([crop("photo", json!([10, 20, 300, 200]))]), true)?,
+        Command::Inspect {
+            png: None,
+            inline: true,
+            crops: vec![CropRequest {
+                zone: "photo".into(),
+                rect: [10.0, 20.0, 300.0, 200.0]
+            }]
+        }
+    );
+    assert!(parse(json!([crop("photo", json!([0, 0, 1, 1]))]), false).is_err());
+    assert!(parse(json!(vec![crop("z", json!([0, 0, 1, 1])); 5]), true).is_err());
+    for bad in [
+        crop("", json!([0, 0, 1, 1])),
+        crop("a b", json!([0, 0, 1, 1])),
+        crop("z", json!([0, 0, 0, 1])),
+        crop("z", json!([-1, 0, 1, 1])),
+        crop("z", json!([0, 0, 1])),
+        crop("z", json!([0, 0, 1, 99999])),
+        crop("z", json!(["0", 0, 1, 1])),
+    ] {
+        assert!(parse(json!([bad.clone()]), true).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+#[test]
+fn photographic_zone_crops_come_from_rendered_pixels_within_budget() -> Result<()> {
+    let photo = fs::read("fixtures/image-egret-320x213.png")?;
+    let source = decode_png_rgba(&photo, 320, 213)?;
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let (logical, zone) = ((1280u32, 720u32), [40.0f32, 60.0, 960.0, 639.0]);
+    let nodes = vec![
+        json!({"key":"bg","kind":"rect","bounds":[0,0,1280,720],"color":[0.02,0.03,0.06,1]}),
+        json!({"key":"photo","kind":"image","bounds":zone,
+            "image":{"width":320,"height":213,"png":base64_encode(&photo)}}),
+    ];
+    let frame = json!({"channel":"stage","epoch":3,"seq":9});
+    for scale in [1u32, 2] {
+        let mut scene = InteractiveScene::new();
+        scene.set_scale(scale);
+        scene.apply(&nodes)?;
+        let (width, height) = (logical.0 * scale, logical.1 * scale);
+        let pixels = render::offscreen(&gpu, &scene.scene()?, width, height)?;
+        let crops = crop_report(
+            &pixels,
+            logical,
+            scale,
+            &[
+                CropRequest {
+                    zone: "photo".into(),
+                    rect: zone,
+                },
+                CropRequest {
+                    zone: "corner".into(),
+                    rect: [1200.0, 680.0, 500.0, 500.0],
+                },
+                CropRequest {
+                    zone: "whole".into(),
+                    rect: [0.0, 0.0, 1280.0, 720.0],
+                },
+                CropRequest {
+                    zone: "away".into(),
+                    rect: [2000.0, 0.0, 10.0, 10.0],
+                },
+            ],
+            &frame,
+        );
+        let mut total = 0;
+        for crop in &crops[..3] {
+            let png = base64_decode(crop["png_base64"].as_str().unwrap_or_default())?;
+            assert!(png.len() <= MAX_CROP_PNG, "{} bytes", png.len());
+            assert_eq!(crop["bytes"].as_u64(), Some(png.len() as u64));
+            total += png.len();
+            let (w, h) = (
+                crop["width"].as_u64().unwrap_or(0) as u32,
+                crop["height"].as_u64().unwrap_or(0) as u32,
+            );
+            decode_png_rgba(&png, w, h)?;
+            assert_eq!(crop["frame"], frame);
+            assert!(
+                crop["source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("not a compositor capture"))
+            );
+        }
+        assert!(total <= 4 * MAX_CROP_PNG);
+        let photo_crop = &crops[0];
+        let divisor = photo_crop["divisor"].as_u64().unwrap_or(0) as u32;
+        assert_eq!(
+            photo_crop["physical_rect"],
+            json!([40 * scale, 60 * scale, 960 * scale, 639 * scale])
+        );
+        assert_eq!(
+            photo_crop["width"].as_u64(),
+            Some(u64::from((960 * scale).div_ceil(divisor)))
+        );
+        assert_eq!(photo_crop["clipped"], false);
+        // The crop shows the photograph, not the background: its mean colour matches the source.
+        let png = base64_decode(photo_crop["png_base64"].as_str().unwrap_or_default())?;
+        let (w, h) = (
+            photo_crop["width"].as_u64().unwrap_or(0) as u32,
+            photo_crop["height"].as_u64().unwrap_or(0) as u32,
+        );
+        let mean = |rgba: &[u8]| -> [f64; 3] {
+            let n = (rgba.len() / 4) as f64;
+            [0, 1, 2].map(|c| {
+                rgba.iter()
+                    .skip(c)
+                    .step_by(4)
+                    .map(|&v| f64::from(v))
+                    .sum::<f64>()
+                    / n
+            })
+        };
+        let (shown, original) = (mean(&decode_png_rgba(&png, w, h)?), mean(&source));
+        for c in 0..3 {
+            assert!(
+                (shown[c] - original[c]).abs() < 6.0,
+                "{shown:?} vs {original:?}"
+            );
+        }
+        assert_eq!(crops[1]["clipped"], true);
+        assert_eq!(crops[1]["rect"], json!([1200.0, 680.0, 80.0, 40.0]));
+        assert!(
+            crops[3]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("outside"))
+        );
+        assert!(crops[3].get("png_base64").is_none());
+    }
     Ok(())
 }

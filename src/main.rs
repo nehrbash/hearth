@@ -21,12 +21,17 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let (mut size, mut scale) = ((1920, 1080), 1);
     let mut positional = Vec::new();
     let mut inline = false;
+    let mut crops = None::<Value>;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket = Some(args.next().context("--socket requires a path")?.into()),
             "--output" => output = Some(args.next().context("--output requires a name")?),
             "--png" => png = Some(args.next().context("--png requires an absolute path")?),
             "--inline" => inline = true,
+            "--crops" => {
+                let text = args.next().context("--crops requires a JSON array")?;
+                crops = Some(serde_json::from_str(&text).context("--crops must be JSON")?);
+            }
             "--scale" => scale = args.next().context("--scale requires 1..4")?.parse()?,
             "--size" => {
                 let value = args.next().context("--size requires WIDTHxHEIGHT")?;
@@ -63,6 +68,9 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     if inline {
         message["inline"] = json!(true);
     }
+    if let Some(crops) = crops {
+        message["crops"] = crops;
+    }
     let socket = match socket {
         Some(socket) => socket,
         None => default_control_socket()?,
@@ -73,7 +81,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socket PATH] [--output NAME] [--png PATH] [--inline]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socket PATH] [--output NAME] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();

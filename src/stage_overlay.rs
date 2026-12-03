@@ -55,6 +55,7 @@ use crate::{
     animation::Seconds,
     channels::{ChannelListener, ChannelSnapshot},
     gpu::Gpu,
+    image_data,
     interactive::{InputEvent, InteractiveScene, PointerKind},
     render::{self, Renderer},
     wayland::Shutdown,
@@ -64,6 +65,9 @@ const MAX_REQUEST: usize = 4096;
 const MAX_ERRORS: usize = 32;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INLINE_PNG: usize = 512 * 1024;
+/// Base64 across the full screenshot and every crop; keeps an inspect reply under `MAX_REPLY`.
+const MAX_INLINE_TOTAL: usize = 896 * 1024;
+const MAX_REPLY: usize = 1024 * 1024;
 const NOMINAL_SIZE: (u32, u32) = (1920, 1080);
 
 #[derive(Clone, Debug)]
@@ -124,13 +128,21 @@ pub fn prepare_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    Show { output: Option<String> },
+    Show {
+        output: Option<String>,
+    },
     Hide,
-    Toggle { output: Option<String> },
+    Toggle {
+        output: Option<String>,
+    },
     Status,
-    Inspect { png: Option<PathBuf>, inline: bool },
+    Inspect {
+        png: Option<PathBuf>,
+        inline: bool,
+        crops: Vec<CropRequest>,
+    },
 }
 
 impl Command {
@@ -158,22 +170,131 @@ impl Command {
                 match name {
                     "hide" => Ok(Self::Hide),
                     "status" => Ok(Self::Status),
-                    _ => Ok(Self::Inspect {
-                        inline: value
+                    _ => {
+                        let inline = value
                             .get("inline")
                             .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        png: match value.get("png") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::String(path)) => Some(validate_png_path(path)?),
-                            Some(_) => bail!("png must be a path string"),
-                        },
-                    }),
+                            .unwrap_or(false);
+                        let crops = CropRequest::parse_all(value.get("crops"))?;
+                        ensure!(inline || crops.is_empty(), "crops require inline");
+                        Ok(Self::Inspect {
+                            inline,
+                            crops,
+                            png: match value.get("png") {
+                                None | Some(Value::Null) => None,
+                                Some(Value::String(path)) => Some(validate_png_path(path)?),
+                                Some(_) => bail!("png must be a path string"),
+                            },
+                        })
+                    }
                 }
             }
             other => bail!("Unknown command: {other}"),
         }
     }
+}
+
+/// One logical rectangle of the rendered frame to return as its own bounded PNG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CropRequest {
+    pub zone: String,
+    pub rect: [f32; 4],
+}
+
+pub const MAX_CROPS: usize = 4;
+
+impl CropRequest {
+    fn parse_all(value: Option<&Value>) -> Result<Vec<Self>> {
+        let Some(value) = value.filter(|v| !v.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let crops = value.as_array().context("crops must be an array")?;
+        ensure!(crops.len() <= MAX_CROPS, "at most {MAX_CROPS} crops");
+        crops
+            .iter()
+            .map(|crop| {
+                let zone = crop
+                    .get("zone")
+                    .and_then(Value::as_str)
+                    .filter(|z| {
+                        (1..=128).contains(&z.len())
+                            && z.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+                    })
+                    .context("crop zone must be 1..128 letters, digits or -_.:/")?;
+                let rect: Vec<f32> = crop
+                    .get("rect")
+                    .and_then(Value::as_array)
+                    .filter(|r| r.len() == 4)
+                    .context("crop rect must be [x, y, width, height]")?
+                    .iter()
+                    .map(|n| n.as_f64().map(|n| n as f32))
+                    .collect::<Option<_>>()
+                    .context("crop rect must hold numbers")?;
+                ensure!(
+                    rect.iter()
+                        .all(|n| n.is_finite() && (0.0..=16384.0).contains(n))
+                        && rect[2] > 0.0
+                        && rect[3] > 0.0,
+                    "crop rect must be non-negative with positive size, at most 16384"
+                );
+                Ok(Self {
+                    zone: zone.to_owned(),
+                    rect: [rect[0], rect[1], rect[2], rect[3]],
+                })
+            })
+            .collect()
+    }
+}
+
+/// Crops of one rendered frame. `pixels` is the physical-pixel RGBA frame of a
+/// `logical` viewport at `scale`; `frame` names the channel state it shows.
+pub fn crop_report(
+    pixels: &[u8],
+    logical: (u32, u32),
+    scale: u32,
+    crops: &[CropRequest],
+    frame: &Value,
+) -> Vec<Value> {
+    let (width, height) = (logical.0 * scale, logical.1 * scale);
+    crops
+        .iter()
+        .map(|crop| {
+            let [x, y, w, h] = crop.rect;
+            let (x1, y1) = ((x + w).min(logical.0 as f32), (y + h).min(logical.1 as f32));
+            if x >= x1 || y >= y1 {
+                return json!({"zone":crop.zone,"rect":crop.rect,
+                    "error":format!("rect lies outside the {}x{} logical viewport", logical.0, logical.1)});
+            }
+            let s = scale as f32;
+            let physical = [
+                (x * s).floor() as u32,
+                (y * s).floor() as u32,
+                ((x1 * s).ceil() as u32).min(width),
+                ((y1 * s).ceil() as u32).min(height),
+            ];
+            let rect = [physical[0], physical[1], physical[2] - physical[0], physical[3] - physical[1]];
+            match image_data::crop_png(pixels, (width, height), rect) {
+                Ok(c) => json!({
+                    "zone": crop.zone,
+                    "png_base64": image_data::base64_encode(&c.png),
+                    "bytes": c.png.len(),
+                    "width": c.width,
+                    "height": c.height,
+                    "divisor": c.divisor,
+                    "rect": [x, y, x1 - x, y1 - y],
+                    "physical_rect": rect,
+                    "clipped": x1 < x + w || y1 < y + h,
+                    "frame": frame,
+                    "source": format!(
+                        "offscreen render of the retained scene, cropped to physical {rect:?} at scale {scale} and box-downscaled 1/{}; not a compositor capture",
+                        c.divisor
+                    ),
+                }),
+                Err(error) => json!({"zone":crop.zone,"rect":crop.rect,"error":format!("{error:#}")}),
+            }
+        })
+        .collect()
 }
 
 /// Screenshot paths come only from the private control socket, never from the stage server.
@@ -198,25 +319,6 @@ fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(pixels)?;
     Ok(bytes)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 fn write_png_private(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
@@ -412,7 +514,13 @@ fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
             .recv_timeout(REPLY_TIMEOUT)
             .map_err(|_| anyhow::anyhow!("Overlay did not answer within 10 seconds"))
     })();
-    let reply = reply.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+    let mut reply = reply
+        .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}))
+        .to_string();
+    if reply.len() >= MAX_REPLY {
+        reply = json!({"ok":false,"error":format!("reply of {} bytes exceeds {MAX_REPLY}", reply.len())})
+            .to_string();
+    }
     let _ = writeln!(client, "{reply}");
 }
 
@@ -425,7 +533,7 @@ pub fn request(socket: &Path, command: &Value) -> Result<Value> {
     writeln!(stream, "{command}")?;
     let mut line = String::new();
     BufReader::new(stream)
-        .take(1024 * 1024)
+        .take(MAX_REPLY as u64)
         .read_line(&mut line)?;
     ensure!(!line.is_empty(), "Overlay closed the connection");
     Ok(serde_json::from_str(&line)?)
@@ -983,12 +1091,22 @@ impl Stage {
         })
     }
 
-    fn inspect(&mut self, png: Option<&Path>, inline: bool) -> Result<Value> {
+    fn inspect(
+        &mut self,
+        png: Option<&Path>,
+        inline: bool,
+        crops: &[CropRequest],
+    ) -> Result<Value> {
         let mut report = self.status();
         let (width, height) = self.logical_size();
         let (pixel_width, pixel_height) = (width * self.scale, height * self.scale);
         let scene = self.interactive.scene()?;
         let pixels = render::offscreen(&self.gpu, &scene, pixel_width, pixel_height)?;
+        let frame: Value = self
+            .channel_state
+            .as_ref()
+            .map(|s| Rendered::of(s).json())
+            .into();
         let mut screenshot = json!({
             "source": "offscreen render of the retained scene at overlay size; not a compositor capture",
             "on_screen": self.is_visible(),
@@ -996,6 +1114,8 @@ impl Stage {
             "height": pixel_height,
             "nonblank_pixels": nonblank_pixels(&pixels),
             "path": null,
+            "frame": frame,
+            "presented": self.presented.as_ref().map(Rendered::json),
         });
         screenshot["logical_size"] = json!([width, height]);
         screenshot["size_semantics"] =
@@ -1005,14 +1125,29 @@ impl Stage {
             screenshot["path"] = json!(path);
         }
         if inline {
+            let crops = crop_report(&pixels, (width, height), self.scale, crops, &frame);
+            let crop_chars: usize = crops
+                .iter()
+                .filter_map(|c| c["png_base64"].as_str())
+                .map(str::len)
+                .sum();
             let bytes = encode_png(pixel_width, pixel_height, &pixels)?;
-            if bytes.len() <= MAX_INLINE_PNG {
-                screenshot["png_base64"] = json!(base64(&bytes));
-            } else {
+            let full_chars = bytes.len().div_ceil(3) * 4;
+            if bytes.len() > MAX_INLINE_PNG {
                 screenshot["png_omitted"] = json!(format!(
                     "PNG is {} bytes; inline limit is {MAX_INLINE_PNG}",
                     bytes.len()
                 ));
+            } else if crop_chars + full_chars > MAX_INLINE_TOTAL {
+                screenshot["png_omitted"] = json!(format!(
+                    "full PNG ({} bytes) would push inline images past {MAX_INLINE_TOTAL} characters; crops take priority",
+                    bytes.len()
+                ));
+            } else {
+                screenshot["png_base64"] = json!(image_data::base64_encode(&bytes));
+            }
+            if !crops.is_empty() {
+                screenshot["crops"] = json!(crops);
             }
         }
         report["rendered"] = self
@@ -1046,7 +1181,9 @@ impl Stage {
                     Ok(Some(self.status()))
                 }
                 Command::Status => Ok(Some(self.status())),
-                Command::Inspect { png, inline } => self.inspect(png.as_deref(), inline).map(Some),
+                Command::Inspect { png, inline, crops } => {
+                    self.inspect(png.as_deref(), inline, &crops).map(Some)
+                }
             };
             match result {
                 Ok(Some(value)) => {
@@ -1764,21 +1901,6 @@ mod tests {
         assert_eq!(viewport_size(None, None, nominal), nominal);
         assert_eq!(viewport_size(Some(real), None, nominal), real);
         assert_eq!(viewport_size(None, Some(real), nominal), real);
-    }
-
-    #[test]
-    fn base64_matches_rfc4648_vectors() {
-        for (input, expected) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(input.as_bytes()), expected);
-        }
     }
 
     #[test]

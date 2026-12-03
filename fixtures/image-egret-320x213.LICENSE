@@ -1,0 +1,21 @@
+image-egret-320x213.png
+
+Source: NASA Image and Video Library, nasa_id KSC-20190925-PH-GEB01_0013
+  https://images.nasa.gov/details/KSC-20190925-PH-GEB01_0013
+  https://images-assets.nasa.gov/image/KSC-20190925-PH-GEB01_0013/KSC-20190925-PH-GEB01_0013~small.jpg
+  (640x426 JPEG, sha256 5120e22b7bd29b64c237a0da7493642318aceddf94c9d1dae677a9211dacd2e8, fetched 2026-12-03)
+Title: Creative Photography - Wildlife - Birds
+Description: A Great Egret catches a small fish in a waterway at NASA's Kennedy Space Center in Florida.
+Credit: NASA/Glenn Benson
+Rights: "For copyright and restrictions refer to http://www.nasa.gov/multimedia/guidelines/index.html"
+  NASA material is generally not subject to U.S. copyright (17 U.S.C. 105). Use must
+  not imply NASA endorsement; credit NASA as the source.
+
+Derivative: resized to 320x213 RGB, metadata stripped, PNG level 9 (ImageMagick):
+  convert photo.jpg -strip -resize 320x -define png:color-type=2 -define png:compression-level=9 out.png
+  80577 bytes, sha256 ad5425469b1bf17df14c236c0fd708bac77778d1cb374a12e8cadc13d3a180e0
+
+image-plain-16x11.png and image-adam7-16x11.png are further 16x11 RGB reductions of
+image-egret-320x213.png (same source and credit), stored non-interlaced and Adam7-interlaced:
+  convert image-egret-320x213.png -resize 16x11! -define png:color-type=2 image-plain-16x11.png
+  convert image-plain-16x11.png -interlace PNG -define png:color-type=2 image-adam7-16x11.png
