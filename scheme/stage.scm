@@ -1,5 +1,6 @@
 (define-module (stage)
   #:use-module (ui)
+  #:use-module (conversation)
   #:use-module (json)
   #:use-module (ice-9 match)
   #:use-module (rnrs bytevectors)
@@ -7,7 +8,7 @@
   #:use-module (srfi srfi-9)
   #:export (stage-protocol stage-kinds stage-kind-status stage-renderable-kinds
             stage-validate-snapshot make-stage stage-snapshot stage-generation stage-revision
-            stage-connection stage-session stage-ui stage-ui-set! stage-bridge-state stage-notice stage-notice-set!
+            stage-connection stage-session stage-ui stage-ui-set! stage-bridge-state stage-notice stage-notice-set! stage-conversation stage-conversations stage-conversation-command!
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
             stage-zone stage-driver-label stage-ports stage-kind-info
@@ -180,7 +181,7 @@
   s)
 
 (define-record-type <stage>
-  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight)
+  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight conversation)
   stage?
   (snapshot stage-snapshot set-stage-snapshot!)
   (connection stage-connection set-stage-connection!)
@@ -192,8 +193,10 @@
   (viewport stage-viewport set-stage-viewport-field!)
   (next-id stage-next-id set-stage-next-id!)
   (outbox stage-outbox set-stage-outbox!)
-  (inflight stage-inflight set-stage-inflight!))
-(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f))
+  (inflight stage-inflight set-stage-inflight!)
+  (conversation stage-conversations))
+(define (stage-conversation st) (conversations-current (stage-conversations st)))
+(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f (make-conversations)))
 (define (stage-ui-set! st ui) (set-stage-ui! st ui))
 (define (stage-notice-set! st text) (set-stage-notice! st text))
 (define (stage-set-viewport! st width height)
@@ -400,6 +403,7 @@
   (set-stage-notice! st "Bridge connected; waiting for a fresh baseline"))
 
 (define (stage-disconnected! st reason)
+  (for-each (lambda (c) (conversation-disconnected! c reason)) (conversations-all (stage-conversations st)))
   (set-stage-bridge! st 'disconnected) (set-stage-pending! st '()) (set-stage-outbox! st '())
   (set-stage-inflight! st #f) (set-stage-connection! st #f)
   (ui-put! st 'decision #f) (ui-put! st 'taken-epoch #f) (ui-put! st 'layout-pending #f)
@@ -425,6 +429,10 @@
 (define (stage-request! st method params)
   (need (member method baseline-methods) "Not a baseline method")
   (enqueue! st method params #f))
+(define* (stage-conversation-command! st command #:optional (conversation (stage-conversation st)))
+  (when command
+    (need (and (equal? (stage-connection st) "owner") (eq? (stage-bridge-state st) 'ready)) "Conversation requires a connected owner console")
+    (enqueue! st (car command) (cdr command) conversation)))
 
 (define (stage-next-request! st)
   (and (not (stage-inflight st)) (pair? (stage-outbox st))
@@ -452,6 +460,9 @@
        (set-stage-pending! st (filter (lambda (p) (not (eqv? (car p) id))) (stage-pending st)))
        (let ((method (cadr entry)) (result (f reply "result")))
          (cond
+           ((string-prefix? "conversation-" method)
+            (conversation-reply! (caddr entry) method reply)
+            'conversation)
            ((and (equal? method "image") (or ok? (not (member (f (f reply "error") "code") baseline-lost-codes))))
             (image-reply! st id entry ok? result reply))
            ((not ok?)

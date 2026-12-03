@@ -26,6 +26,94 @@ fn form() -> Vec<Value> {
     ]
 }
 
+#[test]
+fn private_frame_stays_private_until_a_public_scene_applies() -> Result<()> {
+    fn applied(client: &mut Client) -> Result<()> {
+        loop {
+            let message = client.read()?;
+            if message["type"] == "ack" {
+                assert_eq!(message["status"], "applied", "{message}");
+                return Ok(());
+            }
+        }
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        eprintln!("private native stage test requires a Wayland display");
+        return Ok(());
+    }
+    struct Process(std::process::Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let directory = Directory::new("private")?;
+    let socket = directory.0.join("ui.sock");
+    let control = directory.0.join("control.sock");
+    let mut process = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_hearth"))
+            .arg("--stage")
+            .arg("--ui-socket")
+            .arg(&socket)
+            .arg("--stage-control")
+            .arg(&control)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !socket.exists() || !control.exists() {
+        anyhow::ensure!(
+            process.0.try_wait()?.is_none(),
+            "private stage exited during startup"
+        );
+        anyhow::ensure!(Instant::now() < deadline, "private stage startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut producer = Client::connect(&socket)?;
+    producer.send(json!({"type":"baseline","channel":"stage","epoch":1,"seq":1,"nodes":form(),"data":{"sensitive":true}}))?;
+    applied(&mut producer)?;
+    loop {
+        let status = hearth::stage_overlay::request(&control, &json!({"command":"status"}))?;
+        if status["latest"]["seq"] == 1 {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "private frame was not retained");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let inspect =
+        || hearth::stage_overlay::request(&control, &json!({"command":"inspect","inline":true}));
+    assert_eq!(inspect()?["ok"], false);
+    producer.send(json!({"type":"patch","channel":"stage","epoch":1,"seq":2,
+        "upsert":[{"key":"broken","kind":"image","bounds":[0,0,10,10],"image":{"width":1,"height":1,"png":"invalid"}}],
+        "remove":[],"data":{"sensitive":false}}))?;
+    loop {
+        let message = producer.read()?;
+        if message["type"] == "ack" {
+            assert_eq!(message["status"], "rejected");
+            break;
+        }
+    }
+    assert_eq!(
+        inspect()?["ok"],
+        false,
+        "failed public update cannot declassify retained private pixels"
+    );
+    producer.send(json!({"type":"patch","channel":"stage","epoch":1,"seq":3,"upsert":[],"remove":[],"data":{"sensitive":false}}))?;
+    applied(&mut producer)?;
+    loop {
+        let status = hearth::stage_overlay::request(&control, &json!({"command":"status"}))?;
+        if status["latest"]["seq"] == 3 {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "public frame was not retained");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(inspect()?["screenshot"]["png_base64"].is_string());
+    Ok(())
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new(tag: &str) -> Result<Self> {

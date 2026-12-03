@@ -1,6 +1,8 @@
 (define-module (stage-ui)
   #:use-module (ui)
   #:use-module (stage)
+  #:use-module (conversation)
+  #:use-module (conversation-ui)
   #:use-module (graph-layout)
   #:use-module (json)
   #:use-module (ice-9 match)
@@ -636,7 +638,15 @@
 (define (render-sidebar! st x y w h owner?)
   (let ((snap (stage-snapshot st)))
     (rect! x y w h panel)
-    (text! (+ x 12) (+ y 8) (- w 24) "Participants" 16 amber 1)
+    (text! (+ x 12) (+ y 8) 138 "Participants" 16 amber 1)
+    (when owner?
+      (let* ((retained (conversations-retained (stage-conversations st)))
+             (needs-input (find (lambda (c) (pair? (arr (f (conversation-snapshot c) "permissions")))) retained))
+             (target (or needs-input (and (pair? retained) (car retained)))))
+        (when target
+          (button! (+ x w -146) (+ y 4) 134 26
+                   (if needs-input "Chat needs you" (format #f "Open chat (~a)" (length retained)))
+                   moss-dim `(conversation open ,@(conversation-target target)) 2))))
     (when snap
       (let* ((all (arr (f snap "participants")))
              (historical? (lambda (p) (or (eq? #t (f p "retired")) (equal? "offline" (participant-presence st p)))))
@@ -657,6 +667,9 @@
                      (color (cond ((equal? presence "working") moss)
                                   ((equal? presence "unknown") amber) (else muted))))
                 (rect! (+ x 12) (+ y 72 (* i 24)) 10 10 color 0)
+                (when (and owner? (equal? (f p "kind") "agent"))
+                  (rect! (+ x 26) (+ y 68 (* i 24)) (- w 38) 22 panel 0
+                         `(conversation open ,(f p "id") ,(f p "origin"))))
                 (text! (+ x 30) (+ y 68 (* i 24)) (- w status-width 48)
                        (f p "id") 13 (if retired? muted ink) 1)
                 (text! (- (+ x w) status-width 12) (+ y 68 (* i 24)) status-width
@@ -1273,12 +1286,13 @@
 
 (define (modal-active? st)
   (let ((snap (stage-snapshot st)))
+    (or (conversation-open? (stage-conversation st))
     (and snap
          (or (and (stage-ui-ref st 'detail #f) #t)
              (and (stage-ui-ref st 'effect-history #f) #t)
              (let ((open (stage-ui-ref st 'effect #f)))
                (and open (let ((e (find (lambda (e) (eqv? (f e "id") open)) (arr (f snap "effects"))))) (and e (equal? (f e "state") "pending")))))
-             (let* ((open (stage-ui-ref st 'open #f)) (d (and open (decision-of st open)))) (and d (equal? (f d "state") "pending")))))))
+             (let* ((open (stage-ui-ref st 'open #f)) (d (and open (decision-of st open)))) (and d (equal? (f d "state") "pending"))))))))
 (define (decision-only? st)
   (and (stage-ui-ref st 'open #f) (not (stage-ui-ref st 'detail #f)) (not (stage-ui-ref st 'effect #f)) (not (stage-ui-ref st 'effect-history #f))))
 (define (strip-input n) (alist-delete 'states (alist-delete 'input n)))
@@ -1307,10 +1321,22 @@
                        (chrome-overlay bay-name (vector 332 (- h 16 262) (- w 348) 262) bay-before chrome-bias)))
            (before nodes)
            (modal (begin (set! order-bias modal-bias)
-                         (render-decision! st w h)
-                         (render-effect! st w h)
-                         (render-effect-history! st w h)
-                         (render-zone-detail! st w h)
+                         (unless (conversation-open? (stage-conversation st))
+                           (render-decision! st w h)
+                           (render-effect! st w h)
+                           (render-effect-history! st w h)
+                           (render-zone-detail! st w h))
+                         (render-conversation! (stage-conversation st) w h
+                           (lambda (op . args)
+                             (define (color key) (case key ((scrim) scrim) ((panel) panel2) ((amber) amber) ((muted) muted) (else ink)))
+                             (match (cons op args)
+                               (('rect x y width height shade action) (rect! x y width height (color shade) 20 action))
+                               (('button x y width height label action) (button! x y width height label moss-dim action 22))
+                               (('text x y width label shade) (text! x y width label 13 (color shade) 22))
+                               (('line x y width label shade) (line! x y width label 13 (color shade) 22))))
+                           (lambda (text width)
+                             (let ((r (lay-out text width 13)))
+                               (if (laid-out? r) (f r "lines") (wrap text (max 1 (inexact->exact (floor (/ width 8)))))))))
                          (set! order-bias 0)
                          (modal-overlays before w h))))
       ;; Native Tab walks every input node, so nothing behind an open modal may stay focusable.
@@ -1385,8 +1411,16 @@
         (stage-ui-set! st (cons (cons 'answering (cons (f (car cmds) "id") id)) (filter (lambda (p) (not (eq? (car p) 'answering))) (stage-ui st))))
         cmds)))))
 (define (stage-input! st action message)
+  (if (and (conversation-open? (stage-conversation st)) (not (and (pair? action) (eq? (car action) 'conversation)))) '()
   (match action
     (('noop) '())
+    (('conversation action ...)
+     (guarded st (lambda ()
+       (match action
+         (('open id origin) (conversations-select! (stage-conversations st) id origin))
+         (_ #f))
+       (let ((command (conversation-action! (stage-conversation st) action)))
+         (when command (stage-conversation-command! st command)) '()))))
     (('people-history on?)
      (stage-ui-set! st (cons (cons 'people-history on?) (filter (lambda (p) (not (eq? (car p) 'people-history))) (stage-ui st))))
      '())
@@ -1502,7 +1536,7 @@
      '())
     (('decision-confirm id option) (confirm-answer! st id option #f))
     (('decision-confirm-text id) (confirm-answer! st id (stage-answer-draft st id) #t))
-    (_ '())))
+    (_ '()))))
 
 (define (show-draft-end! st id)
   (let ((k (string-append "qa:" id)))
@@ -1512,6 +1546,8 @@
   (match action (('focus zone name) (cons zone name)) (('decision-focus id) (decision-key id)) (_ focus)))
 ;; Focus is (ZONE . FIELD) for form fields and (decision . ID) for answers; zone ids are strings, so they never collide.
 (define (stage-key-input! st message . rest)
+  (if (conversation-open? (stage-conversation st))
+      (conversation-key! (stage-conversation st) message)
   (let* ((action (and (pair? rest) (car rest))) (focus (field-focus action (stage-focus st))) (event (f message "event")))
     (and focus (or (not (modal-active? st)) (and (decision-only? st) (eq? (car focus) 'decision)))
          (let* ((answer? (eq? (car focus) 'decision))
@@ -1532,7 +1568,7 @@
                 ("Return" (unless answer? (stage-input! st `(submit ,(car focus)) message)) #t)
                 ("Escape" (stage-focus-set! st #f) #t)
                 (_ #f)))
-             (else #f))))))
+             (else #f)))))))
 (define (stage-key-event? m) (member (f m "event") '("text" "keypress")))
 (export stage-key-input! stage-key-event? stage-text-layout-set! stage-hearth-text-layout)
 
@@ -1550,11 +1586,16 @@
 
 (define (stage-data st)
   `((generation . ,(or (stage-generation st) 'null)) (revision . ,(or (stage-revision st) 'null))
+    (sensitive . ,(conversation-open? (stage-conversation st)))
     (bridge . ,(symbol->string (stage-bridge-state st)))))
 
 
 (define visible? #t) (define current-actions '()) (define current-summaries '()) (define current-errors '())
 (define last-presented #f) (define report-due #f) (define last-report 0) (define reported '())
+(define private-seq #f)
+(define (public-frame? st)
+  (and (not (conversation-open? (stage-conversation st)))
+       (or (not private-seq) (and acked-seq (> acked-seq private-seq)))))
 (define (ui-nodes* client) (or (ui-nodes client) (vector)))
 ;; Sent-scene maps attribute rejection keys before acknowledgement.
 (define current-captures '())
@@ -1574,6 +1615,7 @@
 ;; acked-refs entries: (REF AT RECT RECT-AT KEYS).
 (define (acked-entry ref) (assoc ref acked-refs))
 (define (stage-renderer-reset! st)
+  (set! private-seq (and (conversation-open? (stage-conversation st)) 0))
   (set! seq-captures '()) (set! acked-refs '()) (set! acked-seq #f) (set! last-presented #f)
   (stage-capture-renderer-reset! st))
 (define (uint? v) (and (integer? v) (exact? v) (>= v 0)))
@@ -1627,6 +1669,7 @@
       (let ((diff (stage-patch-for old new)))
         (when (or captures-changed? (positive? (vector-length (car diff))) (positive? (vector-length (cdr diff))))
             (begin (ui-patch! client (car diff) (cdr diff) #:data (stage-data st))
+                   (when (conversation-open? (stage-conversation st)) (set! private-seq (ui-seq client)))
                    (stage-captures-sent! (ui-seq client) current-captures)
                    (set! report-due #t)))))
     new))
@@ -1635,6 +1678,7 @@
 ;; Retry entries are (WHY ATTEMPTS . AT), with AT set to 'armed while awaiting a retry.
 (define report-requests '()) (define artifact-retry '())
 (define (stage-send-report! st params)
+  (unless (public-frame? st) (error "Private conversation excludes stage inspection"))
   (let ((r (stage-request! st "renderer-report" params)))
     (set! report-requests (acons (f r "id") (cons (f params "zone") (and (f params "inspection") #t))
                                  (if (> (length report-requests) 64) (take report-requests 64) report-requests)))
@@ -1678,6 +1722,7 @@
     result))
 
 (define* (stage-inspection st client actual-nodes #:optional screenshot)
+  (unless (public-frame? st) (error "Private conversation excludes stage inspection"))
   (let* ((report (stage-look-report st #f (vector->list (ui-nodes* client)) actual-nodes last-presented current-summaries))
          (errors (append (vector->list (ui-field report "errors")) current-errors))
          (state (cond ((not visible?) "hidden")
@@ -1879,7 +1924,8 @@
     ("inspect"
      (when (equal? (f message "request_id") "report")
        (set! report-due #f)
-       (when (and (stage-snapshot st) (eq? 'ready (stage-bridge-state st)))
+       (when (and (stage-snapshot st) (eq? 'ready (stage-bridge-state st)) (public-frame? st)
+                  (or (not private-seq) (and (uint? (f message "seq")) (> (f message "seq") private-seq))))
          (let*-values (((wanted) (crop-candidates st current-captures))
                        ((requests) (if inspect-bin (if (> (length wanted) max-crops) (take wanted max-crops) wanted) '()))
                        ((screenshot raw note) (screenshot-of requests)))
@@ -1922,7 +1968,7 @@
 
 (define* (run-stage-ui path argv #:key inspect text-layout)
   (let* ((st (make-stage)) (client (make-ui-client path stage-channel (car (stage-scene st)) (stage-data st)))
-         (bridge #f) (reader #f) (next-spawn 0) (dirty #t) (last-poll 0))
+         (bridge #f) (reader #f) (next-spawn 0) (dirty #t) (last-poll 0) (last-conversation-poll 0))
     (when inspect (set! inspect-bin inspect))
     (let ((bin (or text-layout inspect))) (stage-text-layout-set! (and bin (stage-hearth-text-layout bin))))
     (define (lose-bridge! reason)
@@ -1979,10 +2025,14 @@
         (let ((now (monotonic)))
           (cond
             ;; Poll between inspections even when rendering exceeds the report interval.
-            ((and (eq? 'ready (stage-bridge-state st)) report-due
+            ((and (eq? 'ready (stage-bridge-state st)) report-due (public-frame? st)
                   (>= last-poll last-report) (>= (- now last-report) 0.5) (ui-port client))
              (set! last-report now) (set! report-due #f)
              (catch #t (lambda () (ui-inspect! client "report")) (lambda _ #f)))
+            ((and (eq? 'ready (stage-bridge-state st)) (>= (- now last-conversation-poll) 0.2)
+                  (let ((chosen (conversations-poll (stage-conversations st))))
+                    (and chosen (begin (stage-conversation-command! st (cdr chosen) (car chosen)) #t))))
+             (set! last-conversation-poll now))
             ((>= (- now last-poll) 0.1)
              (set! last-poll now)
              (stage-request! st "snapshot" `((generation . ,(stage-generation st)) (revision . ,(stage-revision st))))))))

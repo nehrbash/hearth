@@ -238,6 +238,25 @@ releases its computations. A panicking computation is disposed before unwinding.
 The fixture proves identical Scheme/Rust trees for status, metric and session
 widgets; two PNGs verify a signal-driven update without manual invalidation.
 
+## Workspace conversations
+
+Click an agent in the stage's participant list to open its existing conversation.
+History, tool activity, drafts and permission requests stay in a private native
+dialog. A busy conversation controlled elsewhere is read-only; an idle one can
+receive a prompt. The controlling dialog can cancel its turn and answer its
+permission requests.
+
+Closing your running conversation hides it while it continues. **Open chat** or
+**Chat needs you** reopens it; clicking another participant opens that conversation
+without discarding the first. Idle and observing dialogs detach when closed.
+Connection loss preserves the draft and offers **Reconnect** for the same session.
+A prompt whose outcome is uncertain is restored for review and never resent
+automatically. **Discard draft** clears only the local composer.
+
+Conversation content is excluded from shared stage data, agent inspection,
+renderer exports and screenshots. Stage inspection resumes after the renderer
+acknowledges a public frame.
+
 ## Host services
 
 The [service adapter](docs/services.md) publishes read-only Hyprland monitor/workspace

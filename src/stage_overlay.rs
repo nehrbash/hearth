@@ -1000,6 +1000,7 @@ impl Stage {
         }
         if let Err(error) = self.interactive.apply(&state.nodes) {
             self.record_error(format!("stage nodes rejected: {error}"));
+            return Ok(());
         }
         if state.nodes.is_empty() && state.data.is_some() {
             self.record_error("stage channel carries data but no keyed nodes; nothing to render");
@@ -1097,6 +1098,13 @@ impl Stage {
         inline: bool,
         crops: &[CropRequest],
     ) -> Result<Value> {
+        ensure!(
+            !self
+                .channel_state
+                .as_ref()
+                .is_some_and(|state| state.sensitive()),
+            "Private conversation excludes stage inspection"
+        );
         let mut report = self.status();
         let (width, height) = self.logical_size();
         let (pixel_width, pixel_height) = (width * self.scale, height * self.scale);

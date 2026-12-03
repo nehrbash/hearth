@@ -69,6 +69,13 @@ pub struct ChannelSnapshot {
     pub received_at: Instant,
     pub validation_us: u64,
 }
+impl ChannelSnapshot {
+    pub fn sensitive(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| data["sensitive"] == true)
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct ChannelsSnapshot {
     pub channels: BTreeMap<String, Arc<ChannelSnapshot>>,
@@ -406,6 +413,9 @@ fn array(value: &Value, key: &str) -> Result<Vec<Value>> {
         .clone())
 }
 fn payload(snapshot: &ChannelSnapshot, kind: &str) -> Value {
+    if snapshot.sensitive() {
+        return json!({"type":kind,"channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,"nodes":[],"data":{"sensitive":true},"connected":snapshot.connected});
+    }
     json!({"type":kind,"channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,"nodes":snapshot.nodes,"data":snapshot.data,"connected":snapshot.connected})
 }
 fn ack(value: &Value, error: Option<String>) -> Value {
@@ -868,6 +878,31 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sensitive_inspection_and_subscription_payloads_exclude_content() {
+        let mut snapshot = ChannelSnapshot {
+            connection_id: 1,
+            channel: "stage".into(),
+            connected: true,
+            epoch: 1,
+            seq: 2,
+            nodes: vec![json!({"text":"private transcript"})],
+            data: Some(json!({"sensitive":true,"draft":"private draft"})),
+            received_at: Instant::now(),
+            validation_us: 0,
+        };
+        for kind in ["inspect", "channel_update"] {
+            let response = payload(&snapshot, kind);
+            assert_eq!(response["nodes"], json!([]));
+            assert_eq!(response["data"], json!({"sensitive":true}));
+            assert!(!response.to_string().contains("private"));
+        }
+        snapshot.data = Some(json!({"sensitive":false}));
+        assert_eq!(
+            payload(&snapshot, "inspect")["nodes"],
+            json!(snapshot.nodes)
+        );
+    }
     fn client() -> io::Result<Client> {
         let (socket, _peer) = UnixStream::pair()?;
         Ok(Client {
