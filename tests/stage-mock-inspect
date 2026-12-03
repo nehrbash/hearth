@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for `hearth stage inspect --inline`: arguments are stage inspect --inline.
+cat <<'JSON'
+{"visible":false,"screenshot":{"png_base64":"iVBORw0KGgo=","width":1920,"height":1080,"on_screen":false,"source":"offscreen render of the retained scene"}}
+JSON

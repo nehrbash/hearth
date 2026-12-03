@@ -1,0 +1,1848 @@
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
+use serde_json::{Value, json};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+    },
+    shell::{
+        WaylandSurface,
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+    },
+};
+use wayland_client::{
+    Connection, Proxy, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+};
+
+use crate::{
+    animation::Seconds,
+    channels::{ChannelListener, ChannelSnapshot},
+    gpu::Gpu,
+    interactive::{InputEvent, InteractiveScene, PointerKind},
+    render::{self, Renderer},
+    wayland::Shutdown,
+};
+
+const MAX_REQUEST: usize = 4096;
+const MAX_ERRORS: usize = 32;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INLINE_PNG: usize = 512 * 1024;
+const NOMINAL_SIZE: (u32, u32) = (1920, 1080);
+
+#[derive(Clone, Debug)]
+pub struct StageOptions {
+    pub channel_socket: PathBuf,
+    pub control_socket: PathBuf,
+    pub channel: String,
+    pub monitor: Option<String>,
+    pub start_visible: bool,
+}
+
+fn runtime_directory() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    Ok(PathBuf::from(base).join("hearth"))
+}
+
+pub fn default_channel_socket() -> Result<PathBuf> {
+    Ok(runtime_directory()?.join("stage.sock"))
+}
+
+pub fn default_control_socket() -> Result<PathBuf> {
+    Ok(runtime_directory()?.join("stage-control.sock"))
+}
+
+/// Creates the private socket directory and clears a socket left by a dead process.
+pub fn prepare_socket(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Socket requires a parent directory")?;
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "Socket belongs to another user: {}",
+                path.display()
+            );
+            match UnixStream::connect(path) {
+                Ok(_) => bail!(
+                    "Another hearth stage is already listening on {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(_) => bail!("{} exists and is not a socket", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Show { output: Option<String> },
+    Hide,
+    Toggle { output: Option<String> },
+    Status,
+    Inspect { png: Option<PathBuf>, inline: bool },
+}
+
+impl Command {
+    pub fn parse(value: &Value) -> Result<Self> {
+        let name = value
+            .get("command")
+            .and_then(Value::as_str)
+            .context("Request requires a command string")?;
+        let output = match value.get("output") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                ensure!(
+                    !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
+                    "Invalid output name"
+                );
+                Some(name.clone())
+            }
+            Some(_) => bail!("output must be a string"),
+        };
+        match name {
+            "show" => Ok(Self::Show { output }),
+            "toggle" => Ok(Self::Toggle { output }),
+            "hide" | "status" | "inspect" => {
+                ensure!(output.is_none(), "{name} takes no output");
+                match name {
+                    "hide" => Ok(Self::Hide),
+                    "status" => Ok(Self::Status),
+                    _ => Ok(Self::Inspect {
+                        inline: value
+                            .get("inline")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        png: match value.get("png") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(path)) => Some(validate_png_path(path)?),
+                            Some(_) => bail!("png must be a path string"),
+                        },
+                    }),
+                }
+            }
+            other => bail!("Unknown command: {other}"),
+        }
+    }
+}
+
+/// Screenshot paths come only from the private control socket, never from the stage server.
+pub fn validate_png_path(path: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(path);
+    ensure!(
+        path.is_absolute()
+            && path.as_os_str().len() <= 4096
+            && !path.to_string_lossy().contains('\0')
+            && path.extension().is_some_and(|e| e == "png"),
+        "png must be an absolute path ending in .png"
+    );
+    let parent = path.parent().context("png path has no parent")?;
+    ensure!(parent.is_dir(), "png parent directory does not exist");
+    Ok(path)
+}
+
+fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(pixels)?;
+    Ok(bytes)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn write_png_private(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("png path has no file name")?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<()> {
+        let mut encoder = png::Encoder::new(io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(pixels)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Pixels that differ from the top-left pixel; zero means the frame is one flat colour.
+pub fn nonblank_pixels(pixels: &[u8]) -> usize {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let Some(first) = chunks.first() else {
+        return 0;
+    };
+    chunks.iter().filter(|p| *p != first).count()
+}
+
+struct Request {
+    command: Command,
+    reply: mpsc::SyncSender<Value>,
+}
+
+#[derive(Default)]
+struct Queue {
+    requests: VecDeque<Request>,
+}
+
+/// Private newline-delimited JSON control socket; one request and one reply per connection.
+pub struct ControlServer {
+    path: PathBuf,
+    identity: (u64, u64),
+    queue: Arc<Mutex<Queue>>,
+    stop: Arc<AtomicBool>,
+    wake: UnixStream,
+    notifications: UnixStream,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ControlServer {
+    pub fn bind(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        prepare_socket(&path)?;
+        let parent = path
+            .parent()
+            .context("Socket requires a parent directory")?;
+        let metadata = fs::symlink_metadata(parent)?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0,
+            "Control socket parent must be owned by this user with mode 0700"
+        );
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let metadata = fs::symlink_metadata(&path)?;
+        let (wake, worker_wake) = UnixStream::pair()?;
+        let (notifications, notify) = UnixStream::pair()?;
+        for socket in [&wake, &worker_wake, &notifications, &notify] {
+            socket.set_nonblocking(true)?;
+        }
+        let queue = Arc::new(Mutex::new(Queue::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (queue.clone(), stop.clone());
+        let worker = thread::Builder::new()
+            .name("hearth-stage-control".into())
+            .spawn(move || serve(listener, worker_wake, notify, &stopped, &shared))?;
+        Ok(Self {
+            path,
+            identity: (metadata.dev(), metadata.ino()),
+            queue,
+            stop,
+            wake,
+            notifications,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn update_fd(&self) -> RawFd {
+        self.notifications.as_raw_fd()
+    }
+
+    pub fn drain_notifications(&self) {
+        let mut socket = &self.notifications;
+        let mut bytes = [0; 64];
+        while matches!(socket.read(&mut bytes), Ok(n) if n > 0) {}
+    }
+
+    fn take(&self) -> Vec<Request> {
+        self.queue
+            .lock()
+            .map(|mut q| q.requests.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = (&self.wake).write(&[1]);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Ok(metadata) = fs::symlink_metadata(&self.path)
+            && (metadata.dev(), metadata.ino()) == self.identity
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn serve(
+    listener: UnixListener,
+    wake: UnixStream,
+    notify: UnixStream,
+    stop: &AtomicBool,
+    queue: &Mutex<Queue>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // The listener and wake socket outlive this poll call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[1].revents != 0 {
+            return;
+        }
+        while let Ok((client, _)) = listener.accept() {
+            handle(client, &notify, queue);
+        }
+    }
+}
+
+fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
+    let _ = client.set_nonblocking(false);
+    let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+    let reply = (|| -> Result<Value> {
+        let mut line = Vec::new();
+        BufReader::new(&client)
+            .take(MAX_REQUEST as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        ensure!(
+            line.len() <= MAX_REQUEST && line.ends_with(b"\n"),
+            "Request must be one JSON line of at most {MAX_REQUEST} bytes"
+        );
+        let command = Command::parse(&serde_json::from_slice(&line)?)?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        queue
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Control queue poisoned"))?
+            .requests
+            .push_back(Request {
+                command,
+                reply: sender,
+            });
+        let _ = notify.try_clone().and_then(|mut n| n.write(&[1]));
+        receiver
+            .recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| anyhow::anyhow!("Overlay did not answer within 10 seconds"))
+    })();
+    let reply = reply.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+    let _ = writeln!(client, "{reply}");
+}
+
+/// Sends one command to a running overlay and returns its reply.
+pub fn request(socket: &Path, command: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("No hearth stage listening on {}", socket.display()))?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    writeln!(stream, "{command}")?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .take(1024 * 1024)
+        .read_line(&mut line)?;
+    ensure!(!line.is_empty(), "Overlay closed the connection");
+    Ok(serde_json::from_str(&line)?)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Hide,
+    Focus { reverse: bool },
+    Text(String),
+    Press(String),
+    Ignore,
+}
+
+pub fn modifier_names(modifiers: &Modifiers) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if modifiers.ctrl {
+        names.push("ctrl");
+    }
+    if modifiers.alt {
+        names.push("alt");
+    }
+    if modifiers.shift {
+        names.push("shift");
+    }
+    if modifiers.logo {
+        names.push("logo");
+    }
+    names
+}
+
+fn named_key(keysym: Keysym) -> Option<&'static str> {
+    Some(match keysym {
+        Keysym::Return | Keysym::KP_Enter => "Return",
+        Keysym::BackSpace => "BackSpace",
+        Keysym::Delete | Keysym::KP_Delete => "Delete",
+        Keysym::Left | Keysym::KP_Left => "Left",
+        Keysym::Right | Keysym::KP_Right => "Right",
+        Keysym::Up | Keysym::KP_Up => "Up",
+        Keysym::Down | Keysym::KP_Down => "Down",
+        Keysym::Home | Keysym::KP_Home => "Home",
+        Keysym::End | Keysym::KP_End => "End",
+        Keysym::Page_Up | Keysym::KP_Page_Up => "PageUp",
+        Keysym::Page_Down | Keysym::KP_Page_Down => "PageDown",
+        Keysym::Insert | Keysym::KP_Insert => "Insert",
+        Keysym::F1 => "F1",
+        Keysym::F2 => "F2",
+        Keysym::F3 => "F3",
+        Keysym::F4 => "F4",
+        Keysym::F5 => "F5",
+        Keysym::F6 => "F6",
+        Keysym::F7 => "F7",
+        Keysym::F8 => "F8",
+        Keysym::F9 => "F9",
+        Keysym::F10 => "F10",
+        Keysym::F11 => "F11",
+        Keysym::F12 => "F12",
+        _ => return None,
+    })
+}
+
+fn is_modifier(keysym: Keysym) -> bool {
+    matches!(
+        keysym,
+        Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R
+            | Keysym::Meta_L
+            | Keysym::Meta_R
+            | Keysym::Caps_Lock
+            | Keysym::Num_Lock
+            | Keysym::ISO_Level3_Shift
+            | Keysym::Mode_switch
+    )
+}
+
+/// Maps a key press to what the overlay does with it. `repeat` suppresses
+/// one-shot actions such as hiding on Escape.
+pub fn translate(
+    keysym: Keysym,
+    utf8: Option<&str>,
+    modifiers: &Modifiers,
+    repeat: bool,
+) -> KeyAction {
+    if is_modifier(keysym) {
+        return KeyAction::Ignore;
+    }
+    match keysym {
+        Keysym::Escape => {
+            return if repeat {
+                KeyAction::Ignore
+            } else {
+                KeyAction::Hide
+            };
+        }
+        Keysym::Tab => {
+            return KeyAction::Focus {
+                reverse: modifiers.shift,
+            };
+        }
+        Keysym::ISO_Left_Tab => return KeyAction::Focus { reverse: true },
+        _ => {}
+    }
+    if let Some(name) = named_key(keysym) {
+        return KeyAction::Press(name.into());
+    }
+    if modifiers.ctrl || modifiers.alt || modifiers.logo {
+        return keysym
+            .key_char()
+            .map(|c| KeyAction::Press(c.to_lowercase().collect()))
+            .unwrap_or(KeyAction::Ignore);
+    }
+    match utf8 {
+        Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
+            KeyAction::Text(text.to_owned())
+        }
+        _ => KeyAction::Ignore,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HeldKey {
+    raw_code: u32,
+    keysym: Keysym,
+    utf8: Option<String>,
+}
+
+/// Software key repeat: the compositor sends only press and release.
+#[derive(Debug, Default)]
+pub struct Repeater {
+    info: Option<(Duration, Duration)>,
+    held: Option<(HeldKey, Instant)>,
+}
+
+impl Repeater {
+    pub fn set_info(&mut self, rate: Option<(u32, u32)>) {
+        self.info = rate.map(|(per_second, delay_ms)| {
+            (
+                Duration::from_millis(u64::from(delay_ms)),
+                Duration::from_secs_f64(1.0 / f64::from(per_second.max(1))),
+            )
+        });
+    }
+    fn press(&mut self, key: HeldKey, now: Instant) {
+        self.held = self.info.map(|(delay, _)| (key, now + delay));
+    }
+    fn release(&mut self, raw_code: u32) {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|(key, _)| key.raw_code == raw_code)
+        {
+            self.held = None;
+        }
+    }
+    fn clear(&mut self) {
+        self.held = None;
+    }
+    fn deadline(&self) -> Option<Instant> {
+        self.held.as_ref().map(|(_, at)| *at)
+    }
+    fn due(&mut self, now: Instant) -> Vec<HeldKey> {
+        let (Some((_, interval)), Some((key, at))) = (self.info, self.held.as_mut()) else {
+            return Vec::new();
+        };
+        let mut fired = Vec::new();
+        while *at <= now && fired.len() < 8 {
+            fired.push(key.clone());
+            *at += interval;
+        }
+        if *at <= now {
+            *at = now + interval;
+        }
+        fired
+    }
+}
+
+struct Visible {
+    surface: wgpu::Surface<'static>,
+    layer: LayerSurface,
+    config: wgpu::SurfaceConfiguration,
+    configured: bool,
+    logical: (u32, u32),
+    output: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Rendered {
+    channel: String,
+    epoch: u64,
+    seq: u64,
+    generation: Option<String>,
+    revision: Option<u64>,
+}
+
+impl Rendered {
+    fn of(state: &ChannelSnapshot) -> Self {
+        let data = state.data.as_ref();
+        Self {
+            channel: state.channel.clone(),
+            epoch: state.epoch,
+            seq: state.seq,
+            generation: data
+                .and_then(|d| d.get("generation"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            revision: data.and_then(|d| d.get("revision")).and_then(Value::as_u64),
+        }
+    }
+    fn json(&self) -> Value {
+        json!({"channel":self.channel,"epoch":self.epoch,"seq":self.seq,
+            "generation":self.generation,"revision":self.revision})
+    }
+}
+
+struct Stage {
+    qh: QueueHandle<Self>,
+    _connection: Connection,
+    instance: wgpu::Instance,
+    gpu: Gpu,
+    renderer: Renderer,
+    template: wgpu::SurfaceConfiguration,
+    compositor: CompositorState,
+    shell: LayerShell,
+    registry: RegistryState,
+    outputs: OutputState,
+    seats: SeatState,
+    keyboard: Option<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    modifiers: Modifiers,
+    repeater: Repeater,
+    visible: Option<Visible>,
+    last_logical: Option<(u32, u32)>,
+    scale: u32,
+    channel_listener: ChannelListener,
+    control: ControlServer,
+    channel: String,
+    monitor: Option<String>,
+    channel_state: Option<Arc<ChannelSnapshot>>,
+    interactive: InteractiveScene,
+    presented: Option<Rendered>,
+    frames: u64,
+    frame_pending: bool,
+    last_frame: Option<Instant>,
+    started: Instant,
+    errors: VecDeque<(u64, String)>,
+    show_waiters: Vec<mpsc::SyncSender<Value>>,
+    exit: bool,
+}
+
+/// Hiding keeps the last real size so producers do not re-lay out on every toggle.
+fn viewport_size(
+    configured: Option<(u32, u32)>,
+    last: Option<(u32, u32)>,
+    nominal: (u32, u32),
+) -> (u32, u32) {
+    configured.or(last).unwrap_or(nominal)
+}
+
+/// A hidden overlay presents nothing, so it must not claim a current frame.
+fn presented_claim(visible: bool, last: Option<&Rendered>) -> Value {
+    last.filter(|_| visible).map_or(Value::Null, Rendered::json)
+}
+
+fn find_output(outputs: &OutputState, name: &str) -> Result<wl_output::WlOutput> {
+    outputs
+        .outputs()
+        .find(|output| {
+            outputs
+                .info(output)
+                .and_then(|info| info.name)
+                .is_some_and(|n| n == name)
+        })
+        .with_context(|| format!("Wayland output not found: {name}"))
+}
+
+impl Stage {
+    fn record_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        eprintln!("stage error: {message}");
+        if self.errors.len() == MAX_ERRORS {
+            self.errors.pop_front();
+        }
+        self.errors
+            .push_back((self.started.elapsed().as_millis() as u64, message));
+    }
+
+    fn nominal_size(&self) -> (u32, u32) {
+        let from_output = self
+            .monitor
+            .as_deref()
+            .and_then(|name| find_output(&self.outputs, name).ok())
+            .and_then(|output| self.outputs.info(&output))
+            .and_then(|info| info.logical_size)
+            .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+            .filter(|(w, h)| *w > 0 && *h > 0);
+        from_output.unwrap_or(NOMINAL_SIZE)
+    }
+
+    fn logical_size(&self) -> (u32, u32) {
+        viewport_size(
+            self.visible
+                .as_ref()
+                .filter(|v| v.configured)
+                .map(|v| v.logical),
+            self.last_logical,
+            self.nominal_size(),
+        )
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible.as_ref().is_some_and(|v| v.configured)
+    }
+
+    fn send_viewport(&self) {
+        if let Some(state) = &self.channel_state {
+            let (width, height) = self.logical_size();
+            if !self.channel_listener.send_viewport(
+                state,
+                (width, height),
+                self.scale,
+                self.is_visible(),
+            ) {
+                eprintln!("viewport delivery unavailable");
+            }
+        }
+    }
+
+    fn extra(&self, state: &ChannelSnapshot, mut object: serde_json::Map<String, Value>) -> Value {
+        let rendered = Rendered::of(state);
+        if let Some(generation) = rendered.generation {
+            object.insert("generation".into(), json!(generation));
+        }
+        if let Some(revision) = rendered.revision {
+            object.insert("revision".into(), json!(revision));
+        }
+        Value::Object(object)
+    }
+
+    fn relay(&mut self, events: Vec<InputEvent>, position: (f64, f64)) {
+        let Some(state) = self.channel_state.clone() else {
+            return;
+        };
+        for input in events {
+            let extra = self.extra(&state, Default::default());
+            if !self.channel_listener.send_input_event(
+                &state,
+                &input.key,
+                &input.event,
+                position,
+                &extra,
+            ) {
+                self.record_error(format!(
+                    "input {} for {} not delivered: producer disconnected or event rejected",
+                    input.event, input.key
+                ));
+            }
+        }
+    }
+
+    fn show(&mut self, output: Option<&str>) -> Result<()> {
+        if self.visible.is_some() {
+            return Ok(());
+        }
+        let name = output.or(self.monitor.as_deref());
+        let target = name.map(|n| find_output(&self.outputs, n)).transpose()?;
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("hearth-stage"),
+            target.as_ref(),
+        );
+        layer.set_size(0, 0);
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_margin(0, 0, 0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+        let display = NonNull::new(self._connection.backend().display_ptr().cast())
+            .context("Missing Wayland display")?;
+        let window = NonNull::new(layer.wl_surface().id().as_ptr().cast())
+            .context("Missing Wayland surface")?;
+        // Visible drops this surface before its layer.
+        let surface = unsafe {
+            self.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+                        display,
+                    )),
+                    raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(window)),
+                })?
+        };
+        self.visible = Some(Visible {
+            surface,
+            layer,
+            config: self.template.clone(),
+            configured: false,
+            logical: self.last_logical.unwrap_or_else(|| self.nominal_size()),
+            output: name.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.visible.is_none() {
+            return;
+        }
+        self.repeater.clear();
+        let leave = self.interactive.pointer(PointerKind::Leave, 0.0, 0.0);
+        self.relay(leave, (0.0, 0.0));
+        self.visible = None;
+        self.frame_pending = false;
+        self.send_viewport();
+        for waiter in self.show_waiters.drain(..) {
+            let _ =
+                waiter.send(json!({"ok":false,"error":"Overlay hidden before the first frame"}));
+        }
+    }
+
+    fn apply_scale(&mut self) {
+        self.interactive.set_scale(self.scale);
+        if let Some(visible) = &mut self.visible {
+            let _ = visible.layer.set_buffer_scale(self.scale);
+            visible.config.width = visible.logical.0 * self.scale;
+            visible.config.height = visible.logical.1 * self.scale;
+            if visible.configured {
+                visible.surface.configure(&self.gpu.device, &visible.config);
+            }
+        }
+    }
+
+    fn apply_channels(&mut self) -> Result<()> {
+        self.channel_listener.drain_notifications()?;
+        if let Some(error) = self.channel_listener.take_error() {
+            self.record_error(format!("channel rejected: {error}"));
+        }
+        let Some(all) = self.channel_listener.take_latest() else {
+            return Ok(());
+        };
+        let Some(state) = all.channels.get(&self.channel).cloned() else {
+            return Ok(());
+        };
+        let previous = self.channel_state.clone();
+        if previous.as_ref().is_some_and(|old| {
+            old.epoch == state.epoch && old.seq == state.seq && old.connected == state.connected
+        }) {
+            return Ok(());
+        }
+        let session_changed = previous
+            .as_ref()
+            .is_none_or(|old| old.epoch != state.epoch || old.connected != state.connected);
+        self.advance()?;
+        if !state.connected || session_changed {
+            // A new or lost producer must not inherit a half-finished gesture.
+            self.interactive.pointer(PointerKind::Leave, 0.0, 0.0);
+            self.repeater.clear();
+        }
+        if let Err(error) = self.interactive.apply(&state.nodes) {
+            self.record_error(format!("stage nodes rejected: {error}"));
+        }
+        if state.nodes.is_empty() && state.data.is_some() {
+            self.record_error("stage channel carries data but no keyed nodes; nothing to render");
+        }
+        self.channel_state = Some(state);
+        if session_changed {
+            self.send_viewport();
+        }
+        self.draw();
+        Ok(())
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let delta = self
+            .last_frame
+            .map_or(0.0, |old| now.duration_since(old).as_secs_f64());
+        self.interactive.advance(Seconds::new(delta)?);
+        self.last_frame = Some(now);
+        Ok(())
+    }
+
+    fn draw(&mut self) {
+        if let Err(error) = self.draw_frame() {
+            self.record_error(format!("render failed: {error:#}"));
+        }
+    }
+
+    fn draw_frame(&mut self) -> Result<()> {
+        let Some(visible) = self.visible.as_mut().filter(|v| v.configured) else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let size = [visible.config.width, visible.config.height];
+        let scene = self.interactive.scene()?;
+        let frame = match visible.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                visible.surface.configure(&self.gpu.device, &visible.config);
+                visible
+                    .surface
+                    .get_current_texture()
+                    .context("Cannot acquire surface texture after reconfigure")?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        self.renderer.draw(&self.gpu, &view, &scene, size)?;
+        let animating = self.interactive.is_active();
+        if animating && !self.frame_pending {
+            self.frame_pending = true;
+            visible
+                .layer
+                .wl_surface()
+                .frame(&self.qh, visible.layer.wl_surface().clone());
+        }
+        frame.present();
+        self.frames += 1;
+        self.interactive.take_damage();
+        if let Some(state) = &self.channel_state {
+            self.presented = Some(Rendered::of(state));
+            self.channel_listener
+                .mark_presented_snapshot(state, started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let status = self.status();
+        for waiter in self.show_waiters.drain(..) {
+            let _ = waiter.send(status.clone());
+        }
+        Ok(())
+    }
+
+    fn status(&self) -> Value {
+        let (width, height) = self.logical_size();
+        let producer = self.channel_state.as_ref();
+        json!({
+            "ok": true,
+            "protocol": "hearth-stage/1",
+            "visible": self.is_visible(),
+            "output": self.visible.as_ref().and_then(|v| v.output.clone()).or_else(|| self.monitor.clone()),
+            "size": [width, height],
+            "scale": self.scale,
+            "connected": producer.is_some_and(|s| s.connected),
+            "focus": self.interactive.focused(),
+            "presented": presented_claim(self.is_visible(), self.presented.as_ref()),
+            "last_presented": self.presented.as_ref().map(Rendered::json),
+            "latest": producer.map(|s| Rendered::of(s).json()),
+            "frames": self.frames,
+            "errors": self.errors.iter().map(|(at, message)| json!({"at_ms":at,"message":message})).collect::<Vec<_>>(),
+        })
+    }
+
+    fn inspect(&mut self, png: Option<&Path>, inline: bool) -> Result<Value> {
+        let mut report = self.status();
+        let (width, height) = self.logical_size();
+        let (pixel_width, pixel_height) = (width * self.scale, height * self.scale);
+        let scene = self.interactive.scene()?;
+        let pixels = render::offscreen(&self.gpu, &scene, pixel_width, pixel_height)?;
+        let mut screenshot = json!({
+            "source": "offscreen render of the retained scene at overlay size; not a compositor capture",
+            "on_screen": self.is_visible(),
+            "width": pixel_width,
+            "height": pixel_height,
+            "nonblank_pixels": nonblank_pixels(&pixels),
+            "path": null,
+        });
+        screenshot["logical_size"] = json!([width, height]);
+        screenshot["size_semantics"] =
+            json!("width and height are physical pixels: logical size times scale");
+        if let Some(path) = png {
+            write_png_private(path, pixel_width, pixel_height, &pixels)?;
+            screenshot["path"] = json!(path);
+        }
+        if inline {
+            let bytes = encode_png(pixel_width, pixel_height, &pixels)?;
+            if bytes.len() <= MAX_INLINE_PNG {
+                screenshot["png_base64"] = json!(base64(&bytes));
+            } else {
+                screenshot["png_omitted"] = json!(format!(
+                    "PNG is {} bytes; inline limit is {MAX_INLINE_PNG}",
+                    bytes.len()
+                ));
+            }
+        }
+        report["rendered"] = self
+            .channel_state
+            .as_ref()
+            .map(|s| Rendered::of(s).json())
+            .into();
+        report["screenshot"] = screenshot;
+        if !self.is_visible() {
+            report["warning"] =
+                json!("overlay hidden: nothing is presented; screenshot is retained state only");
+        }
+        Ok(report)
+    }
+
+    fn control(&mut self) {
+        self.control.drain_notifications();
+        for Request { command, reply } in self.control.take() {
+            let result = match command {
+                Command::Show { output } => self.begin_show(output.as_deref(), reply.clone()),
+                Command::Toggle { output } => {
+                    if self.visible.is_some() {
+                        self.hide();
+                        Ok(Some(self.status()))
+                    } else {
+                        self.begin_show(output.as_deref(), reply.clone())
+                    }
+                }
+                Command::Hide => {
+                    self.hide();
+                    Ok(Some(self.status()))
+                }
+                Command::Status => Ok(Some(self.status())),
+                Command::Inspect { png, inline } => self.inspect(png.as_deref(), inline).map(Some),
+            };
+            match result {
+                Ok(Some(value)) => {
+                    let _ = reply.send(value);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.record_error(format!("control request failed: {error:#}"));
+                    let _ = reply.send(json!({"ok":false,"error":format!("{error:#}")}));
+                }
+            }
+        }
+    }
+
+    /// Replies after the first presented frame; an already-visible overlay answers at once.
+    fn begin_show(
+        &mut self,
+        output: Option<&str>,
+        reply: mpsc::SyncSender<Value>,
+    ) -> Result<Option<Value>> {
+        if self.is_visible() {
+            return Ok(Some(self.status()));
+        }
+        self.show(output)?;
+        self.show_waiters.push(reply);
+        Ok(None)
+    }
+
+    fn key(&mut self, event: KeyEvent, repeat: bool) {
+        if !self.is_visible() {
+            return;
+        }
+        let mods = self.modifiers;
+        match translate(event.keysym, event.utf8.as_deref(), &mods, repeat) {
+            KeyAction::Ignore => {}
+            KeyAction::Hide => self.hide(),
+            KeyAction::Focus { reverse } => {
+                if repeat {
+                    return;
+                }
+                let events = self.interactive.focus_cycle(reverse);
+                self.relay(events, (0.0, 0.0));
+            }
+            action @ (KeyAction::Text(_) | KeyAction::Press(_)) => {
+                let Some(state) = self.channel_state.clone() else {
+                    return;
+                };
+                let Some(key) = self.interactive.focused().map(str::to_owned) else {
+                    return;
+                };
+                let mut object = serde_json::Map::new();
+                let name = match action {
+                    KeyAction::Text(text) => {
+                        object.insert("text".into(), json!(text));
+                        "text"
+                    }
+                    KeyAction::Press(name) => {
+                        object.insert("name".into(), json!(name));
+                        object.insert("modifiers".into(), json!(modifier_names(&mods)));
+                        object.insert("repeat".into(), json!(repeat));
+                        "keypress"
+                    }
+                    _ => return,
+                };
+                let extra = self.extra(&state, object);
+                if !self
+                    .channel_listener
+                    .send_input_event(&state, &key, name, (0.0, 0.0), &extra)
+                {
+                    self.record_error(format!("{name} for {key} not delivered"));
+                }
+            }
+        }
+    }
+
+    fn fire_repeats(&mut self) {
+        for held in self.repeater.due(Instant::now()) {
+            if !self.is_visible() {
+                break;
+            }
+            let event = KeyEvent {
+                time: 0,
+                raw_code: held.raw_code,
+                keysym: held.keysym,
+                utf8: held.utf8,
+            };
+            self.key(event, true);
+        }
+    }
+
+    fn pointer_event(&mut self, kind: PointerKind, position: (f64, f64)) {
+        if !self.channel_state.as_ref().is_some_and(|s| s.connected) {
+            return;
+        }
+        if let Err(error) = self.advance() {
+            self.record_error(format!("pointer clock failed: {error}"));
+            return;
+        }
+        let events = self
+            .interactive
+            .pointer(kind, position.0 as f32, position.1 as f32);
+        self.relay(events, position);
+        if self.interactive.take_damage() || self.interactive.is_active() {
+            self.draw();
+        }
+    }
+}
+
+impl CompositorHandler for Stage {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        factor: i32,
+    ) {
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|v| v.layer.wl_surface() == surface)
+            && let Ok(scale) = u32::try_from(factor)
+            && scale >= 1
+            && scale != self.scale
+        {
+            self.scale = scale.min(8);
+            self.apply_scale();
+            self.send_viewport();
+            self.draw();
+        }
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if let Err(error) = self.advance() {
+            self.record_error(format!("frame clock failed: {error}"));
+        }
+        self.draw();
+    }
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl LayerShellHandler for Stage {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        // Stay resident and hidden, e.g. when the output went away.
+        self.record_error("compositor closed the overlay surface");
+        self.hide();
+    }
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        config: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        let scale = self.scale;
+        let Some(visible) = &mut self.visible else {
+            return;
+        };
+        if config.new_size.0 > 0 {
+            visible.logical.0 = config.new_size.0;
+        }
+        if config.new_size.1 > 0 {
+            visible.logical.1 = config.new_size.1;
+        }
+        visible.config.width = visible.logical.0 * scale;
+        visible.config.height = visible.logical.1 * scale;
+        let _ = visible.layer.set_buffer_scale(scale);
+        visible.surface.configure(&self.gpu.device, &visible.config);
+        visible.configured = true;
+        self.last_logical = Some(visible.logical);
+        self.send_viewport();
+        self.draw();
+    }
+}
+
+impl OutputHandler for Stage {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ProvidesRegistryState for Stage {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl SeatHandler for Stage {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer if self.pointer.is_none() => {
+                match self.seats.get_pointer(qh, &seat) {
+                    Ok(pointer) => self.pointer = Some((seat, pointer)),
+                    Err(error) => self.record_error(format!("Cannot create pointer: {error}")),
+                }
+            }
+            Capability::Keyboard if self.keyboard.is_none() => {
+                match self.seats.get_keyboard(qh, &seat, None) {
+                    Ok(keyboard) => self.keyboard = Some((seat, keyboard)),
+                    Err(error) => self.record_error(format!("Cannot create keyboard: {error}")),
+                }
+            }
+            _ => {}
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer => self.remove_pointer(&seat),
+            Capability::Keyboard => self.remove_keyboard(&seat),
+            _ => {}
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.remove_pointer(&seat);
+        self.remove_keyboard(&seat);
+    }
+}
+
+impl Stage {
+    fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == seat)
+        {
+            if let Some((_, pointer)) = self.pointer.take() {
+                pointer.release();
+            }
+            self.pointer_event(PointerKind::Leave, (0.0, 0.0));
+        }
+    }
+    fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
+        if self
+            .keyboard
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == seat)
+        {
+            if let Some((_, keyboard)) = self.keyboard.take() {
+                keyboard.release();
+            }
+            self.repeater.clear();
+        }
+    }
+}
+
+impl PointerHandler for Stage {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if !self
+                .visible
+                .as_ref()
+                .is_some_and(|v| &event.surface == v.layer.wl_surface())
+            {
+                continue;
+            }
+            let kind = match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    Some(PointerKind::Move)
+                }
+                PointerEventKind::Press { button: 0x110, .. } => Some(PointerKind::Press),
+                PointerEventKind::Release { button: 0x110, .. } => Some(PointerKind::Release),
+                PointerEventKind::Leave { .. } => Some(PointerKind::Leave),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.pointer_event(kind, event.position);
+            }
+        }
+    }
+}
+
+impl KeyboardHandler for Stage {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        self.repeater.clear();
+    }
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        if translate(event.keysym, event.utf8.as_deref(), &self.modifiers, false)
+            != KeyAction::Ignore
+        {
+            self.repeater.press(
+                HeldKey {
+                    raw_code: event.raw_code,
+                    keysym: event.keysym,
+                    utf8: event.utf8.clone(),
+                },
+                Instant::now(),
+            );
+        }
+        self.key(event, false);
+    }
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.repeater.release(event.raw_code);
+    }
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        self.repeater.set_info(match info {
+            RepeatInfo::Repeat { rate, delay } => Some((rate.get(), delay)),
+            RepeatInfo::Disable => None,
+        });
+    }
+}
+
+delegate_compositor!(Stage);
+delegate_layer!(Stage);
+delegate_output!(Stage);
+delegate_registry!(Stage);
+delegate_seat!(Stage);
+delegate_pointer!(Stage);
+delegate_keyboard!(Stage);
+
+pub fn run(options: StageOptions) -> Result<()> {
+    prepare_socket(&options.channel_socket)?;
+    let shutdown = Shutdown::new()?;
+    let channel_listener = ChannelListener::bind(&options.channel_socket)?;
+    let control = ControlServer::bind(&options.control_socket)?;
+    let conn = Connection::connect_to_env().context("Cannot connect to Wayland")?;
+    let (globals, mut events) = registry_queue_init(&conn)?;
+    let qh = events.handle();
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
+    let instance = Gpu::instance();
+    // A role-less surface selects a presentation-capable adapter without mapping anything.
+    let probe = compositor.create_surface(&qh);
+    let display =
+        NonNull::new(conn.backend().display_ptr().cast()).context("Missing Wayland display")?;
+    let window = NonNull::new(probe.id().as_ptr().cast()).context("Missing Wayland surface")?;
+    // The probe surface is dropped below, before its wl_surface is destroyed.
+    let probe_surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),
+            raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(window)),
+        })?
+    };
+    let gpu = pollster::block_on(Gpu::request(&instance, Some(&probe_surface)))?;
+    let template = probe_surface
+        .get_default_config(&gpu.adapter, NOMINAL_SIZE.0, NOMINAL_SIZE.1)
+        .context("No supported surface configuration")?;
+    drop(probe_surface);
+    probe.destroy();
+    let renderer = Renderer::new(&gpu, template.format);
+    let mut interactive = InteractiveScene::new();
+    interactive.enable_focus();
+    let mut stage = Stage {
+        qh: qh.clone(),
+        _connection: conn.clone(),
+        instance,
+        gpu,
+        renderer,
+        template,
+        compositor,
+        shell,
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        keyboard: None,
+        pointer: None,
+        modifiers: Modifiers::default(),
+        repeater: Repeater::default(),
+        visible: None,
+        last_logical: None,
+        scale: 1,
+        channel_listener,
+        control,
+        channel: options.channel,
+        monitor: options.monitor,
+        channel_state: None,
+        interactive,
+        presented: None,
+        frames: 0,
+        frame_pending: false,
+        last_frame: None,
+        started: Instant::now(),
+        errors: VecDeque::new(),
+        show_waiters: Vec::new(),
+        exit: false,
+    };
+    stage.repeater.set_info(Some((25, 600)));
+    events.roundtrip(&mut stage)?;
+    events.roundtrip(&mut stage)?;
+    eprintln!(
+        "stage_ready channel={} control={}",
+        stage.channel,
+        options.control_socket.display()
+    );
+    if options.start_visible {
+        stage.show(None)?;
+    }
+    while !stage.exit {
+        events.dispatch_pending(&mut stage)?;
+        stage.apply_channels()?;
+        stage.control();
+        stage.fire_repeats();
+        let Some(guard) = events.prepare_read() else {
+            continue;
+        };
+        let mut interests = libc::POLLIN;
+        match events.flush() {
+            Ok(()) => {}
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                interests |= libc::POLLOUT
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: interests,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: shutdown.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stage.channel_listener.update_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stage.control.update_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout = stage.repeater.deadline().map_or(-1, |at| {
+            at.saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(1000) as i32
+                + 1
+        });
+        // The prepared Wayland read and both listeners own these descriptors through poll.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            break;
+        }
+        ensure!(
+            fds.iter()
+                .all(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0),
+            "Wayland or update channel disconnected"
+        );
+        if fds[0].revents & libc::POLLIN != 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    eprintln!("stage_frames={}", stage.frames);
+    Ok(())
+}
+
+/// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
+pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path) -> Result<Value> {
+    ensure!(
+        (1..=4096).contains(&size.0) && (1..=4096).contains(&size.1) && (1..=4).contains(&scale),
+        "Snapshot size must be 1..4096 and scale 1..4"
+    );
+    let mut scene = InteractiveScene::new();
+    scene.set_scale(scale);
+    scene.apply(nodes)?;
+    let (width, height) = (size.0 * scale, size.1 * scale);
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let pixels = render::offscreen(&gpu, &scene.scene()?, width, height)?;
+    write_png_private(path, width, height, &pixels)?;
+    Ok(
+        json!({"path":path,"width":width,"height":height,"nonblank_pixels":nonblank_pixels(&pixels)}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(ctrl: bool, shift: bool) -> Modifiers {
+        Modifiers {
+            ctrl,
+            shift,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn commands_parse_and_reject_bad_input() -> Result<()> {
+        assert_eq!(
+            Command::parse(&json!({"command":"show","output":"DP-1"}))?,
+            Command::Show {
+                output: Some("DP-1".into())
+            }
+        );
+        assert_eq!(Command::parse(&json!({"command":"hide"}))?, Command::Hide);
+        assert!(Command::parse(&json!({"command":"hide","output":"DP-1"})).is_err());
+        assert!(Command::parse(&json!({"command":"nope"})).is_err());
+        assert!(Command::parse(&json!({"command":"show","output":7})).is_err());
+        assert!(Command::parse(&json!({"command":"inspect","png":"relative.png"})).is_err());
+        assert!(Command::parse(&json!({"command":"inspect","png":"/tmp/x.txt"})).is_err());
+        assert!(
+            Command::parse(&json!({"command":"inspect","png":"/nonexistent-dir/x.png"})).is_err()
+        );
+        assert!(Command::parse(&json!({"command":"inspect","png":"/tmp/x.png"})).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn escape_hides_once_and_tab_cycles_focus() {
+        assert_eq!(
+            translate(Keysym::Escape, None, &mods(false, false), false),
+            KeyAction::Hide
+        );
+        assert_eq!(
+            translate(Keysym::Escape, None, &mods(false, false), true),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            translate(Keysym::Tab, None, &mods(false, false), false),
+            KeyAction::Focus { reverse: false }
+        );
+        assert_eq!(
+            translate(Keysym::Tab, None, &mods(false, true), false),
+            KeyAction::Focus { reverse: true }
+        );
+        assert_eq!(
+            translate(Keysym::ISO_Left_Tab, None, &mods(false, true), false),
+            KeyAction::Focus { reverse: true }
+        );
+    }
+
+    #[test]
+    fn text_and_named_keys_are_distinguished() {
+        let plain = mods(false, false);
+        assert_eq!(
+            translate(Keysym::a, Some("a"), &plain, false),
+            KeyAction::Text("a".into())
+        );
+        assert_eq!(
+            translate(Keysym::space, Some(" "), &plain, false),
+            KeyAction::Text(" ".into())
+        );
+        assert_eq!(
+            translate(Keysym::Return, Some("\r"), &plain, false),
+            KeyAction::Press("Return".into())
+        );
+        assert_eq!(
+            translate(Keysym::BackSpace, Some("\u{8}"), &plain, false),
+            KeyAction::Press("BackSpace".into())
+        );
+        assert_eq!(
+            translate(Keysym::Shift_L, None, &plain, false),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            translate(Keysym::a, Some("\u{1}"), &mods(true, false), false),
+            KeyAction::Press("a".into())
+        );
+        assert_eq!(translate(Keysym::a, None, &plain, false), KeyAction::Ignore);
+    }
+
+    #[test]
+    fn repeater_waits_for_the_delay_then_ticks_at_the_rate() {
+        let mut repeater = Repeater::default();
+        let start = Instant::now();
+        let key = HeldKey {
+            raw_code: 14,
+            keysym: Keysym::BackSpace,
+            utf8: None,
+        };
+        repeater.press(key.clone(), start);
+        assert!(repeater.deadline().is_none(), "no repeat info, no repeat");
+        repeater.set_info(Some((10, 500)));
+        repeater.press(key, start);
+        assert!(repeater.due(start + Duration::from_millis(499)).is_empty());
+        assert_eq!(repeater.due(start + Duration::from_millis(500)).len(), 1);
+        assert_eq!(repeater.due(start + Duration::from_millis(720)).len(), 2);
+        repeater.release(99);
+        assert!(repeater.deadline().is_some());
+        repeater.release(14);
+        assert!(repeater.deadline().is_none());
+    }
+
+    #[test]
+    fn hidden_overlay_claims_no_presented_frame() {
+        let frame = Rendered {
+            channel: "stage".into(),
+            epoch: 1,
+            seq: 2,
+            generation: Some("g".into()),
+            revision: Some(3),
+        };
+        assert_eq!(presented_claim(false, Some(&frame)), Value::Null);
+        assert_eq!(presented_claim(true, None), Value::Null);
+        assert_eq!(presented_claim(true, Some(&frame))["seq"], 2);
+    }
+
+    #[test]
+    fn hidden_viewport_keeps_the_last_real_size() {
+        let (real, nominal) = ((2560, 1440), (1920, 1080));
+        assert_eq!(viewport_size(None, None, nominal), nominal);
+        assert_eq!(viewport_size(Some(real), None, nominal), real);
+        assert_eq!(viewport_size(None, Some(real), nominal), real);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn nonblank_counts_pixels_unlike_the_corner() {
+        assert_eq!(nonblank_pixels(&[]), 0);
+        assert_eq!(nonblank_pixels(&[1, 2, 3, 4, 1, 2, 3, 4]), 0);
+        assert_eq!(nonblank_pixels(&[1, 2, 3, 4, 9, 2, 3, 4, 1, 2, 3, 4]), 1);
+    }
+
+    #[test]
+    fn control_socket_round_trips_and_cleans_up() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("hearth-stage-test-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        fs::set_permissions(
+            &directory,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        let path = directory.join("control.sock");
+        {
+            let server = ControlServer::bind(&path)?;
+            assert!(
+                ControlServer::bind(&path).is_err(),
+                "a live socket is not replaced"
+            );
+            let client_path = path.clone();
+            let client = thread::spawn(move || request(&client_path, &json!({"command":"status"})));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let requests = loop {
+                let taken = server.take();
+                if !taken.is_empty() || Instant::now() > deadline {
+                    break taken;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].command, Command::Status);
+            requests[0].reply.send(json!({"ok":true,"visible":false}))?;
+            let reply = client
+                .join()
+                .map_err(|_| anyhow::anyhow!("client panicked"))??;
+            assert_eq!(reply["visible"], false);
+            let bad = request(&path, &json!({"command":"explode"}))?;
+            assert_eq!(bad["ok"], false);
+        }
+        assert!(!path.exists(), "dropping the server removes its socket");
+        fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_sockets_are_replaced_but_files_are_not() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("hearth-stage-stale-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let stale = directory.join("stale.sock");
+        drop(UnixListener::bind(&stale)?);
+        assert!(stale.exists());
+        prepare_socket(&stale)?;
+        assert!(!stale.exists());
+        let file = directory.join("file");
+        fs::write(&file, b"x")?;
+        assert!(prepare_socket(&file).is_err());
+        fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+}

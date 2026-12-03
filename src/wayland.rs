@@ -141,13 +141,16 @@ fn named_output(outputs: &OutputState, name: &str) -> Result<wl_output::WlOutput
         .with_context(|| format!("Wayland output changed during startup: {name}"))
 }
 
-struct Shutdown {
+pub(crate) struct Shutdown {
     read: UnixStream,
     handlers: Vec<signal_hook::SigId>,
 }
 
 impl Shutdown {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn read_fd(&self) -> std::os::fd::RawFd {
+        self.read.as_raw_fd()
+    }
+    pub(crate) fn new() -> io::Result<Self> {
         let (read, write) = UnixStream::pair()?;
         let mut shutdown = Self {
             read,

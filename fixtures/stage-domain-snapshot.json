@@ -1,0 +1,302 @@
+{
+ "protocol": "weft-stage/1",
+ "generation": "stage-7195-1796266389-f0eac15ccdf9d40c",
+ "revision": 10,
+ "zones": [
+  {
+   "id": "status",
+   "kind": "text",
+   "data": "Deploy window is open",
+   "ports": [
+    {
+     "name": "value",
+     "direction": "in",
+     "type": "string"
+    }
+   ],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "count",
+   "kind": "metric",
+   "data": 42,
+   "ports": [
+    {
+     "name": "value",
+     "direction": "in",
+     "type": "number"
+    }
+   ],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "builds",
+   "kind": "table",
+   "data": {
+    "columns": [
+     "build",
+     "state"
+    ],
+    "rows": [
+     [
+      "a1",
+      "green"
+     ],
+     [
+      "a2",
+      "red"
+     ],
+     [
+      "a3",
+      "green"
+     ]
+    ]
+   },
+   "ports": [
+    {
+     "name": "selection",
+     "direction": "out",
+     "type": "integer"
+    },
+    {
+     "name": "rows",
+     "direction": "in",
+     "type": "table"
+    }
+   ],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "ask",
+   "kind": "form",
+   "data": {
+    "fields": [
+     {
+      "name": "note",
+      "label": "Note",
+      "type": "text",
+      "options": [],
+      "required": true,
+      "placeholder": "say something"
+     },
+     {
+      "name": "env",
+      "label": "Environment",
+      "type": "choice",
+      "options": [
+       "dev",
+       "prod"
+      ],
+      "required": false
+     },
+     {
+      "name": "n",
+      "label": "Count",
+      "type": "integer",
+      "options": [],
+      "required": false
+     },
+     {
+      "name": "urgent",
+      "label": "Urgent",
+      "type": "boolean",
+      "options": [],
+      "required": false
+     }
+    ]
+   },
+   "ports": [
+    {
+     "name": "submit",
+     "direction": "out",
+     "type": "record"
+    },
+    {
+     "name": "values",
+     "direction": "in",
+     "type": "record"
+    }
+   ],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "tools",
+   "kind": "controls",
+   "data": {
+    "buttons": [
+     {
+      "id": "go",
+      "label": "Go"
+     },
+     {
+      "id": "stop"
+     }
+    ]
+   },
+   "ports": [
+    {
+     "name": "press",
+     "direction": "out",
+     "type": "string"
+    }
+   ],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "kpis",
+   "kind": "stats",
+   "data": {
+    "items": [
+     {
+      "label": "p50",
+      "value": 12,
+      "unit": "ms"
+     },
+     {
+      "label": "errors",
+      "value": 0
+     }
+    ]
+   },
+   "ports": [],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "log",
+   "kind": "log",
+   "data": {
+    "lines": [
+     "started",
+     "ready"
+    ]
+   },
+   "ports": [],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  },
+  {
+   "id": "run",
+   "kind": "job",
+   "data": {
+    "title": "Deploy",
+    "state": "running",
+    "progress": 0.4
+   },
+   "ports": [],
+   "revision": 1,
+   "participant": "bot",
+   "access": "creator",
+   "inputs": {},
+   "outputs": {},
+   "render": null,
+   "renders": []
+  }
+ ],
+ "layout": [],
+ "routes": [
+  {
+   "id": "r1",
+   "from": {
+    "zone": "builds",
+    "port": "selection"
+   },
+   "to": {
+    "zone": "count",
+    "port": "value"
+   },
+   "last": null
+  }
+ ],
+ "control": {
+  "locked": true,
+  "driver": null,
+  "epoch": 0
+ },
+ "participants": [
+  {
+   "id": "owner",
+   "kind": "owner",
+   "verified": false,
+   "retired": false,
+   "origin": "owner"
+  },
+  {
+   "id": "bot",
+   "kind": "agent",
+   "verified": false,
+   "retired": false,
+   "origin": "unverified"
+  }
+ ],
+ "decisions": [
+  {
+   "id": "q1",
+   "participant": "bot",
+   "question": "Ship build a2?",
+   "options": [
+    "yes",
+    "no"
+   ],
+   "state": "pending",
+   "answer": null
+  }
+ ],
+ "workspace": "workspace-1796266389-a1",
+ "effects": [
+  {
+   "id": 1,
+   "state": "pending",
+   "type": "write-file",
+   "payload": "(\"/tmp/stage-demo/notes.txt\" \"line one\\nline two\")",
+   "receipt": null
+  },
+  {
+   "id": 2,
+   "state": "approved",
+   "type": "notify",
+   "payload": "(\"Build finished\")",
+   "receipt": "ok"
+  }
+ ]
+}

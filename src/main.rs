@@ -12,8 +12,78 @@ use hearth::{
     workspaces::{Instance, WorkspaceSnapshot},
 };
 
+fn stage_command(args: Vec<String>) -> Result<()> {
+    use hearth::stage_overlay::{default_control_socket, request, snapshot_nodes};
+    use serde_json::{Value, json};
+    let mut args = args.into_iter();
+    let action = args.next().context(STAGE_USAGE)?;
+    let (mut socket, mut output, mut png) = (None::<PathBuf>, None::<String>, None::<String>);
+    let (mut size, mut scale) = ((1920, 1080), 1);
+    let mut positional = Vec::new();
+    let mut inline = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => socket = Some(args.next().context("--socket requires a path")?.into()),
+            "--output" => output = Some(args.next().context("--output requires a name")?),
+            "--png" => png = Some(args.next().context("--png requires an absolute path")?),
+            "--inline" => inline = true,
+            "--scale" => scale = args.next().context("--scale requires 1..4")?.parse()?,
+            "--size" => {
+                let value = args.next().context("--size requires WIDTHxHEIGHT")?;
+                let (w, h) = value
+                    .split_once('x')
+                    .context("--size requires WIDTHxHEIGHT")?;
+                size = (w.parse()?, h.parse()?);
+            }
+            other if !other.starts_with("--") => positional.push(other.to_owned()),
+            other => bail!("Unknown argument: {other}"),
+        }
+    }
+    if action == "snapshot" {
+        let [nodes, out] = positional.as_slice() else {
+            bail!("stage snapshot requires NODES.json OUT.png");
+        };
+        let bytes = std::fs::read(nodes).with_context(|| format!("Cannot read {nodes}"))?;
+        anyhow::ensure!(bytes.len() <= 1024 * 1024, "Nodes file exceeds 1 MiB");
+        let value: Value = serde_json::from_slice(&bytes)?;
+        let list = value.get("nodes").unwrap_or(&value);
+        let list = list.as_array().context("Nodes must be a JSON array")?;
+        let out = std::path::absolute(out)?;
+        println!("{}", snapshot_nodes(list, size, scale, &out)?);
+        return Ok(());
+    }
+    anyhow::ensure!(positional.is_empty(), "{STAGE_USAGE}");
+    let mut message = json!({"command": action});
+    if let Some(output) = output {
+        message["output"] = json!(output);
+    }
+    if let Some(png) = png {
+        message["png"] = json!(std::path::absolute(png)?);
+    }
+    if inline {
+        message["inline"] = json!(true);
+    }
+    let socket = match socket {
+        Some(socket) => socket,
+        None => default_control_socket()?,
+    };
+    let reply = request(&socket, &message)?;
+    println!("{reply}");
+    anyhow::ensure!(reply["ok"] == true, "Overlay refused: {}", reply["error"]);
+    Ok(())
+}
+
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socket PATH] [--output NAME] [--png PATH] [--inline]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
+
 fn main() -> Result<()> {
+    let mut raw = std::env::args().skip(1).peekable();
+    if raw.peek().is_some_and(|first| first == "stage") {
+        return stage_command(raw.skip(1).collect());
+    }
     let mut options = SurfaceOptions::default();
+    let mut stage = false;
+    let mut stage_control: Option<PathBuf> = None;
+    let mut stage_visible = false;
     let mut snapshot: Option<PathBuf> = None;
     let mut show_scene = false;
     let mut zones: Option<PathBuf> = None;
@@ -93,6 +163,15 @@ fn main() -> Result<()> {
                 monitor = Some(args.next().context("--monitor requires an output name")?)
             }
             "--owner-controls" => options.owner_controls = true,
+            "--stage" => stage = true,
+            "--stage-visible" => stage_visible = true,
+            "--stage-control" => {
+                stage_control = Some(
+                    args.next()
+                        .context("--stage-control requires a socket path")?
+                        .into(),
+                )
+            }
             "--animate" => options.animate = true,
             "--animation-snapshots" => {
                 animation_snapshots = Some(
@@ -103,13 +182,49 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
             _ => bail!("Unknown argument: {arg}"),
         }
     }
+    if stage {
+        anyhow::ensure!(
+            snapshot.is_none()
+                && zones.is_none()
+                && workspace_file.is_none()
+                && options.listen.is_none()
+                && !options.workspaces
+                && !options.owner_controls
+                && !show_scene
+                && !options.animate
+                && animation_snapshots.is_none(),
+            "--stage is a standalone overlay mode"
+        );
+        let channel = if options.channel == "widget" {
+            "stage".to_owned()
+        } else {
+            options.channel.clone()
+        };
+        return hearth::stage_overlay::run(hearth::stage_overlay::StageOptions {
+            channel_socket: match options.channel_socket {
+                Some(path) => path,
+                None => hearth::stage_overlay::default_channel_socket()?,
+            },
+            control_socket: match stage_control {
+                Some(path) => path,
+                None => hearth::stage_overlay::default_control_socket()?,
+            },
+            channel,
+            monitor,
+            start_visible: stage_visible,
+        });
+    }
+    anyhow::ensure!(
+        stage_control.is_none() && !stage_visible,
+        "--stage-control and --stage-visible require --stage"
+    );
     anyhow::ensure!(
         !options.owner_controls || (options.view == panel::View::Owner && snapshot.is_none()),
         "--owner-controls requires a native owner view"

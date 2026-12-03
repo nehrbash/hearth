@@ -307,6 +307,9 @@ pub struct InteractiveScene {
     tree: HashMap<String, Vec<usize>>,
     hover: Option<String>,
     pressed: Option<String>,
+    focus: Option<String>,
+    focus_enabled: bool,
+    scale: f32,
     dirty: bool,
 }
 impl InteractiveScene {
@@ -382,8 +385,88 @@ impl InteractiveScene {
         self.nodes = retained;
         self.hover = hover;
         self.pressed = pressed;
+        self.focus = self.focus.take().filter(|key| {
+            self.nodes
+                .iter()
+                .any(|node| node.definition.key == *key && node.definition.input)
+        });
         self.dirty |= changed;
         Ok(changed)
+    }
+    /// Turns on keyboard focus: presses focus input nodes and Tab cycles them.
+    pub fn enable_focus(&mut self) {
+        self.focus_enabled = true;
+    }
+    pub fn focused(&self) -> Option<&str> {
+        self.focus.as_deref()
+    }
+    /// Integer buffer scale; `scene` emits physical-pixel geometry, hit testing stays logical.
+    pub fn set_scale(&mut self, scale: u32) {
+        let scale = scale.clamp(1, 8) as f32;
+        if scale != self.scale() {
+            self.scale = scale;
+            self.dirty = true;
+        }
+    }
+    pub fn scale(&self) -> f32 {
+        if self.scale >= 1.0 { self.scale } else { 1.0 }
+    }
+    fn input_keys(&self) -> Vec<String> {
+        fn visit(scene: &InteractiveScene, parent: Option<&str>, keys: &mut Vec<String>) {
+            for &index in scene.children(parent) {
+                let definition = &scene.nodes[index].definition;
+                if definition.input {
+                    keys.push(definition.key.clone());
+                }
+                if definition.kind == Kind::Group {
+                    visit(scene, Some(&definition.key), keys);
+                }
+            }
+        }
+        let mut keys = Vec::new();
+        visit(self, None, &mut keys);
+        keys
+    }
+    fn move_focus(&mut self, next: Option<String>) -> Vec<InputEvent> {
+        if self.focus == next {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if let Some(key) = self.focus.take() {
+            events.push(InputEvent {
+                key,
+                event: "blur".into(),
+            });
+        }
+        if let Some(key) = next {
+            events.push(InputEvent {
+                key: key.clone(),
+                event: "focus".into(),
+            });
+            self.focus = Some(key);
+        }
+        events
+    }
+    /// Moves focus to the next (or previous) input node in paint order, wrapping.
+    pub fn focus_cycle(&mut self, reverse: bool) -> Vec<InputEvent> {
+        let keys = self.input_keys();
+        if keys.is_empty() {
+            return self.move_focus(None);
+        }
+        let current = self
+            .focus
+            .as_ref()
+            .and_then(|key| keys.iter().position(|k| k == key));
+        let next = match (current, reverse) {
+            (None, false) => 0,
+            (None, true) => keys.len() - 1,
+            (Some(i), false) => (i + 1) % keys.len(),
+            (Some(i), true) => (i + keys.len() - 1) % keys.len(),
+        };
+        self.move_focus(Some(keys[next].clone()))
+    }
+    pub fn blur(&mut self) -> Vec<InputEvent> {
+        self.move_focus(None)
     }
     pub fn advance(&mut self, delta: Seconds) -> FrameChange {
         let mut changed = false;
@@ -425,15 +508,22 @@ impl InteractiveScene {
                 ];
                 let [x, y, width, height] = definition.bounds;
                 let color = node.color.value().0.map(|v| v as f32);
+                let s = scene.scale();
+                let (x, y, width, height) = (
+                    (x + offset[0]) * s,
+                    (y + offset[1]) * s,
+                    width * s,
+                    height * s,
+                );
                 match definition.kind {
                     Kind::Rect => output.push(Node::Rect {
-                        bounds: Bounds::new(x + offset[0], y + offset[1], width, height),
+                        bounds: Bounds::new(x, y, width, height),
                         color,
                     }),
                     Kind::Text => output.push(Node::Text(Label::new(
                         &definition.text,
-                        [x + offset[0], y + offset[1], width, height],
-                        definition.font_size,
+                        [x, y, width, height],
+                        definition.font_size * s,
                         color.map(|v| (v * 255.0).round() as u8),
                     ))),
                     Kind::Group => collect(scene, Some(&definition.key), offset, output)?,
@@ -443,7 +533,7 @@ impl InteractiveScene {
                             .as_ref()
                             .ok_or_else(|| anyhow::anyhow!("Missing retained image"))?;
                         output.push(Node::Image {
-                            bounds: Bounds::new(x + offset[0], y + offset[1], width, height),
+                            bounds: Bounds::new(x, y, width, height),
                             image: image.clone(),
                             source: Bounds::new(
                                 0.0,
@@ -504,6 +594,7 @@ impl InteractiveScene {
             self.hit(x, y)
         };
         let mut events = Vec::new();
+        let mut focus_target: Option<Option<String>> = None;
         let mut emit = |key: String, event: &str| {
             events.push(InputEvent {
                 key,
@@ -523,6 +614,9 @@ impl InteractiveScene {
             PointerKind::Press => {
                 if self.pressed.is_none() {
                     self.pressed = hit.clone();
+                    if self.focus_enabled && self.focus != hit {
+                        focus_target = Some(hit.clone());
+                    }
                     if let Some(key) = hit {
                         emit(key, "press");
                     }
@@ -542,6 +636,9 @@ impl InteractiveScene {
                 }
             }
             PointerKind::Move => {}
+        }
+        if let Some(target) = focus_target {
+            events.extend(self.move_focus(target));
         }
         for node in &mut self.nodes {
             let before = (node.color.value(), node.x.value(), node.y.value());

@@ -4,7 +4,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:export (make-ui-client ui-connect! ui-close! ui-patch! ui-inspect! ui-subscribe!
-            ui-receive ui-send! ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
+            ui-receive ui-send! ui-nodes ui-data ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
             ui-field ui-reader ui-read-json ui-write-json!))
 
 (define limit 1048576)

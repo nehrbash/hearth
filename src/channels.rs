@@ -184,6 +184,74 @@ impl ChannelListener {
         }
         self.send(json!({"type":"input","channel":channel,"epoch":epoch,"seq":seq,"key":key,"event":event,"x":x,"y":y}))
     }
+    /// Relays a keyboard or focus event for the displayed state. `extra` carries
+    /// `text`, `name`, `modifiers`, `repeat`, `generation` and `revision` only.
+    pub fn send_input_event(
+        &self,
+        snapshot: &ChannelSnapshot,
+        key: &str,
+        event: &str,
+        position: (f64, f64),
+        extra: &Value,
+    ) -> bool {
+        let Some(extra) = extra.as_object() else {
+            return false;
+        };
+        if !snapshot.connected
+            || !position.0.is_finite()
+            || !position.1.is_finite()
+            || key.is_empty()
+            || key.len() > 128
+            || !matches!(
+                event,
+                "hover_enter"
+                    | "hover_leave"
+                    | "press"
+                    | "release"
+                    | "activate"
+                    | "cancel"
+                    | "focus"
+                    | "blur"
+                    | "text"
+                    | "keypress"
+            )
+            || !extra.iter().all(|(name, value)| match name.as_str() {
+                "text" => value.as_str().is_some_and(|v| v.len() <= 256),
+                "name" => value.as_str().is_some_and(|v| v.len() <= 64),
+                "modifiers" => value.as_array().is_some_and(|v| {
+                    v.len() <= 8
+                        && v.iter()
+                            .all(|m| matches!(m.as_str(), Some("ctrl" | "alt" | "shift" | "logo")))
+                }),
+                "repeat" => value.is_boolean(),
+                "generation" => value.as_str().is_some_and(|v| v.len() <= 256),
+                "revision" => value.is_u64(),
+                _ => false,
+            })
+        {
+            return false;
+        }
+        let mut message = json!({"type":"input","channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,
+            "key":key,"event":event,"x":position.0,"y":position.1});
+        if let Some(object) = message.as_object_mut() {
+            object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        self.send(message)
+    }
+    /// Tells the producer the surface geometry and visibility; routed like a presentation receipt.
+    pub fn send_viewport(
+        &self,
+        snapshot: &ChannelSnapshot,
+        size: (u32, u32),
+        scale: u32,
+        visible: bool,
+    ) -> bool {
+        if !snapshot.connected || size.0 == 0 || size.1 == 0 || scale == 0 {
+            return false;
+        }
+        self.send(json!({"type":"viewport","channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,
+            "width":size.0,"height":size.1,"scale":scale,"visible":visible,"_connection":snapshot.connection_id}))
+    }
     pub fn mark_presented_snapshot(&self, snapshot: &ChannelSnapshot, frame_ms: f64) -> bool {
         if !frame_ms.is_finite() || frame_ms < 0.0 || !snapshot.connected {
             return false;
@@ -549,7 +617,9 @@ fn run(
                 let same_epoch =
                     event.get("epoch").and_then(Value::as_u64) == Some(stored.snapshot.epoch);
                 let seq = event.get("seq").and_then(Value::as_u64);
-                if event["type"] == "presented" && event.get("_connection").is_some() {
+                if matches!(event["type"].as_str(), Some("presented" | "viewport"))
+                    && event.get("_connection").is_some()
+                {
                     same_epoch
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
