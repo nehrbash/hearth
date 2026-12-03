@@ -4,7 +4,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:export (make-ui-client ui-connect! ui-close! ui-patch! ui-inspect! ui-subscribe!
-            ui-receive ui-send! ui-nodes ui-data ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
+            ui-receive ui-send! ui-capabilities ui-nodes ui-data ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
             ui-field ui-reader ui-read-json ui-write-json!))
 
 (define limit 1048576)
@@ -30,17 +30,18 @@
   (make-wire port (make-bytevector 0)))
 
 (define-record-type <ui-client>
-  (%make-ui path channel nodes data committed-nodes committed-data pending applied epoch seq wire session) ui-client?
+  (%make-ui path channel nodes data committed-nodes committed-data pending applied epoch seq wire session capabilities) ui-client?
   (path ui-path) (channel ui-channel) (nodes ui-nodes set-ui-nodes!) (data ui-data set-ui-data!)
   (committed-nodes ui-committed-nodes set-ui-committed-nodes!)
   (committed-data ui-committed-data set-ui-committed-data!) (pending ui-pending set-ui-pending!)
   (applied ui-applied-seq set-ui-applied!)
   (epoch ui-epoch set-ui-epoch!) (seq ui-seq set-ui-seq!)
-  (wire ui-wire set-ui-wire!) (session ui-session-id set-ui-session!))
+  (wire ui-wire set-ui-wire!) (session ui-session-id set-ui-session!)
+  (capabilities ui-capabilities set-ui-capabilities!))
 
 (define (make-ui-client path channel nodes data)
   (require (and (string? path) (string? channel) (> (string-length channel) 0) (vector? nodes)) "Invalid UI client arguments")
-  (%make-ui path channel nodes data nodes data '() 0 0 0 #f #f))
+  (%make-ui path channel nodes data nodes data '() 0 0 0 #f #f '()))
 (define (ui-port client) (and (ui-wire client) (wire-port (ui-wire client))))
 (define (ready? port write? deadline)
   (let* ((left (max 0 (- deadline (monotonic-us))))
@@ -111,7 +112,8 @@
   (rollback! client)
   (when (ui-wire client)
     (catch #t (lambda () (close-port (ui-port client))) (lambda _ #f)))
-  (set-ui-wire! client #f))
+  (set-ui-wire! client #f)
+  (set-ui-capabilities! client '()))
 (define (ui-send! client value)
   (require (ui-port client) "UI client is disconnected")
   (catch #t
@@ -134,7 +136,9 @@
             ((equal? (ui-field message "status") "rejected") (rollback! client))))))
     message))
 
-(define (ui-connect! client)
+;; ADAPT, when given, receives the renderer's negotiated capabilities and returns (values NODES DATA) for
+;; the baseline, so nothing built for a previous renderer is sent to one that cannot draw it.
+(define* (ui-connect! client #:key adapt)
   (ui-close! client)
   (let ((port (socket AF_UNIX SOCK_STREAM 0)))
     (fcntl port F_SETFL (logior O_NONBLOCK (fcntl port F_GETFL)))
@@ -153,7 +157,14 @@
                    "Renderer does not support UI protocol v2")
           (require (every (lambda (capability) (member capability (vector->list (ui-field hello "capabilities"))))
                           '("channels" "patch" "inspect" "input")) "Renderer is missing required UI capabilities")
+          (set-ui-capabilities! client (vector->list (ui-field hello "capabilities")))
           (set-ui-session! client (ui-field hello "session_id")))
+        (when adapt
+          (call-with-values (lambda () (adapt (ui-capabilities client)))
+            (lambda (nodes data)
+              (require (vector? nodes) "UI adapter must return a node array")
+              (set-ui-nodes! client nodes) (set-ui-data! client data)
+              (set-ui-committed-nodes! client nodes) (set-ui-committed-data! client data))))
         (let ((epoch (max (+ 1 (ui-epoch client)) (epoch-now))))
           (require (<= epoch 18446744073709551615) "UI epoch exhausted")
           (set-ui-epoch! client epoch))

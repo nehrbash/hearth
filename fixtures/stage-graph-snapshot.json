@@ -1,0 +1,190 @@
+{
+  "protocol": "weft-stage/1",
+  "generation": "stage-29333-1796288840-9f399ff9bd9770e1",
+  "revision": 4,
+  "stageRevision": 4,
+  "render_seq": 0,
+  "zones": [
+    {
+      "id": "deps",
+      "kind": "graph",
+      "data": {
+        "nodes": [
+          {
+            "id": "app",
+            "label": "Application"
+          },
+          {
+            "id": "db",
+            "label": "Database"
+          },
+          {
+            "id": "cache",
+            "label": "cache"
+          },
+          {
+            "id": "queue",
+            "label": "Job queue"
+          }
+        ],
+        "edges": [
+          {
+            "from": "app",
+            "to": "db",
+            "label": "sql"
+          },
+          {
+            "from": "app",
+            "to": "db",
+            "label": "migrate"
+          },
+          {
+            "from": "app",
+            "to": "cache",
+            "label": ""
+          },
+          {
+            "from": "queue",
+            "to": "app",
+            "label": ""
+          },
+          {
+            "from": "queue",
+            "to": "queue",
+            "label": "retry"
+          }
+        ]
+      },
+      "ports": [
+        {
+          "name": "selection",
+          "direction": "out",
+          "type": "string",
+          "fields": null,
+          "available": true,
+          "reason": null
+        },
+        {
+          "name": "node",
+          "direction": "out",
+          "type": "record",
+          "fields": [
+            {
+              "name": "id",
+              "type": "text",
+              "required": true
+            },
+            {
+              "name": "label",
+              "type": "text",
+              "required": true
+            },
+            {
+              "name": "in_degree",
+              "type": "integer",
+              "required": true
+            },
+            {
+              "name": "out_degree",
+              "type": "integer",
+              "required": true
+            }
+          ],
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 1,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {},
+      "outputs": {
+        "node": {
+          "id": "app",
+          "label": "Application",
+          "in_degree": 1,
+          "out_degree": 3
+        },
+        "selection": "app"
+      },
+      "render": null,
+      "renders": []
+    },
+    {
+      "id": "detail",
+      "kind": "inspector",
+      "data": {
+        "entries": []
+      },
+      "ports": [
+        {
+          "name": "value",
+          "direction": "in",
+          "type": "record",
+          "fields": null,
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 2,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {
+        "value": {
+          "id": "app",
+          "label": "Application",
+          "in_degree": 1,
+          "out_degree": 3
+        }
+      },
+      "outputs": {},
+      "render": null,
+      "renders": []
+    }
+  ],
+  "layout": [],
+  "routes": [
+    {
+      "id": "deps-detail",
+      "from": {
+        "zone": "deps",
+        "port": "node"
+      },
+      "to": {
+        "zone": "detail",
+        "port": "value"
+      },
+      "state": "active",
+      "reason": null,
+      "last": {
+        "id": "app",
+        "label": "Application",
+        "in_degree": 1,
+        "out_degree": 3
+      }
+    }
+  ],
+  "control": {
+    "locked": true,
+    "driver": "owner",
+    "connection": "cli",
+    "epoch": 1
+  },
+  "participants": [
+    {
+      "id": "owner",
+      "kind": "owner",
+      "verified": false,
+      "retired": false,
+      "origin": "owner"
+    },
+    {
+      "id": "writer",
+      "kind": "agent",
+      "verified": false,
+      "retired": false,
+      "origin": "unverified"
+    }
+  ],
+  "decisions": []
+}

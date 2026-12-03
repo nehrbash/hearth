@@ -14,7 +14,7 @@
             stage-driving stage-may-arrange? stage-acquiring? stage-control-pending? stage-driving-epoch stage-layout-optimistic stage-layout-optimistic-set!
             stage-draft stage-draft-set! stage-answer-draft stage-answer-draft-set! stage-focus stage-focus-set! stage-selection stage-selection-set!
             stage-pending-decision stage-pending-decision-set! stage-form-error stage-form-error-set!
-            stage-look-report stage-image stage-image-bad! stage-image-renderer-reset! stage-image-fetch! stage-images-supported? reply-error-text))
+            stage-look-report stage-image stage-capture-bad! stage-capture-bad stage-capture-renderer-reset! stage-graph stage-image-fetch! stage-images-supported? reply-error-text))
 
 (define stage-protocol "weft-stage/1")
 (define max-zones 64) (define max-routes 256) (define max-participants 128) (define max-decisions 128)
@@ -22,10 +22,9 @@
 
 (define supported-kinds
   '("text" "metric" "stats" "table" "form" "controls" "log" "code" "diff" "transcript" "timeline"
-    "job" "chart" "inspector" "wiring" "image"))
+    "job" "chart" "inspector" "wiring" "image" "graph"))
 (define unsupported-kinds
   '(("map" . "needs tile and projection primitives")
-    ("graph" . "needs line or edge primitives")
     ("audio" . "no audio output primitive") ("video" . "no video primitive")
     ("pdf" . "no document primitive") ("terminal" . "no terminal cell primitive")
     ("canvas" . "agent-drawn canvas needs a sandboxed renderer")
@@ -79,6 +78,35 @@
              (uint? (f d "bytes")) (<= 1 (f d "bytes") max-image-png)
              (string? (f d "alt")) (<= 1 (string-length (f d "alt")) 512))
         (string-append "Invalid image metadata on zone " zone)))
+(define max-graph-nodes 64) (define max-graph-edges 128) (define max-graph-text 64) (define max-graph-parallel 4)
+;; A malformed graph is one zone's problem, never a reason to refuse the snapshot:
+;; (ok NODES . EDGES) with NODES = ((ID . LABEL) ...) and EDGES = ((FROM TO LABEL) ...), or (bad . MESSAGE).
+(define (stage-graph data)
+  (let* ((d (and (list? data) (pair? data) (pair? (car data)) data))
+         (ns (and d (f d "nodes"))) (es (and d (f d "edges"))))
+    (define (text-ok? v) (and (string? v) (<= (string-length v) max-graph-text)))
+    (define (label-of value default)
+      (let ((entry (and (list? value) (or (assoc "label" value) (assq 'label value)))))
+        (if entry (cdr entry) default)))
+    (define (bad . parts) (cons 'bad (apply string-append parts)))
+    (cond
+      ((not (and (vector? ns) (vector? es))) (bad "graph data needs nodes and edges arrays"))
+      ((> (vector-length ns) max-graph-nodes) (bad "graph has more than 64 nodes"))
+      ((> (vector-length es) max-graph-edges) (bad "graph has more than 128 edges"))
+      (else
+       (let ((nodes (map (lambda (n) (cons (f n "id") (label-of n (f n "id")))) (vector->list ns))))
+         (cond
+           ((not (every (lambda (n) (and (string? (car n)) (positive? (string-length (car n))) (text-ok? (car n)) (text-ok? (cdr n)))) nodes))
+            (bad "graph node ids and labels must be text of at most 64 characters"))
+           ((not (= (length nodes) (length (delete-duplicates (map car nodes))))) (bad "graph node ids are not unique"))
+           (else
+            (let ((edges (map (lambda (e) (list (f e "from") (f e "to") (label-of e ""))) (vector->list es))))
+              (cond
+                ((not (every (lambda (e) (and (assoc (car e) nodes) (assoc (cadr e) nodes) (text-ok? (caddr e)))) edges))
+                 (bad "graph edges must join existing nodes and have labels of at most 64 characters"))
+                ((any (lambda (e) (> (length (filter (lambda (x) (and (equal? (car x) (car e)) (equal? (cadr x) (cadr e)))) edges)) max-graph-parallel)) edges)
+                 (bad "graph has more than 4 parallel edges between two nodes"))
+                (else (cons 'ok (cons nodes edges))))))))))))
 (define (validate-endpoint e zones)
   (need (and (name? (f e "zone")) (name? (f e "port"))) "Invalid route endpoint")
   (need (member (f e "zone") zones) "Route names an unknown zone"))
@@ -225,21 +253,28 @@
 (define (prune-images! st)
   (let ((refs (image-refs (stage-snapshot st))))
     (for-each (lambda (k) (ui-put! st k (keep-current refs (ui-ref st k '()))))
-              '(images image-fetch image-failed image-bad))))
+              '(images image-fetch image-failed))
+    (ui-put! st 'capture-bad
+             (let ((zones (map (lambda (z) (f z "id")) (vector->list (or (and (stage-snapshot st) (f (stage-snapshot st) "zones")) #())))))
+               (filter (lambda (p) (member (car (car p)) zones)) (ui-ref st 'capture-bad '()))))))
 (define (stage-images-supported? st) (and (member "image" (ui-ref st 'bridge-methods '())) #t))
 ;; One of: (ready . BASE64) (pending) (unsupported . WHY) (failed . WHY) (bad . WHY).
 (define (stage-image st zone)
   (let* ((ref (assoc zone (image-refs (stage-snapshot st)))) (lookup (lambda (k) (and ref (assoc-ref (ui-ref st k '()) ref)))))
     (cond ((not ref) '(unsupported . "not an image zone"))
-          ((lookup 'image-bad) => (lambda (why) (cons 'bad why)))
+          ((lookup 'capture-bad) => (lambda (why) (cons 'bad why)))
           ((lookup 'images) => (lambda (b64) (cons 'ready b64)))
           ((lookup 'image-failed) => (lambda (e) (cons 'failed (car e))))
           ((not (stage-images-supported? st)) '(unsupported . "this stage bridge cannot fetch image bytes"))
           (else '(pending)))))
-(define (stage-image-bad! st zone sha why)
-  (when (member (cons zone sha) (image-refs (stage-snapshot st)))
-    (ui-put! st 'image-bad (acons (cons zone sha) why (alist-delete (cons zone sha) (ui-ref st 'image-bad '()))))))
-(define (stage-image-renderer-reset! st) (ui-put! st 'image-bad '()))
+;; REF is (ZONE . IDENTITY): an image's sha or a graph's structured identity.
+(define max-capture-bad 128)
+(define (stage-capture-bad! st ref why)
+  (when (stage-zone st (car ref))
+    (let ((kept (alist-delete ref (ui-ref st 'capture-bad '()))))
+      (ui-put! st 'capture-bad (let ((all (acons ref why kept))) (if (> (length all) max-capture-bad) (take all max-capture-bad) all))))))
+(define (stage-capture-bad st ref) (assoc-ref (ui-ref st 'capture-bad '()) ref))
+(define (stage-capture-renderer-reset! st) (ui-put! st 'capture-bad '()))
 (define (now-seconds) (let ((t (gettimeofday))) (+ (car t) (/ (cdr t) 1000000.))))
 ;; A failed fetch is retried after 1, 2, 4 ... 60 seconds; the ref keeps its failure text meanwhile.
 (define (retry-delay attempts) (min 60 (expt 2 (max 0 (- attempts 1)))))
@@ -249,7 +284,8 @@
   (when (and (eq? (stage-bridge-state st) 'ready) (stage-images-supported? st))
     (for-each
       (lambda (ref)
-        (unless (or (any (lambda (k) (assoc ref (ui-ref st k '()))) '(images image-fetch image-bad))
+        (unless (or (any (lambda (k) (assoc ref (ui-ref st k '()))) '(images image-fetch))
+                (assoc ref (ui-ref st 'capture-bad '()))
                     (let ((e (assoc-ref (ui-ref st 'image-failed '()) ref))) (and e (< now (cddr e))))
                     (>= (length (ui-ref st 'image-fetch '())) 2)
                     (>= (length (stage-pending st)) 12))
