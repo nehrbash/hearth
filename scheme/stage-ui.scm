@@ -777,10 +777,10 @@
             (unless (memq key '(quit interrupt))
               (format (current-error-port) "stage: render deferred (~a)~%" key)
               (when (ui-port client) (catch #t (lambda () (ui-receive client #:timeout 0)) (lambda _ (ui-close! client))))))))
-      (when (and bridge (eq? 'ready (stage-bridge-state st)) (stage-idle? st))
+      (when (and bridge (memq (stage-bridge-state st) '(ready awaiting-snapshot)) (stage-idle? st))
         (let ((now (monotonic)))
           (cond
-            ((and report-due (>= (- now last-report) 0.5) (ui-port client))
+            ((and (eq? 'ready (stage-bridge-state st)) report-due (>= (- now last-report) 0.5) (ui-port client))
              (set! last-report now) (set! report-due #f)
              (catch #t (lambda () (ui-inspect! client "report")) (lambda _ #f)))
             ((>= (- now last-poll) 0.1)

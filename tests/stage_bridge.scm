@@ -40,7 +40,7 @@
 (when (zero? pid)
   (dup2 (fileno (open error-path (logior O_WRONLY O_CREAT O_TRUNC) #o600)) 2)
   (execlp "guile" "guile" "-L" "scheme" "-c" "(use-modules (stage-ui)) (stage-main (cdr (command-line)))" path "--inspect" "tests/stage-mock-inspect" "--bridge"
-          "guile" "--no-auto-compile" "-L" "scheme" "tests/stage-mock-bridge.scm" "s1" "normal"))
+          "guile" "--no-auto-compile" "-L" "scheme" "tests/stage-mock-bridge.scm" "s1" "fail-initial-snapshot"))
 (define epoch 0) (define seq 0) (define nodes-seen 0)
 (define renderer
   (call-with-new-thread
@@ -80,6 +80,7 @@
       ((> tries 200) (kill pid SIGTERM) (error "controller never reported a render look"))
       (else (usleep 200000) (wait (+ tries 1))))))
 (kill pid SIGTERM) (waitpid pid)
+(check (string-contains reports "initial snapshot unavailable") "controller recovers when the first workspace snapshot fails")
 (check (string-contains reports "\"method\":\"renderer-report\"") "renderer report relayed through the bridge")
 (check (string-contains reports "\"zone\":\"builds\"") "reports are per zone")
 (check (string-contains reports "\"state\":\"offscreen\"") "unpresented renderer reports offscreen, never presented")
