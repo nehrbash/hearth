@@ -432,4 +432,33 @@
   (let* ((c (car (stage-input! st '(submit "ask") '()))) (v (pf c "value")))
     (check (equal? "typed" (ui-field v "note")) "local draft overrides the routed value")))
 
+;;; effect and bound limits follow the host contract
+(let* ((ok? (lambda (snap) (not (fails? (lambda () (stage-validate-snapshot snap))))))
+       (eff (lambda (id state . extra) `((id . ,id) (state . ,state) (type . "notify") ,@extra)))
+       (with (lambda (effects) (put (fixture) "effects" (list->vector effects))))
+       (big (lambda (n) (make-string n #\a))))
+  (check (ok? (with (list (eff 1 "pending" `(payload . ,(big 196608)))))) "one 192 KiB pending payload fits")
+  (check (not (ok? (with (list (eff 1 "pending" `(payload . ,(big 196609))))))) "payload over the budget is refused")
+  (check (not (ok? (with (list (eff 1 "pending" `(payload . ,(big 100000))) (eff 2 "executing" `(payload . ,(big 100000))))))) "live payloads share one budget")
+  (check (ok? (with (map (lambda (i) (eff i "completed" '(summarized . #t))) (iota 256)))) "256 summarized rows fit")
+  (check (not (ok? (with (map (lambda (i) (eff i "completed" '(summarized . #t))) (iota 257))))) "257 effects refused")
+  (check (ok? (with (list (eff 1 "failed" '(summarized . #t)) (eff 2 "interrupted" '(summarized . #t)) (eff 3 "rejected" '(summarized . #t))))) "decided rows may be summaries")
+  (check (not (ok? (with (list (eff 1 "pending" '(summarized . #t)))))) "pending row cannot be a summary")
+  (check (not (ok? (with (list (eff 1 "executing"))))) "executing row needs its payload")
+  (check (ok? (put (fixture) "participants" (list->vector (map (lambda (i) `((id . ,(format #f "p~a" i)) (kind . "agent"))) (iota 128))))) "128 participants fit")
+  (check (not (ok? (put (fixture) "participants" (list->vector (map (lambda (i) `((id . ,(format #f "p~a" i)) (kind . "agent"))) (iota 129)))))) "129 participants refused"))
+
+(let ((st (make-stage)))
+  (handshake! st #t (put (put (fixture) "workspace" "w1")
+                         "effects" (vector '((id . 1) (state . "interrupted") (type . "notify") (summarized . #t)))))
+  (check (has-text? (stage-scene st) "interrupted: may have executed") "interrupted effect is shown as possibly executed")
+  (check (not (has-text? (stage-scene st) "Approve notify")) "interrupted effect offers no approval"))
+
+;;; identifiers and texts are bounded in characters, as in the core
+(let* ((ok? (lambda (snap) (not (fails? (lambda () (stage-validate-snapshot snap))))))
+       (uni (lambda (n) (make-string n #\é))))
+  (check (ok? (zone-put (fixture) "count" "participant" (uni 128))) "128 multibyte characters are a valid identifier")
+  (check (not (ok? (zone-put (fixture) "count" "participant" (uni 129)))) "129 characters are refused")
+  (check (ok? (put (fixture) "decisions" (vector `((id . ,(uni 128)) (question . ,(uni 4096)) (state . "pending") (options . #(,(uni 100))))))) "multibyte question within 4096 characters"))
+
 (display "stage tests passed\n")

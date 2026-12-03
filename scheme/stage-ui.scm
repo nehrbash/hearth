@@ -304,6 +304,12 @@
 
 (define (pending-effects snap)
   (filter (lambda (e) (equal? (f e "state") "pending")) (arr (f snap "effects"))))
+(define (effect-warning snap)
+  (let* ((es (arr (f snap "effects"))) (n (lambda (state) (length (filter (lambda (e) (equal? (f e "state") state)) es))))
+         (i (n "interrupted")) (x (n "executing")))
+    (cond ((> i 0) (format #f "~a interrupted: may have executed" i))
+          ((> x 0) (format #f "~a effect executing" x))
+          (else #f))))
 (define (effect-expected e) (string-append "(" (f e "type") " " (f e "payload") ")"))
 (define (render-sidebar! st x y w h owner?)
   (let ((snap (stage-snapshot st)))
@@ -326,7 +332,9 @@
         (text! (+ x 12) top (- w 24) (format #f "Waiting for you: ~a" (length items)) 16 (if (null? items) muted amber) 1)
         (let-values (((start n bh) (paged! st "waiting" (length items) (lambda (hh) (max 1 (quotient hh 40))) (+ x 12) (+ top 28) (- w 24) (- (+ y h) top 36))))
           (for-each (lambda (item i) (button! (+ x 12) (+ top 30 (* i 40)) (- w 24) 34 (car item) moss-dim (cdr item) 1))
-                    (slice items start n) (iota n)))))))
+                    (slice items start n) (iota n)))
+        (let ((warn (effect-warning snap)))
+          (when warn (text! (+ x 12) (+ y h -20) (- w 24) warn 12 danger 1)))))))
 
 (define (render-bay! st x y w h owner?)
   (let ((snap (stage-snapshot st)) (pick (or (stage-selection st) '(#f . #f))))

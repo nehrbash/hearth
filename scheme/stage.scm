@@ -16,8 +16,8 @@
             stage-look-report))
 
 (define stage-protocol "weft-stage/1")
-(define max-zones 64) (define max-routes 256) (define max-participants 64) (define max-decisions 32)
-(define max-text 16384)
+(define max-zones 64) (define max-routes 256) (define max-participants 128) (define max-decisions 128)
+(define max-effects 256) (define max-effect-payload 196608)
 
 (define supported-kinds
   '("text" "metric" "stats" "table" "form" "controls" "log" "code" "diff" "transcript" "timeline"
@@ -48,7 +48,8 @@
 (define (f value key) (and (list? value) (ui-field value key)))
 (define (fail . parts) (error (apply string-append (map (lambda (p) (if (string? p) p (object->string p))) parts))))
 (define (need ok message) (unless ok (error message)))
-(define (text? v limit) (and (string? v) (<= (bytevector-length (string->utf8 v)) limit)))
+(define (text? v limit) (and (string? v) (<= (string-length v) limit)))
+(define (utf8-text? v limit) (and (string? v) (<= (bytevector-length (string->utf8 v)) limit)))
 (define (name? v) (and (text? v 128) (not (string-null? v))))
 (define (uint? v) (and (integer? v) (exact? v) (>= v 0) (<= v 18446744073709551615)))
 (define (num? v) (and (real? v) (not (nan? v)) (not (inf? v)) (< (abs v) 1000000)))
@@ -99,16 +100,24 @@
   (for-each (lambda (p) (need (and (name? (f p "id")) (name? (f p "kind"))) "Invalid participant"))
             (vlist (f s "participants") "participants" max-participants))
   (when (f s "effects")
-    (for-each
-      (lambda (e)
-        (need (and (integer? (f e "id")) (name? (f e "state")) (name? (f e "type")) (text? (f e "payload") max-text)) "Invalid effect"))
-      (vlist (f s "effects") "effects" 64))
+    (let ((live-bytes 0))
+      (for-each
+        (lambda (e)
+          (let ((live? (member (f e "state") '("pending" "executing"))) (payload (f e "payload")))
+            (need (and (integer? (f e "id")) (name? (f e "state")) (name? (f e "type"))) "Invalid effect")
+            (cond (live?
+                   (need (and (utf8-text? payload max-effect-payload) (not (f e "summarized")))
+                         "Undecided effects must carry their exact payload")
+                   (set! live-bytes (+ live-bytes (bytevector-length (string->utf8 payload)))))
+                  (else (need (or (not payload) (utf8-text? payload max-effect-payload)) "Invalid effect payload")))))
+        (vlist (f s "effects") "effects" max-effects))
+      (need (<= live-bytes max-effect-payload) "Undecided effect payloads exceed their budget"))
     (need (name? (f s "workspace")) "Effects need the workspace generation"))
   (for-each
     (lambda (d)
-      (need (and (name? (f d "id")) (text? (f d "question") max-text)
+      (need (and (name? (f d "id")) (text? (f d "question") 4096)
                  (member (f d "state") '("pending" "answered" "cancelled"))) "Invalid decision")
-      (for-each (lambda (o) (need (text? o 256) "Invalid decision option")) (vlist (f d "options") "options" 16)))
+      (for-each (lambda (o) (need (text? o 4096) "Invalid decision option")) (vlist (f d "options") "options" 16)))
     (vlist (f s "decisions") "decisions" max-decisions))
   s)
 
@@ -140,7 +149,7 @@
 (define (stage-draft st zone field) (assoc-ref (ui-ref st 'drafts '()) (cons zone field)))
 (define (stage-draft-set! st zone field value)
   (need (or (string? value) (boolean? value)) "Draft must be text or boolean")
-  (when (string? value) (need (text? value 4096) "Draft exceeds 4096 bytes"))
+  (when (string? value) (need (text? value 4096) "Draft exceeds 4096 characters"))
   (ui-put! st 'drafts (acons (cons zone field) value
                              (filter (lambda (p) (not (equal? (car p) (cons zone field)))) (ui-ref st 'drafts '())))))
 (define (clear-drafts! st zone)
