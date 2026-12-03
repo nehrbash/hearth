@@ -1,0 +1,308 @@
+{
+  "protocol": "weft-stage/1",
+  "generation": "stage-23430-1796284195-84bc64ed1facc86d",
+  "revision": 9,
+  "stageRevision": 9,
+  "render_seq": 0,
+  "zones": [
+    {
+      "id": "hosts",
+      "kind": "table",
+      "data": {
+        "columns": [
+          "host",
+          "cpu",
+          "state"
+        ],
+        "rows": [
+          [
+            "dell",
+            3,
+            "up"
+          ],
+          [
+            "kvm",
+            7,
+            "down"
+          ],
+          [
+            "rack",
+            1,
+            "up"
+          ]
+        ]
+      },
+      "ports": [
+        {
+          "name": "selection",
+          "direction": "out",
+          "type": "integer",
+          "fields": null,
+          "available": true,
+          "reason": null
+        },
+        {
+          "name": "row",
+          "direction": "out",
+          "type": "record",
+          "fields": [
+            {
+              "name": "host",
+              "type": "any",
+              "required": true
+            },
+            {
+              "name": "cpu",
+              "type": "any",
+              "required": true
+            },
+            {
+              "name": "state",
+              "type": "any",
+              "required": true
+            }
+          ],
+          "available": true,
+          "reason": null
+        },
+        {
+          "name": "rows",
+          "direction": "in",
+          "type": "table",
+          "fields": null,
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 1,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {},
+      "outputs": {
+        "row": {
+          "host": "kvm",
+          "cpu": 7,
+          "state": "down"
+        },
+        "selection": 1
+      },
+      "render": null,
+      "renders": []
+    },
+    {
+      "id": "detail",
+      "kind": "inspector",
+      "data": {
+        "entries": []
+      },
+      "ports": [
+        {
+          "name": "value",
+          "direction": "in",
+          "type": "record",
+          "fields": null,
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 2,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {
+        "value": {
+          "host": "kvm",
+          "cpu": 7,
+          "state": "down"
+        }
+      },
+      "outputs": {},
+      "render": null,
+      "renders": []
+    },
+    {
+      "id": "pick",
+      "kind": "form",
+      "data": {
+        "fields": [
+          {
+            "name": "who",
+            "label": "Who",
+            "type": "text",
+            "options": [],
+            "required": false
+          }
+        ]
+      },
+      "ports": [
+        {
+          "name": "submit",
+          "direction": "out",
+          "type": "record",
+          "fields": [
+            {
+              "name": "who",
+              "type": "text",
+              "required": false
+            }
+          ],
+          "available": true,
+          "reason": null
+        },
+        {
+          "name": "values",
+          "direction": "in",
+          "type": "record",
+          "fields": [
+            {
+              "name": "who",
+              "type": "text",
+              "required": false
+            }
+          ],
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 1,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {},
+      "outputs": {
+        "submit": {
+          "who": "me"
+        }
+      },
+      "render": null,
+      "renders": []
+    },
+    {
+      "id": "ask",
+      "kind": "form",
+      "data": {
+        "fields": [
+          {
+            "name": "who",
+            "label": "Who",
+            "type": "text",
+            "options": [],
+            "required": false
+          },
+          {
+            "name": "n",
+            "label": "N",
+            "type": "integer",
+            "options": [],
+            "required": true
+          }
+        ]
+      },
+      "ports": [
+        {
+          "name": "submit",
+          "direction": "out",
+          "type": "record",
+          "fields": [
+            {
+              "name": "who",
+              "type": "text",
+              "required": false
+            },
+            {
+              "name": "n",
+              "type": "integer",
+              "required": true
+            }
+          ],
+          "available": true,
+          "reason": null
+        },
+        {
+          "name": "values",
+          "direction": "in",
+          "type": "record",
+          "fields": [
+            {
+              "name": "who",
+              "type": "text",
+              "required": false
+            },
+            {
+              "name": "n",
+              "type": "integer",
+              "required": true
+            }
+          ],
+          "available": true,
+          "reason": null
+        }
+      ],
+      "revision": 3,
+      "participant": "writer",
+      "access": "creator",
+      "inputs": {},
+      "outputs": {},
+      "render": null,
+      "renders": []
+    }
+  ],
+  "layout": [],
+  "routes": [
+    {
+      "id": "hosts-detail",
+      "from": {
+        "zone": "hosts",
+        "port": "row"
+      },
+      "to": {
+        "zone": "detail",
+        "port": "value"
+      },
+      "state": "active",
+      "reason": null,
+      "last": {
+        "host": "kvm",
+        "cpu": 7,
+        "state": "down"
+      }
+    },
+    {
+      "id": "pick-ask",
+      "from": {
+        "zone": "pick",
+        "port": "submit"
+      },
+      "to": {
+        "zone": "ask",
+        "port": "values"
+      },
+      "state": "inactive",
+      "reason": "required field n is not always supplied by the source",
+      "last": {
+        "who": "me"
+      }
+    }
+  ],
+  "control": {
+    "locked": true,
+    "driver": "owner",
+    "connection": "cli",
+    "epoch": 1
+  },
+  "participants": [
+    {
+      "id": "owner",
+      "kind": "owner",
+      "verified": false,
+      "retired": false,
+      "origin": "owner"
+    },
+    {
+      "id": "writer",
+      "kind": "agent",
+      "verified": false,
+      "retired": false,
+      "origin": "unverified"
+    }
+  ],
+  "decisions": []
+}

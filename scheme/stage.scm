@@ -64,7 +64,8 @@
 (define (validate-ports ports zone)
   (for-each
     (lambda (p)
-      (need (and (name? (f p "name")) (member (f p "direction") '("out" "in")) (name? (f p "type")))
+      (need (and (name? (f p "name")) (member (f p "direction") '("out" "in")) (name? (f p "type"))
+                 (optional? (f p "available") boolean?) (optional? (f p "reason") string?))
             (string-append "Invalid port on zone " zone)))
     (vlist ports "ports" 32)))
 (define max-image-png 94208) (define max-image-side 1024) (define max-image-pixels-bytes 8388608)
@@ -109,6 +110,8 @@
     (for-each
       (lambda (r)
         (need (name? (f r "id")) "Invalid route id")
+        (need (and (optional? (f r "state") (lambda (v) (member v '("active" "inactive"))))
+                   (optional? (f r "reason") string?)) "Invalid route state")
         (validate-endpoint (f r "from") ids) (validate-endpoint (f r "to") ids))
       (vlist (f s "routes") "routes" max-routes))
     (let ((c (f s "control")))
