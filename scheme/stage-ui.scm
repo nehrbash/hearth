@@ -29,8 +29,10 @@
 (define (emit! node)
   (if (>= (length nodes) node-budget)
       (unless overflow? (set! overflow? #t) (set! scene-errors (cons "scene node budget exceeded" scene-errors)))
-      ;; Positional keys can name unrelated nodes after a layout change.
-      (set! nodes (cons (acons 'transition_ms 0 node) nodes))))
+      ;; Patches retain arrival order; positional keys also must not crossfade.
+      (set! nodes (cons (acons 'transition_ms 0
+                              (acons 'order (+ (* (f node "order") node-budget) counter)
+                                     (alist-delete 'order node))) nodes))))
 (define (lin color)
   (let ((c (vector->list color)))
     (vector (expt (car c) 2.2) (expt (cadr c) 2.2) (expt (caddr c) 2.2) (cadddr c))))
