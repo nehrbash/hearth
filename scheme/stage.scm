@@ -11,7 +11,7 @@
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
             stage-zone participant-label stage-driver-label stage-ports stage-kind-info
-            stage-draft stage-draft-set! stage-focus stage-focus-set! stage-selection stage-selection-set!
+            stage-draft stage-draft-set! stage-answer-draft stage-answer-draft-set! stage-focus stage-focus-set! stage-selection stage-selection-set!
             stage-pending-decision stage-pending-decision-set! stage-form-error stage-form-error-set!
             stage-look-report))
 
@@ -51,6 +51,7 @@
 (define (text? v limit) (and (string? v) (<= (string-length v) limit)))
 (define (utf8-text? v limit) (and (string? v) (<= (bytevector-length (string->utf8 v)) limit)))
 (define (name? v) (and (text? v 128) (not (string-null? v))))
+(define (optional? v ok?) (or (not v) (eq? v 'null) (ok? v)))
 (define (uint? v) (and (integer? v) (exact? v) (>= v 0) (<= v 18446744073709551615)))
 (define (num? v) (and (real? v) (not (nan? v)) (not (inf? v)) (< (abs v) 1000000)))
 (define (array? v) (vector? v))
@@ -105,6 +106,12 @@
         (lambda (e)
           (let ((live? (member (f e "state") '("pending" "executing"))) (payload (f e "payload")))
             (need (and (integer? (f e "id")) (name? (f e "state")) (name? (f e "type"))) "Invalid effect")
+            (need (and (optional? (f e "proposer") (lambda (v) (name? v)))
+                       (optional? (f e "session") (lambda (v) (text? v 256)))
+                       (every (lambda (k) (optional? (f e k) (lambda (v) (and (real? v) (>= v 0))))) '("proposedAt" "decidedAt" "finishedAt"))
+                       (optional? (f e "outcome") (lambda (v) (text? v 4096)))
+                       (every (lambda (k) (optional? (f e k) boolean?)) '("legacy" "outcomeTruncated")))
+                  "Invalid effect provenance")
             (cond (live?
                    (need (and (utf8-text? payload max-effect-payload) (not (f e "summarized")))
                          "Undecided effects must carry their exact payload")
@@ -152,6 +159,11 @@
   (when (string? value) (need (text? value 4096) "Draft exceeds 4096 characters"))
   (ui-put! st 'drafts (acons (cons zone field) value
                              (filter (lambda (p) (not (equal? (car p) (cons zone field)))) (ui-ref st 'drafts '())))))
+(define (stage-answer-draft st id) (or (assoc-ref (ui-ref st 'answers '()) id) ""))
+(define (stage-answer-draft-set! st id text)
+  (need (and (string? text) (text? text 4096)) "Answer exceeds 4096 characters")
+  (ui-put! st 'answers (let ((rest (filter (lambda (p) (not (equal? (car p) id))) (ui-ref st 'answers '()))))
+                         (if (string-null? text) rest (acons id text rest)))))
 (define (clear-drafts! st zone)
   (ui-put! st 'drafts (filter (lambda (p) (not (equal? (caar p) zone))) (ui-ref st 'drafts '()))))
 (define (stage-focus st) (ui-ref st 'focus #f))
@@ -188,12 +200,16 @@
             (<= (f snapshot "revision") (f old "revision")))
        #f)
       (else
-       (let ((ids (map (lambda (z) (f z "id")) (vector->list (f snapshot "zones"))))
-             (drafts (ui-ref st 'drafts '())) (sticky (ui-ref st 'sticky #f)))
-         (when (or (not old) (not (equal? (f old "generation") (f snapshot "generation"))))
-           (set-stage-ui! st '()) (set-stage-pending! st '()))
+       (let* ((same? (and old (equal? (f old "generation") (f snapshot "generation"))))
+              (ids (map (lambda (z) (f z "id")) (vector->list (f snapshot "zones"))))
+              (pending (filter-map (lambda (d) (and (equal? (f d "state") "pending") (f d "id")))
+                                   (vector->list (f snapshot "decisions"))))
+              (drafts (ui-ref st 'drafts '())) (answers (ui-ref st 'answers '())) (sticky (ui-ref st 'sticky #f)))
+         (unless same? (set-stage-ui! st '()) (set-stage-pending! st '()))
          (ui-put! st 'sticky sticky)
-         (ui-put! st 'drafts (filter (lambda (p) (member (caar p) ids)) drafts)))
+         (ui-put! st 'drafts (filter (lambda (p) (member (caar p) ids)) drafts))
+         ;; Answer drafts belong to one generation; a new store may reuse a question id.
+         (when same? (ui-put! st 'answers (filter (lambda (p) (member (car p) pending)) answers))))
        (set-stage-snapshot! st snapshot)
        #t))))
 
@@ -285,6 +301,11 @@
            (else
             (set-stage-notice! st (string-append method " applied"))
             (when (member method '("answer" "decide")) (ui-put! st 'decision #f) (ui-put! st 'open #f) (ui-put! st 'effect #f))
+            (let ((answering (ui-ref st 'answering #f)))
+              (when (and (equal? method "answer") answering (eqv? id (car answering)))
+                (ui-put! st 'answers (filter (lambda (p) (not (equal? (car p) (cdr answering)))) (ui-ref st 'answers '())))
+                (when (equal? (ui-ref st 'focus #f) (cons 'decision (cdr answering))) (ui-put! st 'focus #f))
+                (ui-put! st 'answering #f)))
             (when (and (equal? method "act") (caddr entry) (eqv? id (ui-ref st 'submitting #f)))
               (clear-drafts! st (caddr entry)) (ui-put! st 'submitting #f))
             'result)))))))

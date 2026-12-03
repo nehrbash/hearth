@@ -218,6 +218,14 @@ fn fits_width(buffer: &Buffer, width: f32) -> bool {
 
 /// Check full fixture-font content against its layout and clipping bounds.
 pub fn fully_visible(label: &Label) -> Result<bool> {
+    fully_visible_with(&mut font_system(false), &mut SwashCache::new(), label)
+}
+
+fn fully_visible_with(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    label: &Label,
+) -> Result<bool> {
     label.validate()?;
     if label.text.len() > 4096
         || (label.overflow == Overflow::Ellipsis && label.text.contains(['\r', '\n']))
@@ -228,9 +236,8 @@ pub fn fully_visible(label: &Label) -> Result<bool> {
     {
         return Ok(false);
     }
-    let mut fonts = font_system(false);
     // A bounded buffer exposes only visible runs and would hide overflowing lines.
-    let buffer = shape_with_height(&mut fonts, label, None);
+    let buffer = shape_with_height(fonts, label, None);
     let clip = label.text_bounds();
     let [x, y, _, _] = label.bounds;
     for run in buffer.layout_runs() {
@@ -246,14 +253,13 @@ pub fn fully_visible(label: &Label) -> Result<bool> {
             return Ok(false);
         }
     }
-    let mut swash = SwashCache::new();
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
             if x + glyph.x < clip.left as f32 || x + glyph.x + glyph.w > clip.right as f32 {
                 return Ok(false);
             }
             let physical = glyph.physical((x, y), 1.0);
-            let Some(image) = swash.get_image(&mut fonts, physical.cache_key) else {
+            let Some(image) = swash.get_image(fonts, physical.cache_key) else {
                 if run
                     .text
                     .get(glyph.start..glyph.end)
@@ -279,6 +285,372 @@ pub fn fully_visible(label: &Label) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Ink box `[left, top, right, bottom]` in pixels of a single-line label drawn at the
+/// origin, rasterised exactly as the renderer does; `None` for whitespace-only text.
+/// `U+65E5 U+0301`: error text must stay legible when the glyph itself is missing.
+fn codepoints(cluster: &str) -> String {
+    cluster
+        .chars()
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn painted_edges(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    label: &Label,
+) -> std::result::Result<Option<[i64; 4]>, LayoutError> {
+    let buffer = shape_with_height(fonts, label, None);
+    let mut edges: Option<[i64; 4]> = None;
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let cluster = run.text.get(glyph.start..glyph.end).unwrap_or_default();
+            if glyph.glyph_id == 0 && !cluster.chars().all(char::is_whitespace) {
+                return Err((
+                    "missing-glyph",
+                    format!("No bundled glyph for {}", codepoints(cluster)),
+                ));
+            }
+            let physical = glyph.physical((0.0, 0.0), 1.0);
+            let Some(image) = swash.get_image(fonts, physical.cache_key) else {
+                if cluster.chars().all(char::is_whitespace) {
+                    continue;
+                }
+                return Err((
+                    "missing-glyph",
+                    format!("Cannot rasterise {}", codepoints(cluster)),
+                ));
+            };
+            if image.placement.width == 0 || image.placement.height == 0 {
+                continue;
+            }
+            let left = i64::from(physical.x) + i64::from(image.placement.left);
+            let top =
+                i64::from(physical.y) + run.line_y.round() as i64 - i64::from(image.placement.top);
+            let glyph_edges = [
+                left,
+                top,
+                left + i64::from(image.placement.width),
+                top + i64::from(image.placement.height),
+            ];
+            edges = Some(edges.map_or(glyph_edges, |e| {
+                [
+                    e[0].min(glyph_edges[0]),
+                    e[1].min(glyph_edges[1]),
+                    e[2].max(glyph_edges[2]),
+                    e[3].max(glyph_edges[3]),
+                ]
+            }));
+        }
+    }
+    Ok(edges)
+}
+
+const MAX_LAYOUT_REQUEST: usize = 1024 * 1024;
+const MAX_LAYOUT_ITEMS: usize = 512;
+const MAX_LAYOUT_TEXT: usize = 256 * 1024;
+
+/// Lays out a `hearth text-layout` request with the renderer's fonts and shaping.
+/// Returns the reply and whether the request itself was well formed.
+pub fn layout_json(input: &[u8]) -> (serde_json::Value, bool) {
+    use serde_json::json;
+    match parse_layout_request(input) {
+        Ok(items) => {
+            let mut fonts = font_system(false);
+            let mut swash = SwashCache::new();
+            let items: Vec<_> = items
+                .iter()
+                .map(|(text, width, size)| {
+                    match layout_item(&mut fonts, &mut swash, text, *width, *size) {
+                        Ok((lines, inset, inset_width)) => json!({
+                            "ok": true,
+                            "lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
+                            "widths": lines.iter().map(|l| l.advance).collect::<Vec<_>>(),
+                            "ink": lines.iter().map(|l| l.ink).collect::<Vec<_>>(),
+                            "fully_visible": lines.iter().all(|l| l.fully_visible || l.ink.is_none()),
+                            "left_overhang": lines.iter().filter_map(|l| l.ink).map(|e| (-e[0]).max(0)).max().unwrap_or(0),
+                            "inset": inset,
+                            "inset_width": inset_width,
+                            "line_height": f64::from(*size) * 1.35,
+                            "node_height": (size * 1.35).ceil(),
+                            "height": lines.len() as f64 * f64::from(*size) * 1.35,
+                        }),
+                        Err((code, message)) => {
+                            json!({"ok": false, "error": code, "message": message})
+                        }
+                    }
+                })
+                .collect();
+            (json!({"ok": true, "items": items}), true)
+        }
+        Err(error) => (
+            json!({"ok": false, "error": "bad-request", "message": format!("{error:#}")}),
+            false,
+        ),
+    }
+}
+
+fn parse_layout_request(input: &[u8]) -> Result<Vec<(String, f32, f32)>> {
+    ensure!(input.len() <= MAX_LAYOUT_REQUEST, "Request exceeds 1 MiB");
+    let value: serde_json::Value = serde_json::from_slice(input)?;
+    let items = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .context("Request requires an items array")?;
+    ensure!(
+        (1..=MAX_LAYOUT_ITEMS).contains(&items.len()),
+        "items must hold 1..{MAX_LAYOUT_ITEMS} entries"
+    );
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let text = item
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| format!("items[{index}].text must be a string"))?;
+            ensure!(
+                text.len() <= MAX_LAYOUT_TEXT,
+                "items[{index}].text exceeds {MAX_LAYOUT_TEXT} bytes"
+            );
+            ensure!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+                "items[{index}].text contains control characters"
+            );
+            let number = |key: &str, range: std::ops::RangeInclusive<f64>| {
+                item.get(key)
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && range.contains(v))
+                    .map(|v| v as f32)
+                    .with_context(|| format!("items[{index}].{key} must be a number in {range:?}"))
+            };
+            Ok((
+                text.to_owned(),
+                number("width", 1.0..=8192.0)?,
+                number("font_size", 1.0..=512.0)?,
+            ))
+        })
+        .collect()
+}
+
+type LayoutError = (&'static str, String);
+
+/// Longest slice handed to the wrapping shaper at once; shaping a whole 200 KB
+/// paragraph is superlinear, and greedy wrapping only needs the next window.
+const WRAP_WINDOW: usize = 4096;
+
+/// Lays out one item so every painted line is fully inside its native label.
+/// Glyphs such as `T`, `Y` or `j` ink left of the pen origin, which the native
+/// clip cuts, so every non-empty line then starts with the same measured run of
+/// spaces; the returned text includes it.
+fn layout_item(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    text: &str,
+    width: f32,
+    font_size: f32,
+) -> std::result::Result<(Vec<LaidOut>, usize, f32), LayoutError> {
+    let node_height = (font_size * 1.35).ceil();
+    let mut overhang = 0;
+    let mut seen = std::collections::HashSet::new();
+    for grapheme in text.graphemes(true) {
+        if grapheme.chars().all(char::is_whitespace) || !seen.insert(grapheme) {
+            continue;
+        }
+        let label = Label::new(
+            grapheme,
+            [0.0, 0.0, 8192.0, node_height],
+            font_size,
+            [255; 4],
+        );
+        if let Some([left, ..]) = painted_edges(fonts, swash, &label)? {
+            overhang = overhang.max(-left);
+        }
+    }
+    let advance = |fonts: &mut FontSystem, s: &str| {
+        let label = Label::new(s, [0.0, 0.0, 8192.0, node_height], font_size, [255; 4]);
+        shape_with_height(fonts, &label, None)
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0, f32::max)
+    };
+    let inset_width = |fonts: &mut FontSystem, spaces: usize| {
+        advance(fonts, &format!("{}x", " ".repeat(spaces))) - advance(fonts, "x")
+    };
+    let mut spaces = 0;
+    while overhang > 0 && (inset_width(fonts, spaces) as i64) < overhang && spaces < 8 {
+        spaces += 1;
+    }
+    // Context such as kerning can shift the first glyph, so the render check decides.
+    for spaces in spaces..spaces + 3 {
+        let inset = " ".repeat(spaces);
+        let inset_w = inset_width(fonts, spaces);
+        let lines = layout(fonts, swash, text, width, font_size, &inset, inset_w)?;
+        if lines
+            .iter()
+            .all(|line| line.fully_visible || line.ink.is_none())
+        {
+            return Ok((lines, spaces, inset_w));
+        }
+    }
+    Err((
+        "clipped",
+        format!("Lines still clip at {font_size}px after a {spaces}-space inset"),
+    ))
+}
+
+/// Wraps `text` with the renderer's shaper, then proves each line paints inside
+/// `width` when reshaped alone as a single-line label at the same size.
+fn layout(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    text: &str,
+    width: f32,
+    font_size: f32,
+    inset: &str,
+    inset_width: f32,
+) -> std::result::Result<Vec<LaidOut>, LayoutError> {
+    let mut lines = Vec::new();
+    for hard in text.split('\n') {
+        let hard = hard.strip_suffix('\r').unwrap_or(hard);
+        let mut pending = vec![(0, hard.len(), (width - inset_width).max(1.0))];
+        let mut first = true;
+        while let Some((start, end, wrap_width)) = pending.pop() {
+            let segment = &hard[start..end];
+            let window = if segment.len() > WRAP_WINDOW {
+                segment
+                    .grapheme_indices(true)
+                    .map(|(index, g)| index + g.len())
+                    .take_while(|&index| index <= WRAP_WINDOW)
+                    .last()
+                    .unwrap_or_else(|| segment.graphemes(true).next().map_or(0, str::len))
+            } else {
+                segment.len()
+            };
+            let mut cuts = breaks(fonts, &segment[..window], wrap_width, font_size);
+            if window < segment.len() {
+                // The window's last line may continue past it; rewrap it with the rest.
+                if cuts.len() > 2 {
+                    cuts.pop();
+                }
+                pending.push((start + cuts[cuts.len() - 1], end, wrap_width));
+            }
+            if cuts.len() > 2 || window < segment.len() {
+                // Process pieces in order; the stack pops the last pushed first.
+                for pair in cuts.windows(2).rev() {
+                    pending.push((start + pair[0], start + pair[1], wrap_width));
+                }
+                continue;
+            }
+            // Indentation is content at a hard line start; whitespace at a wrap point is not.
+            let line = if first { segment } else { segment.trim_start() }.trim_end();
+            let inset_line = if line.is_empty() {
+                String::new()
+            } else {
+                format!("{inset}{line}")
+            };
+            match fit(fonts, swash, &inset_line, width, font_size)? {
+                Some(laid_out) => lines.push(laid_out),
+                None if segment.graphemes(true).count() > 1 && wrap_width > 1.0 => {
+                    pending.push((start, end, (wrap_width * 0.85).max(1.0)));
+                    continue;
+                }
+                None => {
+                    return Err((
+                        "cannot-fit",
+                        format!("{line:?} paints outside {width}px at {font_size}px"),
+                    ));
+                }
+            }
+            first = false;
+        }
+    }
+    // Lines partition the text; only whitespace may disappear at wrap points.
+    let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let laid_out: String = lines.iter().map(|line| visible(&line.text)).collect();
+    if laid_out != visible(text) {
+        return Err((
+            "layout-failed",
+            "Layout did not preserve every visible character".into(),
+        ));
+    }
+    Ok(lines)
+}
+
+/// Byte offsets (including 0 and `line.len()`) where the shaper wraps `line`,
+/// moved onto grapheme boundaries so no cluster is ever split.
+fn breaks(fonts: &mut FontSystem, line: &str, width: f32, font_size: f32) -> Vec<usize> {
+    let label = Label::new(line, [0.0, 0.0, width, 0.0], font_size, [255; 4]).wrap();
+    let boundaries: Vec<usize> = line
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain([line.len()])
+        .collect();
+    let mut cuts = vec![0];
+    for run in shape_with_height(fonts, &label, None).layout_runs().skip(1) {
+        let Some(start) = run.glyphs.iter().map(|g| g.start).min() else {
+            continue;
+        };
+        let previous = cuts.last().copied().unwrap_or(0);
+        let snapped = boundaries
+            .iter()
+            .rev()
+            .find(|&&b| b <= start && b > previous)
+            .or_else(|| boundaries.iter().find(|&&b| b > previous && b < line.len()));
+        if let Some(&cut) = snapped {
+            cuts.push(cut);
+        }
+    }
+    cuts.push(line.len());
+    cuts.dedup();
+    cuts
+}
+
+/// Reshapes one line alone; `None` when its advance or ink leaves the box.
+fn fit(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    text: &str,
+    width: f32,
+    font_size: f32,
+) -> std::result::Result<Option<LaidOut>, LayoutError> {
+    // Each line must stay renderable as one native Label.
+    if text.len() > crate::scene_data::MAX_TEXT_BYTES {
+        return Ok(None);
+    }
+    let node_height = (font_size * 1.35).ceil();
+    let label = Label::new(text, [0.0, 0.0, width, node_height], font_size, [255; 4]);
+    let advance = shape_with_height(fonts, &label, None)
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0, f32::max);
+    let ink = painted_edges(fonts, swash, &label)?;
+    let inside = ink.is_none_or(|[_, top, right, bottom]| {
+        right <= width.floor() as i64 && top >= 0 && bottom <= node_height as i64
+    });
+    if !inside || advance > width + 0.01 {
+        return Ok(None);
+    }
+    let fully_visible = fully_visible_with(fonts, swash, &label)
+        .map_err(|error| ("layout-failed", format!("{text:?}: {error:#}")))?;
+    Ok(Some(LaidOut {
+        text: text.to_owned(),
+        advance,
+        ink,
+        fully_visible,
+    }))
+}
+
+struct LaidOut {
+    text: String,
+    advance: f32,
+    ink: Option<[i64; 4]>,
+    fully_visible: bool,
 }
 
 pub struct TextSystem {

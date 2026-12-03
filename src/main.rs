@@ -77,6 +77,20 @@ const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socke
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
+    if raw.peek().is_some_and(|first| first == "text-layout") {
+        anyhow::ensure!(
+            raw.nth(1).is_none(),
+            "text-layout reads JSON on stdin and takes no arguments"
+        );
+        let mut input = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(std::io::stdin(), 1024 * 1024 + 1),
+            &mut input,
+        )?;
+        let (reply, ok) = hearth::text::layout_json(&input);
+        println!("{reply}");
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if raw.peek().is_some_and(|first| first == "stage") {
         return stage_command(raw.skip(1).collect());
     }
@@ -182,7 +196,7 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
