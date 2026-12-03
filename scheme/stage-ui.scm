@@ -1966,6 +1966,9 @@
     (catch #t (lambda () (kill (car bridge) SIGTERM) (waitpid (car bridge))) (lambda _ #f)))
   (stage-disconnected! st reason))
 
+(define (conversation-poll-due? now stage-polled conversation-polled)
+  (and (<= conversation-polled stage-polled) (>= (- now conversation-polled) 0.2)))
+
 (define* (run-stage-ui path argv #:key inspect text-layout)
   (let* ((st (make-stage)) (client (make-ui-client path stage-channel (car (stage-scene st)) (stage-data st)))
          (bridge #f) (reader #f) (next-spawn 0) (dirty #t) (last-poll 0) (last-conversation-poll 0))
@@ -2029,7 +2032,7 @@
                   (>= last-poll last-report) (>= (- now last-report) 0.5) (ui-port client))
              (set! last-report now) (set! report-due #f)
              (catch #t (lambda () (ui-inspect! client "report")) (lambda _ #f)))
-            ((and (eq? 'ready (stage-bridge-state st)) (>= (- now last-conversation-poll) 0.2)
+            ((and (eq? 'ready (stage-bridge-state st)) (conversation-poll-due? now last-poll last-conversation-poll)
                   (let ((chosen (conversations-poll (stage-conversations st))))
                     (and chosen (begin (stage-conversation-command! st (cdr chosen) (car chosen)) #t))))
              (set! last-conversation-poll now))
