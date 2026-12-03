@@ -73,7 +73,10 @@
 (let wait ((tries 0))
   (let ((log (if (file-exists? error-path) (read-all error-path) "")))
     (cond
-      ((string-contains log "renderer lacks node") (set! reports log))
+      ((and (string-contains log "renderer lacks node")
+            (string-contains log "\"zone\":\"builds\"")
+            (string-contains log "\"inspection\""))
+       (set! reports log))
       ((> tries 200) (kill pid SIGTERM) (error "controller never reported a render look"))
       (else (usleep 200000) (wait (+ tries 1))))))
 (kill pid SIGTERM) (waitpid pid)
