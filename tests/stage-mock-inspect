@@ -1,5 +1,7 @@
 #!/bin/sh
 # Stands in for `hearth stage inspect --inline`: arguments are stage inspect --inline.
+[ -n "$MOCK_INSPECT_LOG" ] && echo call >> "$MOCK_INSPECT_LOG"
+[ -n "$MOCK_INSPECT_DELAY" ] && sleep "$MOCK_INSPECT_DELAY"
 cat <<'JSON'
 {"visible":false,"screenshot":{"png_base64":"iVBORw0KGgo=","width":1920,"height":1080,"on_screen":false,"source":"offscreen render of the retained scene"}}
 JSON

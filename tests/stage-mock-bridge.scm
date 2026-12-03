@@ -4,6 +4,7 @@
 (define out (current-output-port))
 (define mode (caddr (command-line)))
 (define snapshot-failed? #f)
+(define started (current-time))
 (define snapshot
   (let ((s (call-with-input-file "fixtures/stage-domain-snapshot.json" json->scm)))
     (if (equal? mode "gen2") (cons '(generation . "g2") (filter (lambda (p) (not (equal? (car p) "generation"))) s)) s)))
@@ -23,6 +24,8 @@
                  (display "initial snapshot unavailable\n" (current-error-port))
                  (force-output (current-error-port)))
                (let ((p (ui-field m "params")))
+                 (when (and (equal? mode "g2-after-3s") (>= (- (current-time) started) 3) (not (equal? "g2" (ui-field snapshot "generation"))))
+                   (set! snapshot (cons '(generation . "g2") (filter (lambda (p) (not (equal? (car p) "generation"))) snapshot))))
                  (if (and (list? p) (equal? (ui-field p "revision") (ui-field snapshot "revision"))
                           (equal? (ui-field p "generation") (ui-field snapshot "generation")))
                      (reply id `((unchanged . #t) (generation . ,(ui-field snapshot "generation")) (revision . ,(ui-field snapshot "revision"))))
