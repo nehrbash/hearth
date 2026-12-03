@@ -494,7 +494,7 @@
   (let* ((cell (layout-of st zone index area-w area-h))
          (x (+ area-x (min (car cell) (max 0 (- area-w 60))))) (y (+ area-y (min (cadr cell) (max 0 (- area-h 90)))))
          (w (max 120 (min (caddr cell) (- (+ area-x area-w) x)))) (h (max 60 (min (cadddr cell) (- (+ area-y area-h) y))))
-         (id (f zone "id")) (before zone-texts))
+         (id (f zone "id")) (before zone-texts) (before-nodes nodes))
     (set! zone-texts '()) (set! zone-capture #f)
     (rect! x y w h panel)
     (rect! x y w 28 bark)
@@ -510,6 +510,13 @@
           (set! err (format #f "render error: ~a" key))
           (set! scene-errors (cons (string-append id ": " err) scene-errors))
           (text! (+ x 12) (+ y 44) (- w 24) err 13 danger)))
+      (unless zone-capture
+        (let* ((drawn (let loop ((rest nodes) (out '()))
+                        (if (eq? rest before-nodes) (reverse out)
+                            (loop (cdr rest) (cons (car rest) out)))))
+               (rect (node-rect `((bounds . #(,x ,y ,w ,h))))))
+          (capture! id (cons id (list 'zone (f zone "revision") rect drawn))
+                    rect (map (lambda (n) (f n "key")) drawn) "ready" (f zone "kind"))))
       (let ((texts (reverse zone-texts)))
         (set! zone-texts before)
         `((id . ,id) (kind . ,(f zone "kind")) (rendered . ,(not err))
@@ -1378,7 +1385,7 @@
            (let ((why (reply-error-text reply)))
              (format (current-error-port) "stage: host refused render report for ~a: ~a~%" zone why)
              (force-output (current-error-port))
-             (when (cdr sent)
+             (when (and (cdr sent) (stage-zone st zone))
                (let* ((old (assoc-ref artifact-retry zone)) (n (+ 1 (if old (cadr old) 0))))
                  (set! artifact-retry (acons zone (cons why (cons n (+ now (min 60 (expt 2 n)))))
                                              (alist-delete zone artifact-retry)))
@@ -1389,7 +1396,9 @@
   (report-refused! st reply)
   (let ((result (stage-reply! st reply)))
     (stage-image-fetch! st)
-    (when (eq? result 'snapshot) (reset-reported!))
+    (when (eq? result 'snapshot)
+      (set! artifact-retry (filter (lambda (p) (stage-zone st (car p))) artifact-retry))
+      (reset-reported!))
     result))
 
 (define* (stage-inspection st client actual-nodes #:optional screenshot)
@@ -1408,7 +1417,7 @@
   (let ((joined (string-join (filter (lambda (t) (not (member t '("…" "<" ">" "^" "v" "-" "+")))) texts) " | ")))
     (if (> (string-length joined) 240) (substring joined 0 240) joined)))
 ;; The whole-stage image rides on the first changed zone; its source stays labelled.
-;; FRAME is the seq of the retained frame that was inspected; a captured zone (image or graph) is held until
+;; FRAME is the seq of the retained frame that was inspected; a captured zone is held until
 ;; that frame shows its current pixels. DEFERRED zones wait for a crop, since a report is sent once per
 ;; state. NOTES are per-zone remarks appended to the summary.
 (define* (stage-zone-reports st client actual-nodes screenshot #:key (crops '()) (deferred '()) frame (notes '()))
@@ -1521,6 +1530,8 @@
                              (lambda (key . _) (set! note (format #f "crop unavailable this round: renderer inspect with crops failed (~a)" key))
                                (inspect-json '())))))
                  (shot (ui-field info "screenshot")))
+            (when (and (pair? requests) (not (vector? (ui-field shot "crops"))))
+              (set! note "crop unavailable this round: renderer returned no zone crops"))
             (values (if (and (list? shot) (string? (ui-field shot "png_base64")))
                         `((available . #t) (base64 . ,(ui-field shot "png_base64")) (width . ,(ui-field shot "width")) (height . ,(ui-field shot "height"))
                           (source . ,(let ((src (ui-field shot "source"))) (if (string? src) (substring src 0 (min 128 (string-length src))) "hearth offscreen render")))
@@ -1660,7 +1671,9 @@
       (when (and bridge (memq (stage-bridge-state st) '(ready awaiting-snapshot)) (stage-idle? st))
         (let ((now (monotonic)))
           (cond
-            ((and (eq? 'ready (stage-bridge-state st)) report-due (>= (- now last-report) 0.5) (ui-port client))
+            ;; Poll between inspections even when rendering exceeds the report interval.
+            ((and (eq? 'ready (stage-bridge-state st)) report-due
+                  (>= last-poll last-report) (>= (- now last-report) 0.5) (ui-port client))
              (set! last-report now) (set! report-due #f)
              (catch #t (lambda () (ui-inspect! client "report")) (lambda _ #f)))
             ((>= (- now last-poll) 0.1)
