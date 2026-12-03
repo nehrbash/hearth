@@ -18,10 +18,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Result<Self> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "hearth-capture-worker-{}-{nonce}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("hc-{}-{nonce:x}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path))
     }
