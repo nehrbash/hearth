@@ -11,6 +11,7 @@
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
             stage-zone participant-label stage-driver-label stage-ports stage-kind-info
+            stage-driving stage-may-arrange? stage-acquiring? stage-control-pending? stage-driving-epoch stage-layout-optimistic stage-layout-optimistic-set!
             stage-draft stage-draft-set! stage-answer-draft stage-answer-draft-set! stage-focus stage-focus-set! stage-selection stage-selection-set!
             stage-pending-decision stage-pending-decision-set! stage-form-error stage-form-error-set!
             stage-look-report))
@@ -76,6 +77,7 @@
   (need (equal? (f s "protocol") stage-protocol) "Unsupported stage protocol")
   (need (name? (f s "generation")) "Snapshot generation missing")
   (need (uint? (f s "revision")) "Snapshot revision invalid")
+  (need (optional? (f s "stageRevision") uint?) "Snapshot stageRevision invalid")
   (let* ((zones (vlist (f s "zones") "zones" max-zones))
          (ids (map (lambda (z) (f z "id")) zones)))
     (for-each
@@ -97,7 +99,8 @@
       (vlist (f s "routes") "routes" max-routes))
     (let ((c (f s "control")))
       (need (and (boolean? (f c "locked")) (uint? (f c "epoch"))
-                 (or (eq? 'null (f c "driver")) (name? (f c "driver")))) "Invalid control state")))
+                 (or (eq? 'null (f c "driver")) (name? (f c "driver")))
+                 (optional? (f c "connection") (lambda (v) (text? v 256)))) "Invalid control state")))
   (for-each (lambda (p) (need (and (name? (f p "id")) (name? (f p "kind"))) "Invalid participant"))
             (vlist (f s "participants") "participants" max-participants))
   (when (f s "effects")
@@ -150,6 +153,8 @@
   (set-stage-viewport-field! st (cons width height)))
 (define (stage-generation st) (and (stage-snapshot st) (f (stage-snapshot st) "generation")))
 (define (stage-revision st) (and (stage-snapshot st) (f (stage-snapshot st) "revision")))
+;; "revision" also counts effect changes; replies report the stage revision alone.
+(define (stage-revision-raw snap) (and snap (let ((r (f snap "stageRevision"))) (and (uint? r) r))))
 (define (ui-ref st key default) (let ((p (assq key (stage-ui st)))) (if p (cdr p) default)))
 (define (ui-put! st key value)
   (set-stage-ui! st (cons (cons key value) (filter (lambda (p) (not (eq? (car p) key))) (stage-ui st)))))
@@ -192,6 +197,41 @@
           ((f c "locked") "nobody (agents locked out)")
           (else "nobody (agents may take control)"))))
 
+;; The lease belongs to a bridge connection, not to the owner participant.
+(define (stage-driving st)
+  (let* ((snap (stage-snapshot st)) (c (and snap (f snap "control"))) (driver (and c (f c "driver")))
+         (conn (and c (f c "connection"))))
+    (cond ((or (not c) (not (string? driver))) 'none)
+          ((not (let ((p (find (lambda (p) (equal? (f p "id") driver)) (vector->list (f snap "participants")))))
+                  (and p (equal? (f p "kind") "owner"))))
+           'agent)
+          ((not (string? conn)) 'owner-unknown)
+          ((equal? conn (stage-session st)) 'this-console)
+          ((equal? conn "cli") 'owner-cli)
+          (else 'other-console))))
+(define (stage-may-arrange? st)
+  (and (equal? (stage-connection st) "owner") (stage-snapshot st)
+       (memq (stage-driving st) '(this-console none agent owner-unknown)) #t))
+;; A reply's epoch is newer than the snapshot until the next one arrives.
+(define (stage-driving-epoch st)
+  (let ((snap (f (f (stage-snapshot st) "control") "epoch")) (taken (ui-ref st 'taken-epoch #f)))
+    (if (and taken (> taken snap)) taken snap)))
+(define (stage-layout-optimistic st) (let ((p (ui-ref st 'layout-pending #f))) (and p (caddr p))))
+;; Every control op advances the epoch, so a gesture queued behind one would be stale.
+(define (stage-control-pending? st) (any (lambda (p) (equal? (cadr p) "control")) (stage-pending st)))
+;; Until the host grants control, a queued gesture would carry the pre-acquisition epoch.
+(define (stage-acquiring? st)
+  (and (not (eq? (stage-driving st) 'this-console))
+       (any (lambda (p) (member (cadr p) driving-methods)) (stage-pending st))))
+(define (stage-layout-optimistic-set! st request layout)
+  (ui-put! st 'layout-pending (list (f request "id") #f layout)))
+(define driving-methods '("layout" "route"))
+(define (drop-driving-commands! st)
+  (let ((dropped (filter-map (lambda (r) (and (member (f r "method") driving-methods) (f r "id"))) (stage-outbox st))))
+    (set-stage-outbox! st (filter (lambda (r) (not (member (f r "method") driving-methods))) (stage-outbox st)))
+    (set-stage-pending! st (filter (lambda (p) (not (memv (car p) dropped))) (stage-pending st)))
+    (ui-put! st 'layout-pending #f)))
+
 (define (stage-apply-snapshot! st snapshot)
   (stage-validate-snapshot snapshot)
   (let ((old (stage-snapshot st)))
@@ -209,7 +249,12 @@
          (ui-put! st 'sticky sticky)
          (ui-put! st 'drafts (filter (lambda (p) (member (caar p) ids)) drafts))
          ;; Answer drafts belong to one generation; a new store may reuse a question id.
-         (when same? (ui-put! st 'answers (filter (lambda (p) (member (car p) pending)) answers))))
+         (when same? (ui-put! st 'answers (filter (lambda (p) (member (car p) pending)) answers)))
+         (let ((lp (ui-ref st 'layout-pending #f)))
+           (when (and lp (cadr lp) (let ((raw (stage-revision-raw snapshot))) (and raw (>= raw (cadr lp)))))
+             (ui-put! st 'layout-pending #f)))
+         (let ((taken (ui-ref st 'taken-epoch #f)))
+           (when (and taken (>= (f (f snapshot "control") "epoch") taken)) (ui-put! st 'taken-epoch #f))))
        (set-stage-snapshot! st snapshot)
        #t))))
 
@@ -226,7 +271,7 @@
 (define (stage-disconnected! st reason)
   (set-stage-bridge! st 'disconnected) (set-stage-pending! st '()) (set-stage-outbox! st '())
   (set-stage-inflight! st #f) (set-stage-connection! st #f)
-  (ui-put! st 'decision #f)
+  (ui-put! st 'decision #f) (ui-put! st 'taken-epoch #f) (ui-put! st 'layout-pending #f)
   (set-stage-notice! st (string-append "Disconnected: " reason)))
 
 (define baseline-methods '("hello" "snapshot" "renderer-report"))
@@ -244,7 +289,7 @@
   (need (stage-snapshot st) "No stage baseline")
   (ui-put! st 'sticky #f)
   (enqueue! st method (if (f fields "generation") fields (cons `(generation . ,(stage-generation st)) fields))
-            (let ((z (f fields "zone"))) (and (string? z) z))))
+            (let ((z (or (f fields "zone") (and (equal? method "control") (f fields "op"))))) (and (string? z) z))))
 (define (stage-request! st method params)
   (need (member method baseline-methods) "Not a baseline method")
   (enqueue! st method params #f))
@@ -257,7 +302,7 @@
          request)))
 (define (stage-idle? st) (and (not (stage-inflight st)) (null? (stage-outbox st))))
 
-(define baseline-lost-codes '("baseline-required" "stale-generation" "stale-zone" "stale-epoch" "stale-revision"))
+(define baseline-lost-codes '("baseline-required" "stale-generation" "stale-zone" "stale-revision"))
 (define quiet-methods '("renderer-report" "snapshot"))
 (define (reply-error-text reply)
   (let* ((e (f reply "error")) (code (f e "code")) (message (f e "message")))
@@ -282,6 +327,15 @@
                 (set-stage-notice! st (string-append method " failed: " (reply-error-text reply))))
               (when (and (equal? method "decide") (not (member code baseline-lost-codes)))
                 (enqueue! st "snapshot" '() #f))
+              ;; Later queued gestures were built on the refused one.
+              (when (member method driving-methods)
+                (drop-driving-commands! st)
+                (set-stage-notice! st (string-append (if (equal? method "layout") "Layout" "Wiring") " not applied: "
+                                                     (reply-error-text reply) ". Take control to arrange from this console."))
+                ;; The bridge drops its baseline on stale-*.
+                (unless (member code baseline-lost-codes)
+                  (enqueue! st "snapshot" '() #f)
+                  (let ((out (stage-outbox st))) (set-stage-outbox! st (cons (last out) (drop-right out 1))))))
               (when (and (string? code) (member code baseline-lost-codes) (not (equal? method "hello")))
                 (set-stage-bridge! st 'awaiting-snapshot) (set-stage-outbox! st '()) (set-stage-pending! st '())
                 (set-stage-snapshot! st #f)
@@ -300,6 +354,16 @@
            ((equal? method "renderer-report") 'report)
            (else
             (set-stage-notice! st (string-append method " applied"))
+            (let ((returned (filter uint? (list (f result "epoch") (f reply "epoch")
+                                                (and (equal? method "control") (equal? (caddr entry) "take") (f result "value"))))))
+              (when (pair? returned) (ui-put! st 'taken-epoch (apply max returned))))
+            (when (equal? method "control") (enqueue! st "snapshot" '() #f))
+            (let ((lp (ui-ref st 'layout-pending #f)))
+              (when (and lp (equal? method "layout") (eqv? id (car lp)))
+                ;; Without stageRevision no snapshot can be shown to include the change.
+                (let ((accepted (f result "revision")) (raw (stage-revision-raw (stage-snapshot st))))
+                  (ui-put! st 'layout-pending
+                           (and (uint? accepted) raw (< raw accepted) (list (car lp) accepted (caddr lp)))))))
             (when (member method '("answer" "decide")) (ui-put! st 'decision #f) (ui-put! st 'open #f) (ui-put! st 'effect #f))
             (let ((answering (ui-ref st 'answering #f)))
               (when (and (equal? method "answer") answering (eqv? id (car answering)))
