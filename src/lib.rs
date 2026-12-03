@@ -21,12 +21,14 @@ pub mod builder;
 pub mod reactive;
 pub mod scene_data;
 
+pub mod capture;
 pub mod channels;
 pub mod interactive;
 pub mod services;
 pub mod upower;
 
 pub mod mpris;
+pub mod network;
 pub mod path;
 
 pub mod bluetooth;
@@ -38,6 +40,8 @@ pub mod audio_pipewire;
 
 pub mod clipboard;
 pub mod desktop_panel;
+pub mod display;
+mod display_config;
 pub mod icons;
 pub mod image_data;
 pub mod notification_fullscreen;

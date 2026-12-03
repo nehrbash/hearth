@@ -31,7 +31,7 @@ use smithay_client_toolkit::{
         DataDeviceManagerState, WritePipe,
         data_device::{DataDevice, DataDeviceHandler},
         data_offer::{DataOfferHandler, DragOffer},
-        data_source::DataSourceHandler,
+        data_source::{CopyPasteSource, DataSourceHandler},
     },
     delegate_compositor, delegate_data_device, delegate_keyboard, delegate_layer, delegate_output,
     delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
@@ -55,11 +55,11 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{
-        wl_data_device, wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output,
-        wl_pointer, wl_seat, wl_surface,
+        wl_callback, wl_data_device, wl_data_device_manager::DndAction, wl_data_source,
+        wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
     },
 };
 
@@ -148,6 +148,10 @@ pub enum Command {
         output: Option<String>,
     },
     Hide,
+    Suspend,
+    Resume {
+        token: String,
+    },
     Toggle {
         output: Option<String>,
     },
@@ -177,12 +181,27 @@ impl Command {
             Some(_) => bail!("output must be a string"),
         };
         match name {
+            "resume" => {
+                ensure!(output.is_none(), "resume takes no output");
+                let token = value
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .context("resume requires a token")?;
+                ensure!(
+                    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Invalid suspension token"
+                );
+                Ok(Self::Resume {
+                    token: token.to_owned(),
+                })
+            }
             "show" => Ok(Self::Show { output }),
             "toggle" => Ok(Self::Toggle { output }),
-            "hide" | "status" | "inspect" => {
+            "hide" | "suspend" | "status" | "inspect" => {
                 ensure!(output.is_none(), "{name} takes no output");
                 match name {
                     "hide" => Ok(Self::Hide),
+                    "suspend" => Ok(Self::Suspend),
                     "status" => Ok(Self::Status),
                     _ => {
                         let inline = value
@@ -882,6 +901,7 @@ struct Stage {
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<(wl_seat::WlSeat, DataDevice)>,
     clipboard: Clipboard,
+    clipboard_source: Option<(CopyPasteSource, Arc<str>)>,
     focus_identity: Option<String>,
     focus_epoch: u64,
     shm: Shm,
@@ -890,6 +910,7 @@ struct Stage {
     modifiers: Modifiers,
     repeater: Repeater,
     visible: Option<Visible>,
+    suspended: Option<Suspended>,
     last_logical: Option<(u32, u32)>,
     scale: u32,
     channel_listener: ChannelListener,
@@ -910,6 +931,38 @@ struct Stage {
     inspection: Option<PendingInspection>,
     inspection_wake: UnixStream,
     inspection_notify: UnixStream,
+}
+
+struct Suspended {
+    token: String,
+    output: Option<String>,
+}
+
+struct SuspensionAck {
+    token: String,
+    reply: mpsc::SyncSender<Value>,
+}
+
+impl Dispatch<wl_callback::WlCallback, SuspensionAck> for Stage {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        data: &SuspensionAck,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let current = state
+            .suspended
+            .as_ref()
+            .is_some_and(|value| value.token == data.token);
+        let response = if current {
+            json!({"ok":true,"token":data.token})
+        } else {
+            json!({"ok":false,"error":"Suspension was cancelled"})
+        };
+        let _ = data.reply.send(response);
+    }
 }
 
 /// Hiding keeps the last real size so producers do not re-lay out on every toggle.
@@ -1006,7 +1059,13 @@ impl Stage {
             return;
         };
         for input in events {
-            let extra = self.extra(&state, Default::default());
+            let extra = self.extra(
+                &state,
+                serde_json::Map::from_iter([(
+                    "modifiers".into(),
+                    json!(modifier_names(&self.modifiers)),
+                )]),
+            );
             if !self.channel_listener.send_input_event(
                 &state,
                 &input.key,
@@ -1033,6 +1092,54 @@ impl Stage {
     fn invalidate_focus_epoch(&mut self) {
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
         self.focus_identity = self.interactive.focused().map(str::to_owned);
+    }
+
+    fn copy_selection(&mut self, qh: &QueueHandle<Self>, serial: u32, cut: bool) -> bool {
+        let Some(key) = self.interactive.focused() else {
+            return false;
+        };
+        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+            return false;
+        };
+        let Some(text) = state
+            .nodes
+            .iter()
+            .find(|node| node["key"] == key)
+            .and_then(|node| node.get("clipboard_text"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty() && text.len() <= crate::clipboard::MAX_PASTE_BYTES)
+        else {
+            return false;
+        };
+        let (Some(manager), Some((_, device))) = (&self.data_device_manager, &self.data_device)
+        else {
+            return false;
+        };
+        let source = manager.create_copy_paste_source(
+            qh,
+            vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/plain".to_owned(),
+            ],
+        );
+        source.set_selection(device, serial);
+        self.clipboard_source = Some((source, Arc::from(text)));
+        if cut {
+            let extra = self.extra(
+                state,
+                serde_json::Map::from_iter([
+                    ("name".into(), json!("Cut")),
+                    ("repeat".into(), json!(false)),
+                ]),
+            );
+            if !self
+                .channel_listener
+                .send_input_event(state, key, "keypress", (0.0, 0.0), &extra)
+            {
+                self.record_error("Selection copied but cut event was not delivered");
+            }
+        }
+        true
     }
 
     fn request_paste(&mut self) {
@@ -1102,6 +1209,7 @@ impl Stage {
     }
 
     fn show(&mut self, output: Option<&str>) -> Result<()> {
+        self.suspended = None;
         if self.visible.is_some() {
             return Ok(());
         }
@@ -1147,6 +1255,12 @@ impl Stage {
     }
 
     fn hide(&mut self) {
+        self.suspended = None;
+        self.exit |= self.exit_on_hide;
+        self.unmap();
+    }
+
+    fn unmap(&mut self) {
         if self.visible.is_none() {
             return;
         }
@@ -1155,13 +1269,52 @@ impl Stage {
         self.relay(leave, (0.0, 0.0));
         self.visible = None;
         self.invalidate_focus_epoch();
-        self.exit |= self.exit_on_hide;
         self.frame_pending = false;
         self.send_viewport();
         for waiter in self.show_waiters.drain(..) {
             let _ =
                 waiter.send(json!({"ok":false,"error":"Overlay hidden before the first frame"}));
         }
+    }
+
+    fn suspend(&mut self, reply: mpsc::SyncSender<Value>) -> Result<()> {
+        ensure!(
+            self.visible.is_some() && self.suspended.is_none(),
+            "Overlay is not available for suspension"
+        );
+        let mut bytes = [0u8; 16];
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let token = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let output = self
+            .visible
+            .as_ref()
+            .and_then(|visible| visible.output.clone());
+        self.unmap();
+        self.suspended = Some(Suspended {
+            token: token.clone(),
+            output,
+        });
+        self._connection
+            .display()
+            .sync(&self.qh, SuspensionAck { token, reply });
+        Ok(())
+    }
+
+    fn resume(&mut self, token: &str, reply: mpsc::SyncSender<Value>) -> Result<Option<Value>> {
+        ensure!(
+            self.suspended
+                .as_ref()
+                .is_some_and(|value| value.token == token),
+            "Suspension is no longer current"
+        );
+        let output = self
+            .suspended
+            .as_ref()
+            .and_then(|value| value.output.clone());
+        self.begin_show(output.as_deref(), reply)
     }
 
     fn apply_scale(&mut self) {
@@ -1284,6 +1437,7 @@ impl Stage {
             "ok": true,
             "protocol": "hearth-stage/1",
             "visible": self.is_visible(),
+            "suspended": self.suspended.is_some(),
             "output": self.visible.as_ref().and_then(|v| v.output.clone()).or_else(|| self.monitor.clone()),
             "size": [width, height],
             "scale": self.scale,
@@ -1376,6 +1530,8 @@ impl Stage {
         for Request { command, reply } in self.control.take() {
             let result = match command {
                 Command::Show { output } => self.begin_show(output.as_deref(), reply.clone()),
+                Command::Suspend => self.suspend(reply.clone()).map(|()| None),
+                Command::Resume { token } => self.resume(&token, reply.clone()),
                 Command::Toggle { output } => {
                     if self.visible.is_some() {
                         self.hide();
@@ -1521,6 +1677,30 @@ impl Stage {
         self.relay(events, position);
         if self.interactive.take_damage() || self.interactive.is_active() {
             self.draw();
+        }
+    }
+
+    fn scroll_event(&mut self, position: (f64, f64), delta: [f64; 2], steps: [f64; 2]) {
+        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+            return;
+        };
+        let Some(key) = self
+            .interactive
+            .input_at(position.0 as f32, position.1 as f32)
+        else {
+            return;
+        };
+        let mut fields = serde_json::Map::new();
+        fields.insert("delta_x".into(), json!(delta[0]));
+        fields.insert("delta_y".into(), json!(delta[1]));
+        fields.insert("steps_x".into(), json!(steps[0]));
+        fields.insert("steps_y".into(), json!(steps[1]));
+        let extra = self.extra(state, fields);
+        if !self
+            .channel_listener
+            .send_input_event(state, &key, "scroll", position, &extra)
+        {
+            self.record_error(format!("scroll for {key} not delivered"));
         }
     }
 }
@@ -1747,6 +1927,26 @@ impl PointerHandler for Stage {
             {
                 continue;
             }
+            if let PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                ..
+            } = event.kind
+            {
+                let steps = |axis: smithay_client_toolkit::seat::pointer::AxisScroll| {
+                    if axis.value120 != 0 {
+                        f64::from(axis.value120) / 120.0
+                    } else {
+                        f64::from(axis.discrete)
+                    }
+                };
+                self.scroll_event(
+                    event.position,
+                    [horizontal.absolute, vertical.absolute],
+                    [steps(horizontal), steps(vertical)],
+                );
+                continue;
+            }
             if matches!(event.kind, PointerEventKind::Enter { .. }) {
                 let result = self
                     .pointer
@@ -1799,11 +1999,21 @@ impl KeyboardHandler for Stage {
     fn press_key(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        if self.is_visible()
+            && self.modifiers.ctrl
+            && !self.modifiers.alt
+            && !self.modifiers.logo
+            && matches!(event.keysym, Keysym::c | Keysym::C | Keysym::x | Keysym::X)
+        {
+            self.repeater.clear();
+            self.copy_selection(qh, serial, matches!(event.keysym, Keysym::x | Keysym::X));
+            return;
+        }
         if !is_paste_shortcut(event.keysym, &self.modifiers)
             && translate(event.keysym, event.utf8.as_deref(), &self.modifiers, false)
                 != KeyAction::Ignore
@@ -1939,18 +2149,32 @@ impl DataSourceHandler for Stage {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
-        _: String,
-        _: WritePipe,
+        source: &wl_data_source::WlDataSource,
+        mime: String,
+        pipe: WritePipe,
     ) {
+        if matches!(mime.as_str(), "text/plain;charset=utf-8" | "text/plain")
+            && let Some((owned, text)) = &self.clipboard_source
+            && owned.inner() == source
+            && let Err(error) = self.clipboard.send_text(pipe, text.clone())
+        {
+            self.record_error(format!("Cannot send clipboard selection: {error}"));
+        }
     }
 
     fn cancelled(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
     ) {
+        if self
+            .clipboard_source
+            .as_ref()
+            .is_some_and(|(owned, _)| owned.inner() == source)
+        {
+            self.clipboard_source = None;
+        }
     }
 
     fn dnd_dropped(
@@ -2050,6 +2274,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         data_device_manager,
         data_device: None,
         clipboard: Clipboard::new()?,
+        clipboard_source: None,
         focus_identity: None,
         focus_epoch: 0,
         shm,
@@ -2058,6 +2283,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         modifiers: Modifiers::default(),
         repeater: Repeater::default(),
         visible: None,
+        suspended: None,
         last_logical: None,
         scale: 1,
         channel_listener,
@@ -2096,6 +2322,9 @@ pub fn run(options: StageOptions) -> Result<()> {
         stage.finish_clipboard();
         stage.finish_inspection();
         stage.control();
+        if stage.exit {
+            break;
+        }
         stage.fire_repeats();
         let Some(guard) = events.prepare_read() else {
             continue;
@@ -2217,6 +2446,19 @@ mod tests {
             }
         );
         assert_eq!(Command::parse(&json!({"command":"hide"}))?, Command::Hide);
+        assert_eq!(
+            Command::parse(&json!({"command":"suspend"}))?,
+            Command::Suspend
+        );
+        assert!(Command::parse(&json!({"command":"resume"})).is_err());
+        assert!(Command::parse(&json!({"command":"resume","token":"stale"})).is_err());
+        let token = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            Command::parse(&json!({"command":"resume","token":token}))?,
+            Command::Resume {
+                token: token.into()
+            }
+        );
         assert!(Command::parse(&json!({"command":"hide","output":"DP-1"})).is_err());
         assert!(Command::parse(&json!({"command":"nope"})).is_err());
         assert!(Command::parse(&json!({"command":"show","output":7})).is_err());

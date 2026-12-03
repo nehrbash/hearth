@@ -7,6 +7,23 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeSet, sync::OnceLock};
 
+const CONTROL_AREA_HEIGHT: f32 = 284.0;
+
+pub struct Clock {
+    pub date: String,
+    pub time: String,
+}
+
+impl Clock {
+    pub fn now() -> Self {
+        let (weekday, day, hour, minute) = local_clock();
+        Self {
+            date: format!("{weekday} {day}"),
+            time: format!("{hour}:{minute}"),
+        }
+    }
+}
+
 pub struct WorkspaceSlot {
     pub id: i64,
     pub name: String,
@@ -19,6 +36,26 @@ pub struct WorkspaceSlot {
 pub struct WorkspacePanel {
     pub panel: Panel,
     pub slots: Vec<WorkspaceSlot>,
+    pub controls: Vec<BarControl>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarControlKind {
+    Apps,
+    Windows,
+    Network,
+    Audio,
+    Media,
+    Bluetooth,
+    Notifications,
+    Tray,
+    Display,
+    Capture,
+}
+
+pub struct BarControl {
+    pub kind: BarControlKind,
+    pub bounds: Bounds,
 }
 
 pub fn hit_test(slots: &[WorkspaceSlot], x: f32, y: f32) -> Option<i64> {
@@ -33,12 +70,24 @@ pub fn hit_test(slots: &[WorkspaceSlot], x: f32, y: f32) -> Option<i64> {
         .map(|slot| slot.id)
 }
 
+pub fn control_hit_test(controls: &[BarControl], x: f32, y: f32) -> Option<BarControlKind> {
+    controls
+        .iter()
+        .find(|control| contains(control.bounds, x, y))
+        .map(|control| control.kind)
+}
+
+fn contains(bounds: Bounds, x: f32, y: f32) -> bool {
+    x >= bounds.x && y >= bounds.y && x < bounds.x + bounds.width && y < bounds.y + bounds.height
+}
+
 pub fn build(
     snapshot: &WorkspaceSnapshot,
     monitor_name: &str,
     width: u32,
     height: u32,
     shown: u32,
+    clock: &Clock,
 ) -> Result<WorkspacePanel> {
     snapshot.validate()?;
     ensure!(
@@ -74,22 +123,15 @@ pub fn build(
     let art = artwork()?;
     let w = width as f32;
     let h = height as f32;
-    let x = w / 2.0 - 18.0;
-    let required = 167.0
-        + ids
-            .iter()
-            .map(|id| {
-                let occupied = snapshot
-                    .workspaces
-                    .iter()
-                    .any(|ws| ws.id == *id && ws.windows > 0);
-                (if *id < 0 { 40.0 } else { 60.0 }) + if occupied { 25.0 } else { 12.0 }
-            })
-            .sum::<f32>();
+    let start_y = 125.0;
+    let controls_top = h - CONTROL_AREA_HEIGHT;
+    let required = ids.iter().map(|id| slot_extent(snapshot, *id)).sum::<f32>();
+    let slot_scale = ((controls_top - start_y) / required.max(1.0)).min(1.0);
     ensure!(
-        required <= h - 24.0,
-        "Workspace bar is too short to show every workspace; enlarge its height"
+        slot_scale >= 0.35,
+        "Workspace bar is too short to show every workspace"
     );
+    let x = w / 2.0 - 20.0 * slot_scale;
     let mut nodes = vec![
         rect(0.0, 0.0, w, h, color([15, 11, 8])),
         image(&art.trunk, Bounds::new(0.0, 0.0, w, h)),
@@ -101,7 +143,7 @@ pub fn build(
         opacity: 1.0,
     });
     let mut slots = Vec::new();
-    let mut y = 167.0;
+    let mut y = start_y;
     for id in ids {
         let workspace = snapshot.workspaces.iter().find(|ws| ws.id == id);
         let active = monitor.active_workspace == id || monitor.special_workspace == Some(id);
@@ -112,8 +154,9 @@ pub fn build(
             .map(|ws| ws.windows > 0)
             .or_else(|| (!active_ids.contains(&id)).then_some(false));
         let name = workspace.map_or_else(|| id.to_string(), |ws| ws.name.clone());
-        let card_height = if id < 0 { 40.0 } else { 60.0 };
-        let bounds = Bounds::new(x, y, 40.0, card_height);
+        let card_height = (if id < 0 { 40.0 } else { 60.0 }) * slot_scale;
+        let card_width = 40.0 * slot_scale;
+        let bounds = Bounds::new(x, y, card_width, card_height);
         if id >= 0 {
             nodes.push(image(
                 if active {
@@ -121,11 +164,16 @@ pub fn build(
                 } else {
                     &art.cradle_idle
                 },
-                Bounds::new(x - 8.0, y - 3.0, 56.0, 72.0),
+                Bounds::new(
+                    x - 8.0 * slot_scale,
+                    y - 3.0 * slot_scale,
+                    56.0 * slot_scale,
+                    72.0 * slot_scale,
+                ),
             ));
-            let scale = if active { 1.0 } else { 0.94 };
-            let bx = x - 2.0 + (40.0 - 40.0 * scale) / 2.0;
-            let by = y + (60.0 - 60.0 * scale) / 2.0;
+            let scale = slot_scale * if active { 1.0 } else { 0.94 };
+            let bx = x + (card_width - 40.0 * scale) / 2.0;
+            let by = y + (card_height - 60.0 * scale) / 2.0;
             let cw = art.deck.width() as f32 / 5.0;
             let ch = art.deck.height() as f32 / 2.0;
             let index = (id - 1).rem_euclid(10) as u32;
@@ -164,18 +212,24 @@ pub fn build(
                     color([217, 195, 145]),
                 ));
             }
+            let tag_width = (11.0 * scale).max(12.0);
+            let tag_height = (12.0 * scale).max(12.0);
+            let label_width = (18.0 * scale).max(16.0);
+            let label_height = (15.0 * scale).max(13.0);
+            let tag_x = bx + 40.0 * scale - tag_width;
+            let tag_y = by + 60.0 * scale - tag_height;
             nodes.push(rect(
-                bx + 25.0 * scale,
-                by + 44.0 * scale,
-                11.0 * scale,
-                12.0 * scale,
+                tag_x,
+                tag_y,
+                tag_width,
+                tag_height,
                 [0.008, 0.006, 0.012, 0.87],
             ));
             nodes.push(Node::Text(
                 Label::new(
                     id.to_string(),
-                    [bx + 27.0 * scale, by + 43.0 * scale, 18.0, 15.0],
-                    10.0 * scale,
+                    [tag_x, tag_y, label_width, label_height],
+                    (10.0 * scale).max(9.0),
                     if active {
                         [255, 240, 190, 255]
                     } else {
@@ -185,12 +239,25 @@ pub fn build(
                 .bold(),
             ));
             if active && monitor.focused {
-                nodes.push(image(&art.eye, Bounds::new(x + 5.0, y - 7.0, 30.0, 19.0)));
+                nodes.push(image(
+                    &art.eye,
+                    Bounds::new(
+                        x + 5.0 * slot_scale,
+                        y - 7.0 * slot_scale,
+                        30.0 * slot_scale,
+                        19.0 * slot_scale,
+                    ),
+                ));
             }
         } else {
             nodes.push(image(
                 &art.socket,
-                Bounds::new(x + 5.6, y + 5.6, 28.8, 28.8),
+                Bounds::new(
+                    x + 5.6 * slot_scale,
+                    y + 5.6 * slot_scale,
+                    28.8 * slot_scale,
+                    28.8 * slot_scale,
+                ),
             ));
             nodes.push(image(
                 if active {
@@ -198,7 +265,7 @@ pub fn build(
                 } else {
                     &art.special_idle
                 },
-                Bounds::new(x, y, 40.0, 40.0),
+                Bounds::new(x, y, card_width, card_height),
             ));
             let letter = name
                 .trim_start_matches("special:")
@@ -209,20 +276,35 @@ pub fn build(
                 .to_string();
             nodes.push(Node::Text(Label::new(
                 letter,
-                [x + 12.0, y + 8.0, 24.0, 28.0],
-                20.0,
+                [
+                    x + 12.0 * slot_scale,
+                    y + 8.0 * slot_scale,
+                    24.0 * slot_scale,
+                    28.0 * slot_scale,
+                ],
+                (20.0 * slot_scale).max(14.0),
                 [243, 231, 201, 255],
             )));
         }
         if occupied == Some(true) {
             nodes.push(image(
                 &art.socket,
-                Bounds::new(x + 9.0, y + card_height - 9.9, 22.0, 22.0),
+                Bounds::new(
+                    x + 9.0 * slot_scale,
+                    y + card_height - 9.9 * slot_scale,
+                    (22.0 * slot_scale).max(14.0),
+                    (22.0 * slot_scale).max(14.0),
+                ),
             ));
             nodes.push(Node::Text(Label::new(
                 workspace.map_or(0, |ws| ws.windows).to_string(),
-                [x + 16.0, y + card_height - 5.0, 18.0, 16.0],
-                10.0,
+                [
+                    x + 16.0 * slot_scale,
+                    y + card_height - 5.0 * slot_scale,
+                    (18.0 * slot_scale).max(14.0),
+                    (16.0 * slot_scale).max(13.0),
+                ],
+                (10.0 * slot_scale).max(8.0),
                 [243, 231, 201, 255],
             )));
         }
@@ -234,15 +316,149 @@ pub fn build(
             occupied,
             other_monitor,
         });
-        y += card_height + if occupied == Some(true) { 25.0 } else { 12.0 };
+        y += card_height + (if occupied == Some(true) { 25.0 } else { 12.0 }) * slot_scale;
     }
+    let controls = append_controls(&mut nodes, w, h, clock);
     Ok(WorkspacePanel {
         panel: Panel {
             scene: Scene::new(nodes)?,
             labels: Vec::new(),
         },
         slots,
+        controls,
     })
+}
+
+pub fn unavailable(
+    width: u32,
+    height: u32,
+    message: &str,
+    clock: &Clock,
+) -> Result<WorkspacePanel> {
+    let w = width as f32;
+    let h = height as f32;
+    let mut nodes = vec![
+        rect(0.0, 0.0, w, h, color([15, 11, 8])),
+        image(&artwork()?.trunk, Bounds::new(0.0, 0.0, w, h)),
+        Node::Text(
+            Label::new(
+                "Unavailable",
+                [4.0, 18.0, w - 8.0, 24.0],
+                11.0,
+                [235, 195, 130, 255],
+            )
+            .wrap(),
+        ),
+        Node::Text(
+            Label::new(
+                message,
+                [4.0, 44.0, w - 8.0, 96.0],
+                9.0,
+                [226, 214, 191, 255],
+            )
+            .wrap(),
+        ),
+    ];
+    let controls = append_controls(&mut nodes, w, h, clock);
+    Ok(WorkspacePanel {
+        panel: Panel {
+            scene: Scene::new(nodes)?,
+            labels: Vec::new(),
+        },
+        slots: Vec::new(),
+        controls,
+    })
+}
+
+fn append_controls(nodes: &mut Vec<Node>, w: f32, h: f32, clock: &Clock) -> Vec<BarControl> {
+    let controls = [
+        (BarControlKind::Apps, "Apps"),
+        (BarControlKind::Windows, "Win"),
+        (BarControlKind::Network, "Net"),
+        (BarControlKind::Audio, "Audio"),
+        (BarControlKind::Media, "Media"),
+        (BarControlKind::Bluetooth, "BT"),
+        (BarControlKind::Notifications, "Notif"),
+        (BarControlKind::Tray, "Tray"),
+        (BarControlKind::Display, "Screen"),
+        (BarControlKind::Capture, "Capture"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (kind, label))| {
+        let y = h - CONTROL_AREA_HEIGHT + index as f32 * 22.0;
+        let bounds = Bounds::new(2.0, y, w - 4.0, 20.0);
+        nodes.push(rect(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            [0.08, 0.06, 0.045, 0.88],
+        ));
+        nodes.push(rect(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            1.0,
+            [0.52, 0.42, 0.29, 0.55],
+        ));
+        nodes.push(Node::Text(Label::new(
+            label,
+            [
+                bounds.x + 2.0,
+                bounds.y + 2.0,
+                bounds.width - 4.0,
+                bounds.height - 1.0,
+            ],
+            11.0,
+            [243, 231, 201, 255],
+        )));
+        BarControl { kind, bounds }
+    })
+    .collect::<Vec<_>>();
+    let clock_y = h - 48.0;
+    nodes.push(rect(2.0, clock_y, w - 4.0, 30.0, [0.08, 0.06, 0.045, 0.88]));
+    nodes.push(Node::Text(Label::new(
+        clock.date.clone(),
+        [2.0, clock_y, w - 4.0, 14.0],
+        10.0,
+        [217, 195, 145, 255],
+    )));
+    nodes.push(Node::Text(Label::new(
+        clock.time.clone(),
+        [2.0, clock_y + 14.0, w - 4.0, 15.0],
+        10.0,
+        [243, 231, 201, 255],
+    )));
+    controls
+}
+
+fn slot_extent(snapshot: &WorkspaceSnapshot, id: i64) -> f32 {
+    let occupied = snapshot
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == id && workspace.windows > 0);
+    (if id < 0 { 40.0 } else { 60.0 }) + if occupied { 25.0 } else { 12.0 }
+}
+
+fn local_clock() -> (String, String, String, String) {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let valid = unsafe { !libc::localtime_r(&now, local.as_mut_ptr()).is_null() };
+    if !valid {
+        return ("---".into(), "--".into(), "--".into(), "--".into());
+    }
+    let local = unsafe { local.assume_init() };
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    (
+        weekdays
+            .get(local.tm_wday.clamp(0, 6) as usize)
+            .unwrap_or(&"---")
+            .to_string(),
+        local.tm_mday.to_string(),
+        format!("{:02}", local.tm_hour),
+        format!("{:02}", local.tm_min),
+    )
 }
 
 struct Artwork {
@@ -302,7 +518,7 @@ fn image(asset: &ImageAsset, bounds: Bounds) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, hit_test};
+    use super::{build, contains, hit_test};
     use crate::workspaces::{Monitor, Workspace, WorkspaceSnapshot};
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -347,7 +563,18 @@ mod tests {
 
     #[test]
     fn fixed_slots_keep_excess_active_and_special_workspaces_visible() {
-        let view = build(&snapshot(), "DP-1", 120, 1000, 7).expect("panel");
+        let view = build(
+            &snapshot(),
+            "DP-1",
+            120,
+            1200,
+            7,
+            &super::Clock {
+                date: "Thu 3".into(),
+                time: "12:34".into(),
+            },
+        )
+        .expect("panel");
         assert_eq!(
             view.slots.iter().take(7).map(|s| s.id).collect::<Vec<_>>(),
             (1..=7).collect::<Vec<_>>()
@@ -367,11 +594,48 @@ mod tests {
 
     #[test]
     fn missing_monitor_and_insufficient_height_are_explicit_errors() {
-        assert!(build(&snapshot(), "missing", 120, 1000, 7).is_err());
-        assert!(build(&snapshot(), "DP-1", 120, 240, 7).is_err());
+        assert!(
+            build(
+                &snapshot(),
+                "missing",
+                120,
+                1200,
+                7,
+                &super::Clock {
+                    date: "Thu 3".into(),
+                    time: "12:34".into()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            build(
+                &snapshot(),
+                "DP-1",
+                120,
+                240,
+                7,
+                &super::Clock {
+                    date: "Thu 3".into(),
+                    time: "12:34".into()
+                }
+            )
+            .is_err()
+        );
         let mut state = snapshot();
         state.workspaces.clear();
-        let view = build(&state, "DP-1", 120, 1000, 7).expect("unknown workspace");
+        let view = build(
+            &state,
+            "DP-1",
+            120,
+            1200,
+            7,
+            &super::Clock {
+                date: "Thu 3".into(),
+                time: "12:34".into(),
+            },
+        )
+        .expect("unknown workspace");
         assert!(
             view.slots
                 .iter()
@@ -381,7 +645,18 @@ mod tests {
 
     #[test]
     fn hit_testing_uses_slot_bounds_and_excludes_gaps_and_edges() {
-        let view = build(&snapshot(), "DP-1", 120, 1000, 7).expect("panel");
+        let view = build(
+            &snapshot(),
+            "DP-1",
+            120,
+            1200,
+            7,
+            &super::Clock {
+                date: "Thu 3".into(),
+                time: "12:34".into(),
+            },
+        )
+        .expect("panel");
         let first = &view.slots[0].bounds;
         assert_eq!(hit_test(&view.slots, first.x, first.y), Some(1));
         assert_eq!(hit_test(&view.slots, first.x + first.width, first.y), None);
@@ -395,5 +670,145 @@ mod tests {
             hit_test(&view.slots, special.bounds.x + 1.0, special.bounds.y + 1.0),
             Some(-98)
         );
+    }
+
+    #[test]
+    fn controls_have_independent_bounded_hit_regions() {
+        let view = build(
+            &snapshot(),
+            "DP-1",
+            120,
+            1200,
+            7,
+            &super::Clock {
+                date: "Thu 3".into(),
+                time: "12:34".into(),
+            },
+        )
+        .expect("panel");
+        let audio = view
+            .controls
+            .iter()
+            .find(|control| control.kind == super::BarControlKind::Audio)
+            .expect("audio control");
+        assert_eq!(
+            super::control_hit_test(
+                &view.controls,
+                audio.bounds.x + audio.bounds.width / 2.0,
+                audio.bounds.y + audio.bounds.height / 2.0
+            ),
+            Some(super::BarControlKind::Audio)
+        );
+        assert_eq!(
+            super::control_hit_test(&view.controls, 0.0, audio.bounds.y),
+            None
+        );
+        assert_eq!(
+            super::control_hit_test(
+                &view.controls,
+                audio.bounds.x + audio.bounds.width,
+                audio.bounds.y
+            ),
+            None
+        );
+        assert!(view.controls.iter().all(|control| !contains(
+            control.bounds,
+            30.0,
+            view.slots[0].bounds.y
+        )));
+    }
+
+    #[test]
+    fn unavailable_output_keeps_only_control_targets() {
+        let view = super::unavailable(
+            60,
+            1440,
+            "output removed",
+            &super::Clock {
+                date: "Thu 3".into(),
+                time: "12:34".into(),
+            },
+        )
+        .expect("status panel");
+        assert!(view.slots.is_empty());
+        assert_eq!(
+            view.controls
+                .iter()
+                .map(|control| control.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                super::BarControlKind::Apps,
+                super::BarControlKind::Windows,
+                super::BarControlKind::Network,
+                super::BarControlKind::Audio,
+                super::BarControlKind::Media,
+                super::BarControlKind::Bluetooth,
+                super::BarControlKind::Notifications,
+                super::BarControlKind::Tray,
+                super::BarControlKind::Display,
+                super::BarControlKind::Capture
+            ]
+        );
+        assert_eq!(
+            super::control_hit_test(&view.controls, 30.0, view.controls[0].bounds.y + 4.0),
+            Some(super::BarControlKind::Apps)
+        );
+    }
+
+    #[test]
+    fn workspace_cards_fit_common_logical_heights() {
+        for height in [720, 1080, 2160] {
+            let view = build(
+                &snapshot(),
+                "DP-1",
+                60,
+                height,
+                7,
+                &super::Clock {
+                    date: "Thu 3".into(),
+                    time: "12:34".into(),
+                },
+            )
+            .expect("responsive bar");
+            let controls_top = view.controls[0].bounds.y;
+            assert!(
+                view.slots
+                    .windows(2)
+                    .all(|pair| pair[0].bounds.y + pair[0].bounds.height < pair[1].bounds.y)
+            );
+            assert!(
+                view.slots
+                    .iter()
+                    .all(|slot| slot.bounds.y + slot.bounds.height <= controls_top)
+            );
+            assert!(view.controls.iter().all(|control| {
+                control.bounds.y >= controls_top
+                    && control.bounds.y + control.bounds.height <= height as f32 - 56.0
+            }));
+            assert_eq!(view.slots.len(), 9);
+            assert_eq!(
+                view.controls
+                    .iter()
+                    .map(|control| control.kind)
+                    .collect::<Vec<_>>(),
+                vec![
+                    super::BarControlKind::Apps,
+                    super::BarControlKind::Windows,
+                    super::BarControlKind::Network,
+                    super::BarControlKind::Audio,
+                    super::BarControlKind::Media,
+                    super::BarControlKind::Bluetooth,
+                    super::BarControlKind::Notifications,
+                    super::BarControlKind::Tray,
+                    super::BarControlKind::Display,
+                    super::BarControlKind::Capture
+                ]
+            );
+            assert!(
+                view.controls
+                    .iter()
+                    .any(|control| control.kind == super::BarControlKind::Network)
+            );
+        }
     }
 }

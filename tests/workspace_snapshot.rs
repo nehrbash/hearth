@@ -6,7 +6,17 @@ use std::path::Path;
 fn workspace_bar_snapshot_preserves_named_and_special_slots() -> Result<()> {
     let state: WorkspaceSnapshot =
         serde_json::from_slice(include_bytes!("../fixtures/workspaces.json"))?;
-    let view = workspace_panel::build(&state, "DP-1", 60, 1440, 7)?;
+    let view = workspace_panel::build(
+        &state,
+        "DP-1",
+        60,
+        1440,
+        7,
+        &workspace_panel::Clock {
+            date: "Thu 3".into(),
+            time: "12:34".into(),
+        },
+    )?;
     assert_eq!(view.slots.len(), 9);
     assert!(view.slots.iter().any(|slot| slot.id == -98));
     assert!(view.slots.iter().any(|slot| slot.id == 12));

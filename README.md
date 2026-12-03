@@ -264,8 +264,8 @@ acknowledges a public frame.
 `hearth panel apps` opens application search; `hearth panel windows` opens the
 window switcher. Type to filter, use the arrow keys to select, and press Enter
 to open the selection. The same panel host provides `audio`, `bluetooth`,
-`media`, `tray`, and `notifications` views. Escape closes the panel. Invoking
-another panel command while one is open dismisses it.
+`media`, `tray`, `notifications`, `network`, `display`, and `capture` views.
+Escape closes the panel. Invoking another panel command while one is open dismisses it.
 
 The notification view connects to an existing Hearth notification server; it
 does not replace the session's notification owner. Quickshell can remain
@@ -274,8 +274,8 @@ tracks the remaining desktop replacement work.
 
 Native text inputs support Ctrl+V through Wayland. Paste is bounded to 256 KiB
 and discarded if the destination changes before it arrives. The conversation
-composer supports keyboard selection and editing; clipboard copy/cut, IME
-composition, and grapheme-aware cursor movement remain incomplete.
+composer and launcher support native selection geometry, clipboard copy/cut,
+and grapheme-aware cursor movement. IME composition remains incomplete.
 
 The [service adapter](docs/services.md) publishes read-only Hyprland monitor/workspace
 state and UPower battery state to Weft, independently of the frame loop.

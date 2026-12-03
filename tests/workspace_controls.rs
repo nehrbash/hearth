@@ -46,7 +46,18 @@ fn snapshot() -> WorkspaceSnapshot {
 #[test]
 fn displayed_slot_bounds_capture_only_their_workspace_and_selected_output() {
     let state = snapshot();
-    let view = workspace_panel::build(&state, "DP-1", 120, 1000, 7).expect("panel");
+    let view = workspace_panel::build(
+        &state,
+        "DP-1",
+        120,
+        1200,
+        7,
+        &workspace_panel::Clock {
+            date: "Thu 3".into(),
+            time: "12:34".into(),
+        },
+    )
+    .expect("panel");
     let slot = view
         .slots
         .iter()
@@ -61,4 +72,34 @@ fn displayed_slot_bounds_capture_only_their_workspace_and_selected_output() {
     assert!(WorkspaceAction::capture(&state, "missing", target).is_err());
     assert!(WorkspaceAction::capture(&state, "DP-1", 900).is_err());
     assert_eq!(workspace_panel::hit_test(&view.slots, 0.0, y), None);
+}
+
+#[test]
+fn workspace_and_panel_controls_occupy_disjoint_targets() {
+    let view = workspace_panel::build(
+        &snapshot(),
+        "DP-1",
+        60,
+        1440,
+        7,
+        &workspace_panel::Clock {
+            date: "Thu 3".into(),
+            time: "12:34".into(),
+        },
+    )
+    .expect("bar");
+    let slot = &view.slots[0].bounds;
+    let control = &view.controls[0].bounds;
+    assert_eq!(
+        workspace_panel::hit_test(&view.slots, slot.x + 1.0, slot.y + 1.0),
+        Some(view.slots[0].id)
+    );
+    assert_eq!(
+        workspace_panel::control_hit_test(&view.controls, control.x + 1.0, control.y + 1.0),
+        Some(workspace_panel::BarControlKind::Apps)
+    );
+    assert_eq!(
+        workspace_panel::hit_test(&view.slots, control.x + 1.0, control.y + 1.0),
+        None
+    );
 }

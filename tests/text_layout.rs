@@ -12,6 +12,11 @@ fn one(text: &str, width: f64, size: f64) -> Value {
     layout(json!([{"text": text, "width": width, "font_size": size}]))["items"][0].clone()
 }
 
+fn one_with_carets(text: &str, width: f64, size: f64) -> Value {
+    layout(json!([{"text": text, "width": width, "font_size": size, "carets": true}]))["items"][0]
+        .clone()
+}
+
 fn lines(item: &Value) -> Vec<String> {
     item["lines"]
         .as_array()
@@ -162,6 +167,104 @@ fn batches_keep_order_and_item_errors_do_not_fail_the_batch() {
     assert_eq!(lines(&items[0]), ["first"]);
     assert_eq!(items[1]["error"], "cannot-fit");
     assert_eq!(lines(&items[2]), ["third"]);
+}
+
+#[test]
+fn caret_geometry_uses_shaped_grapheme_boundaries_across_wrapped_lines() {
+    let text = "Wii e\u{301} fine words here";
+    assert!(one(text, 72.0, 16.0).get("carets").is_none());
+    let item = one_with_carets(text, 72.0, 16.0);
+    assert_eq!(item["ok"], true, "{item}");
+    let lines = lines(&item);
+    let carets = item["carets"].as_array().expect("caret lines");
+    assert_eq!(carets.len(), lines.len());
+    for geometry in carets {
+        let start = geometry["start"].as_u64().expect("source start") as usize;
+        let end = geometry["end"].as_u64().expect("source end") as usize;
+        let points = geometry["points"].as_array().expect("caret points");
+        assert!(!points.is_empty(), "{geometry}");
+        assert_eq!(
+            points.first().and_then(|point| point[0].as_u64()),
+            Some(start as u64)
+        );
+        assert_eq!(
+            points.last().and_then(|point| point[0].as_u64()),
+            Some(end as u64)
+        );
+        assert!(points.iter().all(|point| {
+            point[0].as_u64().is_some() && point[1].as_f64().is_some_and(f64::is_finite)
+        }));
+        let indexes: Vec<_> = points
+            .iter()
+            .filter_map(|point| point[0].as_u64())
+            .collect();
+        assert!(
+            indexes.windows(2).all(|pair| pair[0] < pair[1]),
+            "{geometry}"
+        );
+        assert!(end <= text.chars().count(), "{geometry}");
+    }
+    let first = carets[0]["points"]
+        .as_array()
+        .expect("first line caret points");
+    let advances: Vec<_> = first
+        .windows(2)
+        .map(|pair| {
+            (pair[1][1].as_f64().expect("next caret x") - pair[0][1].as_f64().expect("caret x"))
+                .abs()
+        })
+        .collect();
+    assert!(
+        advances
+            .windows(2)
+            .any(|pair| (pair[0] - pair[1]).abs() > 1.0),
+        "{advances:?}"
+    );
+}
+
+#[test]
+fn editor_layout_preserves_whitespace_and_its_caret_positions() {
+    for (text, width) in [("hello ", 300.0), ("   ", 300.0), ("hello  world  ", 50.0)] {
+        let item = one_with_carets(text, width, 13.0);
+        assert_eq!(item["ok"], true, "{item}");
+        assert_eq!(lines(&item).concat(), text);
+        let positions: Vec<_> = item["carets"]
+            .as_array()
+            .expect("caret rows")
+            .iter()
+            .flat_map(|row| row["points"].as_array().expect("caret points"))
+            .map(|point| point[0].as_u64().expect("source index"))
+            .collect();
+        for index in 0..=text.chars().count() as u64 {
+            assert!(
+                positions.contains(&index),
+                "Missing caret {index} in {item}"
+            );
+        }
+    }
+}
+
+#[test]
+fn caret_source_indexes_count_crlf_characters() {
+    let text = "a\r\nb\r\nc";
+    let item = one_with_carets(text, 300.0, 13.0);
+    assert_eq!(item["ok"], true, "{item}");
+    let carets = item["carets"].as_array().expect("caret lines");
+    let spans: Vec<_> = carets
+        .iter()
+        .map(|line| {
+            (
+                line["start"].as_u64().expect("line start"),
+                line["end"].as_u64().expect("line end"),
+            )
+        })
+        .collect();
+    assert_eq!(spans, [(0, 1), (3, 4), (6, 7)]);
+    assert!(carets.iter().all(|line| {
+        line["points"]
+            .as_array()
+            .is_some_and(|points| points.iter().all(|point| point[0].as_u64().is_some()))
+    }));
 }
 
 #[test]

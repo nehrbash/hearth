@@ -1,6 +1,7 @@
 (define-module (controls)
   #:use-module (theme)
-  #:export (control-button! control-gap control-padding control-font))
+  #:export (control-button! control-gap control-padding control-font
+            scene-button-nodes))
 
 (define (control-gap name)
   (or (assq-ref spacing name) (assq-ref spacing 'medium)))
@@ -14,3 +15,22 @@
 (define* (control-button! draw! x y width height label shade action
                           #:optional (text-size (control-font 'normal)))
   (draw! 'button x y width height label shade action text-size))
+
+(define* (scene-button-nodes key x y width height label enabled? style
+                             #:key (text-size (control-font 'normal))
+                             (text-suffix "-text") (text-top 5)
+                             (text-height (- height 10)))
+  (let ((button-color (theme-color style))
+        (label-color (theme-color (if enabled? 'text 'text-muted))))
+    (list
+      `((key . ,key) (kind . "group") (order . 3)
+        (bounds . ,(vector 0 0 width height)) (offset . ,(vector x y))
+        (input . ,enabled?) (transitions . ((offset . 80)))
+        (states . ((hover . ((offset . ,(vector x (- y 1)))))
+                   (pressed . ((offset . ,(vector x (+ y 1))))))))
+      `((key . ,(string-append key "-bg")) (parent . ,key) (kind . "rect")
+        (bounds . ,(vector 0 0 width height)) (color . ,button-color))
+      `((key . ,(string-append key text-suffix)) (parent . ,key)
+        (kind . "text") (order . 1)
+        (bounds . ,(vector 8 text-top (- width 16) text-height))
+        (text . ,label) (font_size . ,text-size) (color . ,label-color)))))

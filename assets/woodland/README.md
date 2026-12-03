@@ -1,5 +1,10 @@
 # Burl workspace-bar reference
 
+`scheme/woodland-frame.scm` reproduces the two rounded outlines and four diamond
+inlays of Burl's `components/widgets/OccultFrame.qml`. The frame remains vector
+geometry at the destination size; its colors follow Hearth's woodland palette.
+The source license is retained in `LICENSE-BURL`.
+
 Source checkout: `/home/nehrbash/src/burl`, commit `f5df3303e25b9445ab5f038f1d33b80d54607f6e`. These PNGs were rendered by the checkout's `scripts/qs-shot.sh`, without changing Burl source or the running shell. The probe maps a temporary window. No compositor workspace changes were dispatched.
 
 `bar-live-1x.png` is the actual composed `BarWrapper` at 360×1440. It is a reference, not an asset to paint as the UI. The focused monitor was DP-3, workspace 2; workspace 4 was active on DP-4. The temporary probe itself is a window in workspace 2. `bar-live-1x.log` records live dimensions and verifies successful Hyprland connection. Earlier `bar-composed.png` is a stale-Hypr, 1.5× diagnostic; do not use it as the reference.
@@ -61,3 +66,5 @@ Explicit host dimensions avoid floating-window size rounding. Inspect fine
 ornaments at 1× as well as checking PNG dimensions.
 
 `workspace-active.png`, `workspace-empty.png` and `workspace-other-monitor.png` are 80×110 isolated component references with 20px margins. All three set anchors.margins=20, groupOffset=0, activeWsId=2 and focusedMonitor=true. Active sets index=1, occupied=({2:true}), otherMonitorWs=({}); empty sets index=0, occupied=({}), otherMonitorWs=({}); other-monitor sets index=3, occupied=({4:true}), otherMonitorWs=({4:"#e8c87d"}). Pass each as a qs-shot --set argument. Treat these as comparison images, not reusable state sprites. Live application icons remain host-dependent.
+The Scheme palette follows Burl's `cli/data/schemes/nocturne/default/dark.txt`.
+The frame geometry follows `components/widgets/OccultFrame.qml`.

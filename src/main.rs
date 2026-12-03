@@ -22,12 +22,14 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let mut positional = Vec::new();
     let mut inline = false;
     let mut crops = None::<Value>;
+    let mut token = None::<String>;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket = Some(args.next().context("--socket requires a path")?.into()),
             "--output" => output = Some(args.next().context("--output requires a name")?),
             "--png" => png = Some(args.next().context("--png requires an absolute path")?),
             "--inline" => inline = true,
+            "--token" => token = Some(args.next().context("--token requires a suspension token")?),
             "--crops" => {
                 let text = args.next().context("--crops requires a JSON array")?;
                 crops = Some(serde_json::from_str(&text).context("--crops must be JSON")?);
@@ -71,6 +73,10 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     if let Some(crops) = crops {
         message["crops"] = crops;
     }
+    if let Some(token) = token {
+        anyhow::ensure!(action == "resume", "--token requires resume");
+        message["token"] = token.into();
+    }
     let socket = match socket {
         Some(socket) => socket,
         None => default_control_socket()?,
@@ -81,7 +87,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socket PATH] [--output NAME] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
@@ -89,7 +95,7 @@ fn main() -> Result<()> {
         raw.next();
         let name = raw
             .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media")?;
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture")?;
         anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
         return hearth::desktop_panel::run(&name);
     }
@@ -214,7 +220,7 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
@@ -385,7 +391,14 @@ fn main() -> Result<()> {
                         .map(|m| m.name.as_str())
                 })
                 .context("No focused monitor; specify --monitor for this snapshot")?;
-            let view = workspace_panel::build(state, monitor, options.width, options.height, 7)?;
+            let view = workspace_panel::build(
+                state,
+                monitor,
+                options.width,
+                options.height,
+                7,
+                &workspace_panel::Clock::now(),
+            )?;
             (
                 options.width,
                 options.height,

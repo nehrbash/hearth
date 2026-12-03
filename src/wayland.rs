@@ -2,6 +2,7 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
+    process::{Child, Command},
     ptr::NonNull,
     time::Instant,
 };
@@ -55,6 +56,14 @@ use crate::{
     workspace_panel,
     workspaces::{Instance, WorkspaceAction, WorkspaceActions, WorkspaceFeed, WorkspaceSnapshot},
 };
+
+const MAX_PANEL_CHILDREN: usize = 8;
+
+#[derive(Clone)]
+enum BarPress {
+    Workspace(WorkspaceAction),
+    Control(workspace_panel::BarControlKind),
+}
 
 pub struct SurfaceOptions {
     pub channel_socket: Option<PathBuf>,
@@ -224,8 +233,14 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
     let shm = Shm::bind(&globals, &qh)?;
     let outputs = OutputState::new(&globals, &qh);
-    let target = options
-        .monitor
+    let monitor_name = options.monitor.clone().or_else(|| {
+        options
+            .workspace_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.monitors.iter().find(|monitor| monitor.focused))
+            .map(|monitor| monitor.name.clone())
+    });
+    let target = monitor_name
         .as_deref()
         .map(|name| named_output(&outputs, name))
         .transpose()?;
@@ -311,6 +326,10 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         .then(|| PanelRenderer::new(&gpu, config.format));
     let mut app = App {
         channel_listener,
+        gpu_instance: instance,
+        layer_shell: shell,
+        explicit_monitor: options.monitor.clone(),
+        layer_output: target.clone(),
         selected_channel: options.channel,
         channel_state: None,
         interactive: channel_mode.then(crate::interactive::InteractiveScene::new),
@@ -321,8 +340,11 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         workspace_error: None,
         workspace_outputs: Vec::new(),
         workspace_slots: Vec::new(),
+        workspace_controls: Vec::new(),
         workspace_monitor: None,
         workspace_pressed: None,
+        panel_children: Vec::new(),
+        clock_refresh: next_clock_refresh(),
         surface,
         layer,
         _connection: conn.clone(),
@@ -419,7 +441,15 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
             },
         ];
         // The prepared Wayland read and listener own these descriptors through poll.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+        let timeout = if app.workspace_mode {
+            app.clock_refresh
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32
+        } else {
+            -1
+        };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -443,6 +473,14 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
                 Err(error) => return Err(error.into()),
             }
         }
+        app.reap_panel_children();
+        if app.workspace_mode && Instant::now() >= app.clock_refresh {
+            app.clock_refresh = next_clock_refresh();
+            app.rebuild_panel()?;
+            if app.configured {
+                app.draw(&qh);
+            }
+        }
     }
     if let Some(error) = app.error {
         return Err(error);
@@ -451,8 +489,20 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     Ok(())
 }
 
+fn next_clock_refresh() -> Instant {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let remaining = std::time::Duration::from_secs(60)
+        - std::time::Duration::new(elapsed.as_secs() % 60, elapsed.subsec_nanos());
+    Instant::now() + remaining
+}
+
 struct App {
     channel_listener: Option<crate::channels::ChannelListener>,
+    layer_shell: LayerShell,
+    explicit_monitor: Option<String>,
+    layer_output: Option<wl_output::WlOutput>,
     selected_channel: String,
     channel_state: Option<std::sync::Arc<crate::channels::ChannelSnapshot>>,
     interactive: Option<crate::interactive::InteractiveScene>,
@@ -463,8 +513,11 @@ struct App {
     workspace_error: Option<String>,
     workspace_outputs: Vec<wl_output::WlOutput>,
     workspace_slots: Vec<workspace_panel::WorkspaceSlot>,
+    workspace_controls: Vec<workspace_panel::BarControl>,
     workspace_monitor: Option<String>,
-    workspace_pressed: Option<WorkspaceAction>,
+    workspace_pressed: Option<BarPress>,
+    panel_children: Vec<Child>,
+    clock_refresh: Instant,
     owner_controls: bool,
     owner_actions: OwnerActions,
     owner_buttons: Vec<OwnerButton>,
@@ -477,6 +530,7 @@ struct App {
     surface: wgpu::Surface<'static>,
     layer: LayerSurface,
     _connection: Connection,
+    gpu_instance: wgpu::Instance,
     gpu: Gpu,
     config: wgpu::SurfaceConfiguration,
     scene: Option<Scene>,
@@ -665,11 +719,21 @@ impl App {
 
     fn build_workspace_panel(&mut self) -> Result<Panel> {
         self.workspace_slots.clear();
+        self.workspace_controls.clear();
         self.workspace_monitor = None;
+        let expected_monitor = self.explicit_monitor.clone().or_else(|| {
+            self.desired_workspace_output()
+                .and_then(|output| self.outputs.info(&output).and_then(|info| info.name))
+        });
         let names: Vec<_> = self
             .workspace_outputs
             .iter()
             .filter_map(|output| self.outputs.info(output).and_then(|info| info.name))
+            .filter(|name| {
+                expected_monitor
+                    .as_deref()
+                    .is_none_or(|expected| expected == name)
+            })
             .collect();
         let result = self
             .workspace_snapshot
@@ -680,16 +744,31 @@ impl App {
                     names.len() == 1,
                     "Awaiting one actual output for this surface"
                 );
-                workspace_panel::build(state, &names[0], self.config.width, self.config.height, 7)
+                workspace_panel::build(
+                    state,
+                    &names[0],
+                    self.config.width,
+                    self.config.height,
+                    7,
+                    &workspace_panel::Clock::now(),
+                )
             });
         let (mut panel, error) = match result {
             Ok(view) => {
                 self.workspace_slots = view.slots;
+                self.workspace_controls = view.controls;
                 self.workspace_monitor = names.first().cloned();
                 (view.panel, self.workspace_error.as_deref())
             }
             Err(error) => {
-                return self.workspace_status_panel(&format!("Unavailable: {error}"));
+                let unavailable = workspace_panel::unavailable(
+                    self.config.width,
+                    self.config.height,
+                    &format!("{error}"),
+                    &workspace_panel::Clock::now(),
+                )?;
+                self.workspace_controls = unavailable.controls;
+                return Ok(unavailable.panel);
             }
         };
         if let Some(error) = error {
@@ -718,40 +797,18 @@ impl App {
             let bottom = (slot.bounds.y + slot.bounds.height).ceil() as i32;
             region.add(x, y, right - x, bottom - y);
         }
+        for control in &self.workspace_controls {
+            let x = control.bounds.x.floor() as i32;
+            let y = control.bounds.y.floor() as i32;
+            let right = (control.bounds.x + control.bounds.width).ceil() as i32;
+            let bottom = (control.bounds.y + control.bounds.height).ceil() as i32;
+            region.add(x, y, right - x, bottom - y);
+        }
         self.layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
         self.layer.wl_surface().commit();
         Ok(())
-    }
-
-    fn workspace_status_panel(&self, message: &str) -> Result<Panel> {
-        let width = self.config.width as f32;
-        let height = self.config.height as f32;
-        Ok(Panel {
-            scene: Scene::new(vec![crate::scene::rect(
-                0.0,
-                0.0,
-                width,
-                height,
-                panel::color([17, 23, 32]),
-            )])?,
-            labels: vec![
-                Label::new(
-                    "Unavailable",
-                    [8.0, 12.0, width - 16.0, 24.0],
-                    12.0,
-                    [235, 195, 130, 255],
-                ),
-                Label::new(
-                    message,
-                    [8.0, 46.0, width - 16.0, height - 64.0],
-                    11.0,
-                    [226, 232, 240, 255],
-                )
-                .wrap(),
-            ],
-        })
     }
 
     fn apply_workspace_updates(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -776,15 +833,20 @@ impl App {
             eprintln!("workspace_unavailable={error}");
             self.workspace_error = Some(error);
         }
-        self.rebuild_panel()?;
-        if self.configured {
-            self.draw(qh);
-        }
+        self.workspace_output_changed(qh);
         Ok(())
     }
 
     fn workspace_output_changed(&mut self, qh: &QueueHandle<Self>) {
         if !self.workspace_mode {
+            return;
+        }
+        let output = self.desired_workspace_output();
+        if output != self.layer_output {
+            if let Err(error) = self.recreate_workspace_layer(qh, output) {
+                self.error = Some(error);
+                self.exit = true;
+            }
             return;
         }
         if let Err(error) = self.rebuild_panel() {
@@ -1050,17 +1112,31 @@ impl CompositorHandler for App {
 }
 
 impl LayerShellHandler for App {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if layer != &self.layer {
+            return;
+        }
+        if self.workspace_mode {
+            self.layer_output = None;
+            if let Err(error) = self.recreate_workspace_layer(qh, self.desired_workspace_output()) {
+                self.error = Some(error);
+                self.exit = true;
+            }
+        } else {
+            self.exit = true;
+        }
     }
     fn configure(
         &mut self,
         _: &Connection,
         qh: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         config: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if layer != &self.layer {
+            return;
+        }
         if config.new_size.0 > 0 {
             self.config.width = config.new_size.0;
         }
@@ -1082,14 +1158,11 @@ impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(
-        &mut self,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
-    ) {
-        if self.workspace_outputs.contains(&output) {
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.workspace_output_changed(qh);
+    }
+    fn update_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        if self.workspace_mode {
             self.workspace_output_changed(qh);
         }
     }
@@ -1099,9 +1172,16 @@ impl OutputHandler for App {
         qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.workspace_outputs.contains(&output) {
-            self.workspace_outputs
-                .retain(|existing| existing != &output);
+        self.workspace_outputs
+            .retain(|existing| existing != &output);
+        if self.workspace_mode && self.layer_output.as_ref() == Some(&output) {
+            self.layer_output = None;
+            let replacement = self.desired_workspace_output();
+            if let Err(error) = self.recreate_workspace_layer(qh, replacement) {
+                self.error = Some(error);
+                self.exit = true;
+            }
+        } else {
             self.workspace_output_changed(qh);
         }
     }
@@ -1204,6 +1284,7 @@ impl PointerHandler for App {
             {
                 let icon = if (self.owner_controls && self.request_at(event.position).is_some())
                     || self.workspace_target_at(event.position).is_some()
+                    || self.workspace_control_at(event.position).is_some()
                 {
                     CursorIcon::Pointer
                 } else {
@@ -1242,24 +1323,39 @@ impl PointerHandler for App {
                 match event.kind {
                     PointerEventKind::Leave { .. } => self.workspace_pressed = None,
                     PointerEventKind::Press { button: 0x110, .. } => {
-                        self.workspace_pressed = self.workspace_action_at(event.position);
+                        self.workspace_pressed = self
+                            .workspace_action_at(event.position)
+                            .map(BarPress::Workspace)
+                            .or_else(|| {
+                                self.workspace_control_at(event.position)
+                                    .map(BarPress::Control)
+                            });
                     }
                     PointerEventKind::Release { button: 0x110, .. } => {
-                        let Some(action) = self.workspace_pressed.take() else {
+                        let Some(pressed) = self.workspace_pressed.take() else {
                             continue;
                         };
-                        if workspace_panel::hit_test(
-                            &self.workspace_slots,
-                            event.position.0 as f32,
-                            event.position.1 as f32,
-                        ) != Some(action.workspace_id())
-                        {
-                            continue;
-                        }
-                        if let Some(actions) = &self.workspace_actions
-                            && let Err(error) = actions.submit(action)
-                        {
-                            eprintln!("Workspace action not submitted: {error}");
+                        match pressed {
+                            BarPress::Workspace(action) => {
+                                if workspace_panel::hit_test(
+                                    &self.workspace_slots,
+                                    event.position.0 as f32,
+                                    event.position.1 as f32,
+                                ) != Some(action.workspace_id())
+                                {
+                                    continue;
+                                }
+                                if let Some(actions) = &self.workspace_actions
+                                    && let Err(error) = actions.submit(action)
+                                {
+                                    eprintln!("Workspace action not submitted: {error}");
+                                }
+                            }
+                            BarPress::Control(kind) => {
+                                if self.workspace_control_at(event.position) == Some(kind) {
+                                    self.launch_panel(kind);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1325,6 +1421,171 @@ impl App {
             workspace_id,
         )
         .ok()
+    }
+
+    fn workspace_control_at(
+        &self,
+        position: (f64, f64),
+    ) -> Option<workspace_panel::BarControlKind> {
+        workspace_panel::control_hit_test(
+            &self.workspace_controls,
+            position.0 as f32,
+            position.1 as f32,
+        )
+    }
+
+    fn desired_workspace_output(&self) -> Option<wl_output::WlOutput> {
+        let outputs: Vec<_> = self
+            .outputs
+            .outputs()
+            .filter_map(|output| {
+                let name = self.outputs.info(&output)?.name?;
+                Some((name, output))
+            })
+            .collect();
+        if let Some(name) = &self.explicit_monitor {
+            return outputs
+                .into_iter()
+                .find_map(|(output_name, output)| (output_name == *name).then_some(output));
+        }
+        let focused: Vec<_> = self
+            .workspace_snapshot
+            .iter()
+            .flat_map(|snapshot| snapshot.monitors.iter())
+            .filter(|monitor| monitor.focused)
+            .collect();
+        if focused.len() == 1
+            && let Some((_, output)) = outputs.iter().find(|(name, _)| name == &focused[0].name)
+        {
+            return Some(output.clone());
+        }
+        if let Some(current) = &self.layer_output
+            && outputs.iter().any(|(_, output)| output == current)
+        {
+            return Some(current.clone());
+        }
+        if outputs.len() == 1 {
+            return outputs.first().map(|(_, output)| output.clone());
+        }
+        let mut entered: Vec<_> = self
+            .workspace_outputs
+            .iter()
+            .filter_map(|output| self.outputs.info(output).and_then(|info| info.name))
+            .collect();
+        entered.sort();
+        entered.dedup();
+        if entered.len() == 1 {
+            return outputs
+                .iter()
+                .find(|(name, _)| name == &entered[0])
+                .map(|(_, output)| output.clone());
+        }
+        None
+    }
+
+    fn recreate_workspace_layer(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        output: Option<wl_output::WlOutput>,
+    ) -> Result<()> {
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            self.compositor.create_surface(qh),
+            Layer::Top,
+            Some("hearth"),
+            output.as_ref(),
+        );
+        layer.set_size(self.config.width, 0);
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT);
+        layer.set_margin(0, 0, 0, 0);
+        layer.set_exclusive_zone(self.config.width as i32);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let region = Region::new(&self.compositor)?;
+        layer
+            .wl_surface()
+            .set_input_region(Some(region.wl_region()));
+        layer.commit();
+
+        let display = NonNull::new(self._connection.backend().display_ptr().cast())
+            .context("Missing Wayland display")?;
+        let window = NonNull::new(layer.wl_surface().id().as_ptr().cast())
+            .context("Missing Wayland surface")?;
+        let surface = unsafe {
+            self.gpu_instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+                        display,
+                    )),
+                    raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(window)),
+                })?
+        };
+        let mut config = surface
+            .get_default_config(&self.gpu.adapter, self.config.width, self.config.height)
+            .context("No supported surface configuration for selected output")?;
+        config.width = self.config.width;
+        config.height = self.config.height;
+        surface.configure(&self.gpu.device, &config);
+
+        let old_layer = std::mem::replace(&mut self.layer, layer);
+        let old_surface = std::mem::replace(&mut self.surface, surface);
+        self.config = config;
+        self.panel_renderer = Some(PanelRenderer::new(&self.gpu, self.config.format));
+        self.layer_output = output;
+        self.workspace_outputs.clear();
+        self.workspace_slots.clear();
+        self.workspace_controls.clear();
+        self.workspace_monitor = None;
+        self.workspace_pressed = None;
+        self.panel = None;
+        self.configured = false;
+        self.frame_pending = false;
+        drop(old_surface);
+        drop(old_layer);
+        Ok(())
+    }
+
+    fn reap_panel_children(&mut self) {
+        self.panel_children
+            .retain_mut(|child| match child.try_wait() {
+                Ok(Some(_)) => false,
+                Ok(None) => true,
+                Err(error) => {
+                    eprintln!("Cannot inspect panel process: {error}");
+                    true
+                }
+            });
+    }
+
+    fn launch_panel(&mut self, kind: workspace_panel::BarControlKind) {
+        self.reap_panel_children();
+        if self.panel_children.len() >= MAX_PANEL_CHILDREN {
+            eprintln!("Panel launch limit reached");
+            return;
+        }
+        let name = match kind {
+            workspace_panel::BarControlKind::Apps => "apps",
+            workspace_panel::BarControlKind::Windows => "windows",
+            workspace_panel::BarControlKind::Network => "network",
+            workspace_panel::BarControlKind::Audio => "audio",
+            workspace_panel::BarControlKind::Media => "media",
+            workspace_panel::BarControlKind::Bluetooth => "bluetooth",
+            workspace_panel::BarControlKind::Notifications => "notifications",
+            workspace_panel::BarControlKind::Tray => "tray",
+            workspace_panel::BarControlKind::Display => "display",
+            workspace_panel::BarControlKind::Capture => "capture",
+        };
+        let result = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|executable| {
+                Command::new(executable)
+                    .args(["panel", name])
+                    .spawn()
+                    .map_err(anyhow::Error::from)
+            });
+        match result {
+            Ok(child) => self.panel_children.push(child),
+            Err(error) => eprintln!("Cannot launch {name} panel: {error}"),
+        }
     }
 }
 delegate_seat!(App);

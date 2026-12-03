@@ -1,7 +1,10 @@
 (define-module (desktop-services)
   #:use-module (audio-ui)
   #:use-module (bluetooth-ui)
+  #:use-module (capture-ui)
+  #:use-module (display-ui)
   #:use-module (media-ui)
+  #:use-module (network-ui)
   #:use-module (notifications-ui)
   #:use-module (tray-ui)
   #:use-module (ui)
@@ -53,6 +56,51 @@
 
 (define (make-desktop-service name bin-directory)
   (case (string->symbol name)
+    ((capture)
+     (let ((model (make-capture-ui)))
+       (%make-desktop-service
+        "desktop" model (list (worker bin-directory "capture" "hearth-capture" #()))
+        capture-ui-nodes capture-ui-data
+        (lambda (model worker-name message _send!)
+          (unless (equal? worker-name "capture") (error "Unknown capture worker" worker-name))
+          (capture-ui-update! model (service-envelope message "capture")) #t)
+        (lambda (model key send!)
+          (capture-ui-activate! model key (send-to send! "capture")) #t)
+        (lambda (_model _message _channel _epoch _applied _sequence _send!) #f)
+        (lambda (_model _now) #f))))
+    ((display)
+     (let ((model (make-display-ui)))
+       (%make-desktop-service
+        "desktop" model (list (acons 'shutdown_grace_ms 16000
+                                     (worker bin-directory "display" "hearth-display" #())))
+        display-ui-nodes display-ui-data
+        (lambda (model worker-name message _send!)
+          (unless (equal? worker-name "display") (error "Unknown display worker" worker-name))
+          (display-ui-update! model (service-envelope message "display")) #t)
+        (lambda (model key send!)
+          (display-ui-activate! model key (send-to send! "display")) #t)
+        (lambda (_model _message _channel _epoch _applied _sequence _send!) #f)
+        (lambda (model _now)
+          (let ((before (display-ui-status model)))
+            (display-ui-tick! model (wall-ms))
+            (not (equal? before (display-ui-status model))))))))
+    ((network)
+     (let ((model (make-network-ui)))
+       (%make-desktop-service
+        "desktop" model (list (worker bin-directory "network" "hearth-network" #()))
+        network-ui-nodes network-ui-data
+        (lambda (model worker-name message _send!)
+          (unless (equal? worker-name "network") (error "Unknown network worker" worker-name))
+          (network-ui-update! model (service-envelope message "network")) #t)
+        (lambda (model key send!) (network-ui-activate! model key (send-to send! "network")) #t)
+        (lambda (model message channel epoch applied sequence send!)
+          (and (equal? channel "desktop") (equal? (field message "channel") channel)
+               (network-ui-input! model (replace-channel message "network") epoch applied sequence
+                                  (send-to send! "network")) #t))
+        (lambda (model _now)
+          (let ((before (network-ui-status model)))
+            (network-ui-tick! model (wall-ms))
+            (not (equal? before (network-ui-status model))))))))
     ((audio)
      (let ((model (make-audio-ui)))
        (%make-desktop-service

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
+use glyphon::cosmic_text::BufferRef;
 use glyphon::{
-    Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
-    TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap, fontdb,
+    Attrs, Buffer, Cache, Color, Cursor, Edit, Editor, Family, FontSystem, Metrics, Resolution,
+    Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
+    fontdb,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -363,21 +365,31 @@ pub fn layout_json(input: &[u8]) -> (serde_json::Value, bool) {
             let mut swash = SwashCache::new();
             let items: Vec<_> = items
                 .iter()
-                .map(|(text, width, size)| {
-                    match layout_item(&mut fonts, &mut swash, text, *width, *size) {
-                        Ok((lines, inset, inset_width)) => json!({
-                            "ok": true,
-                            "lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
-                            "widths": lines.iter().map(|l| l.advance).collect::<Vec<_>>(),
-                            "ink": lines.iter().map(|l| l.ink).collect::<Vec<_>>(),
-                            "fully_visible": lines.iter().all(|l| l.fully_visible || l.ink.is_none()),
-                            "left_overhang": lines.iter().filter_map(|l| l.ink).map(|e| (-e[0]).max(0)).max().unwrap_or(0),
-                            "inset": inset,
-                            "inset_width": inset_width,
-                            "line_height": f64::from(*size) * 1.35,
-                            "node_height": (size * 1.35).ceil(),
-                            "height": lines.len() as f64 * f64::from(*size) * 1.35,
-                        }),
+                .map(|(text, width, size, carets)| {
+                    match layout_item(&mut fonts, &mut swash, text, *width, *size, *carets) {
+                        Ok((lines, inset, inset_width)) => {
+                            let mut item = json!({
+                                "ok": true,
+                                "lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
+                                "widths": lines.iter().map(|l| l.advance).collect::<Vec<_>>(),
+                                "ink": lines.iter().map(|l| l.ink).collect::<Vec<_>>(),
+                                "fully_visible": lines.iter().all(|l| l.fully_visible || l.ink.is_none()),
+                                "left_overhang": lines.iter().filter_map(|l| l.ink).map(|e| (-e[0]).max(0)).max().unwrap_or(0),
+                                "inset": inset,
+                                "inset_width": inset_width,
+                                "line_height": f64::from(*size) * 1.35,
+                                "node_height": (size * 1.35).ceil(),
+                                "height": lines.len() as f64 * f64::from(*size) * 1.35,
+                            });
+                            if *carets {
+                                item["carets"] = json!(lines.iter().map(|line| json!({
+                                    "start": line.start,
+                                    "end": line.end,
+                                    "points": line.carets.iter().map(|(index, x)| json!([index, x])).collect::<Vec<_>>(),
+                                })).collect::<Vec<_>>());
+                            }
+                            item
+                        }
                         Err((code, message)) => {
                             json!({"ok": false, "error": code, "message": message})
                         }
@@ -393,7 +405,7 @@ pub fn layout_json(input: &[u8]) -> (serde_json::Value, bool) {
     }
 }
 
-fn parse_layout_request(input: &[u8]) -> Result<Vec<(String, f32, f32)>> {
+fn parse_layout_request(input: &[u8]) -> Result<Vec<(String, f32, f32, bool)>> {
     ensure!(input.len() <= MAX_LAYOUT_REQUEST, "Request exceeds 1 MiB");
     let value: serde_json::Value = serde_json::from_slice(input)?;
     let items = value
@@ -429,16 +441,35 @@ fn parse_layout_request(input: &[u8]) -> Result<Vec<(String, f32, f32)>> {
                     .map(|v| v as f32)
                     .with_context(|| format!("items[{index}].{key} must be a number in {range:?}"))
             };
+            let carets = item
+                .get("carets")
+                .map(|value| value.as_bool().context("carets must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
             Ok((
                 text.to_owned(),
                 number("width", 1.0..=8192.0)?,
                 number("font_size", 1.0..=512.0)?,
+                carets,
             ))
         })
         .collect()
 }
 
 type LayoutError = (&'static str, String);
+
+struct WrapOptions<'a> {
+    inset: &'a str,
+    inset_width: f32,
+    include_carets: bool,
+    source_offsets: Option<&'a [(usize, usize)]>,
+}
+
+struct SourceSpan {
+    start: usize,
+    end: usize,
+    inset_bytes: usize,
+}
 
 /// Longest slice handed to the wrapping shaper at once; shaping a whole 200 KB
 /// paragraph is superlinear, and greedy wrapping only needs the next window.
@@ -454,6 +485,7 @@ fn layout_item(
     text: &str,
     width: f32,
     font_size: f32,
+    include_carets: bool,
 ) -> std::result::Result<(Vec<LaidOut>, usize, f32), LayoutError> {
     let node_height = (font_size * 1.35).ceil();
     let mut overhang = 0;
@@ -486,11 +518,30 @@ fn layout_item(
     while overhang > 0 && (inset_width(fonts, spaces) as i64) < overhang && spaces < 8 {
         spaces += 1;
     }
+    let source_offsets = include_carets.then(|| {
+        text.char_indices()
+            .enumerate()
+            .map(|(index, (byte, _))| (byte, index))
+            .chain([(text.len(), text.chars().count())])
+            .collect::<Vec<_>>()
+    });
     // Context such as kerning can shift the first glyph, so the render check decides.
     for spaces in spaces..spaces + 3 {
         let inset = " ".repeat(spaces);
         let inset_w = inset_width(fonts, spaces);
-        let lines = layout(fonts, swash, text, width, font_size, &inset, inset_w)?;
+        let lines = layout(
+            fonts,
+            swash,
+            text,
+            width,
+            font_size,
+            WrapOptions {
+                inset: &inset,
+                inset_width: inset_w,
+                include_carets,
+                source_offsets: source_offsets.as_deref(),
+            },
+        )?;
         if lines
             .iter()
             .all(|line| line.fully_visible || line.ink.is_none())
@@ -512,13 +563,13 @@ fn layout(
     text: &str,
     width: f32,
     font_size: f32,
-    inset: &str,
-    inset_width: f32,
+    options: WrapOptions<'_>,
 ) -> std::result::Result<Vec<LaidOut>, LayoutError> {
     let mut lines = Vec::new();
-    for hard in text.split('\n') {
-        let hard = hard.strip_suffix('\r').unwrap_or(hard);
-        let mut pending = vec![(0, hard.len(), (width - inset_width).max(1.0))];
+    let mut hard_offset = 0;
+    for original_hard in text.split('\n') {
+        let hard = original_hard.strip_suffix('\r').unwrap_or(original_hard);
+        let mut pending = vec![(0, hard.len(), (width - options.inset_width).max(1.0))];
         let mut first = true;
         while let Some((start, end, wrap_width)) = pending.pop() {
             let segment = &hard[start..end];
@@ -548,13 +599,50 @@ fn layout(
                 continue;
             }
             // Indentation is content at a hard line start; whitespace at a wrap point is not.
-            let line = if first { segment } else { segment.trim_start() }.trim_end();
+            let leading = if first || options.include_carets {
+                0
+            } else {
+                segment.len() - segment.trim_start().len()
+            };
+            let line = if options.include_carets {
+                &segment[leading..]
+            } else {
+                segment[leading..].trim_end()
+            };
+            let (source_start, source_end) = options
+                .source_offsets
+                .map(|offsets| {
+                    let start_byte = hard_offset + start + leading;
+                    let end_byte = start_byte + line.len();
+                    (
+                        char_offset(offsets, start_byte),
+                        char_offset(offsets, end_byte),
+                    )
+                })
+                .unwrap_or_default();
             let inset_line = if line.is_empty() {
                 String::new()
             } else {
-                format!("{inset}{line}")
+                format!("{}{line}", options.inset)
             };
-            match fit(fonts, swash, &inset_line, width, font_size)? {
+            let span = SourceSpan {
+                start: source_start,
+                end: source_end,
+                inset_bytes: if line.is_empty() {
+                    0
+                } else {
+                    options.inset.len()
+                },
+            };
+            match fit(
+                fonts,
+                swash,
+                &inset_line,
+                width,
+                font_size,
+                span,
+                options.include_carets,
+            )? {
                 Some(laid_out) => lines.push(laid_out),
                 None if segment.graphemes(true).count() > 1 && wrap_width > 1.0 => {
                     pending.push((start, end, (wrap_width * 0.85).max(1.0)));
@@ -569,6 +657,7 @@ fn layout(
             }
             first = false;
         }
+        hard_offset += original_hard.len() + 1;
     }
     // Lines partition the text; only whitespace may disappear at wrap points.
     let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
@@ -580,6 +669,13 @@ fn layout(
         ));
     }
     Ok(lines)
+}
+
+fn char_offset(offsets: &[(usize, usize)], byte: usize) -> usize {
+    let index = offsets
+        .binary_search_by_key(&byte, |(offset, _)| *offset)
+        .expect("source spans end on UTF-8 boundaries");
+    offsets[index].1
 }
 
 /// Byte offsets (including 0 and `line.len()`) where the shaper wraps `line`,
@@ -618,6 +714,8 @@ fn fit(
     text: &str,
     width: f32,
     font_size: f32,
+    span: SourceSpan,
+    include_carets: bool,
 ) -> std::result::Result<Option<LaidOut>, LayoutError> {
     // Each line must stay renderable as one native Label.
     if text.len() > crate::scene_data::MAX_TEXT_BYTES {
@@ -638,11 +736,44 @@ fn fit(
     }
     let fully_visible = fully_visible_with(fonts, swash, &label)
         .map_err(|error| ("layout-failed", format!("{text:?}: {error:#}")))?;
+    let carets = if include_carets {
+        let mut buffer = shape_with_height(fonts, &label, None);
+        let source_text = &text[span.inset_bytes..];
+        let mut scalar_offset = 0;
+        let mut boundaries: Vec<_> = source_text
+            .grapheme_indices(true)
+            .map(|(byte, grapheme)| {
+                let boundary = (byte, scalar_offset);
+                scalar_offset += grapheme.chars().count();
+                boundary
+            })
+            .collect();
+        boundaries.push((source_text.len(), scalar_offset));
+        let mut editor = Editor::new(BufferRef::Borrowed(&mut buffer));
+        let mut points: Vec<_> = boundaries
+            .iter()
+            .filter_map(|&(byte, scalar_index)| {
+                editor.set_cursor(Cursor::new(0, span.inset_bytes + byte));
+                editor
+                    .cursor_position()
+                    .map(|(x, _)| (span.start + scalar_index, x as f32))
+            })
+            .collect();
+        if points.is_empty() {
+            points.push((span.start, 0.0));
+        }
+        points
+    } else {
+        Vec::new()
+    };
     Ok(Some(LaidOut {
         text: text.to_owned(),
         advance,
         ink,
         fully_visible,
+        start: span.start,
+        end: span.end,
+        carets,
     }))
 }
 
@@ -651,6 +782,9 @@ struct LaidOut {
     advance: f32,
     ink: Option<[i64; 4]>,
     fully_visible: bool,
+    start: usize,
+    end: usize,
+    carets: Vec<(usize, f32)>,
 }
 
 pub struct TextSystem {

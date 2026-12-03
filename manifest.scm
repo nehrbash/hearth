@@ -2,4 +2,4 @@
 
 (specifications->manifest
  '("rust" "rust:cargo" "rust:tools" "gcc-toolchain" "pkg-config"
-   "wayland" "libxkbcommon" "vulkan-loader" "guile" "guile-json" "dbus" "pipewire" "clang" "linux-pam"))
+   "wayland" "libxkbcommon" "vulkan-loader" "guile" "guile-json" "libunistring" "dbus" "pipewire" "clang" "linux-pam"))

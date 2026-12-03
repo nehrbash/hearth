@@ -398,6 +398,8 @@ struct Definition {
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
+    clipboard_text: Option<String>,
+    #[serde(default)]
     state: String,
     #[serde(default)]
     states: BTreeMap<String, Style>,
@@ -448,6 +450,12 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
         ensure!(
             !node.autofocus || node.input,
             "Autofocus requires an input node"
+        );
+        ensure!(
+            node.clipboard_text
+                .as_ref()
+                .is_none_or(|text| node.input && text.len() <= crate::clipboard::MAX_PASTE_BYTES),
+            "Clipboard text requires an input node and must fit the clipboard limit"
         );
         // Interactive groups are flattened by scene(); a path emits Group, Clip and Path.
         rendered += match node.kind {
@@ -1005,7 +1013,7 @@ impl InteractiveScene {
         collect(self, None, [0.0; 2], &mut output)?;
         Scene::new(output)
     }
-    fn hit(&self, x: f32, y: f32) -> Option<String> {
+    pub fn input_at(&self, x: f32, y: f32) -> Option<String> {
         fn visit(
             scene: &InteractiveScene,
             parent: Option<&str>,
@@ -1044,7 +1052,7 @@ impl InteractiveScene {
         let hit = if kind == PointerKind::Leave {
             None
         } else {
-            self.hit(x, y)
+            self.input_at(x, y)
         };
         let mut events = Vec::new();
         let mut focus_target: Option<Option<String>> = None;
@@ -1088,7 +1096,11 @@ impl InteractiveScene {
                     emit(key, "cancel");
                 }
             }
-            PointerKind::Move => {}
+            PointerKind::Move => {
+                if let Some(key) = self.pressed.clone() {
+                    emit(key, "drag");
+                }
+            }
         }
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
@@ -1681,17 +1693,53 @@ mod tests {
         );
         let mut scene = InteractiveScene::new();
         scene.apply(&nodes)?;
-        assert_eq!(scene.hit(55.0, 65.0).as_deref(), Some("button"));
-        assert_eq!(scene.hit(65.0, 75.0).as_deref(), Some("front"));
-        assert_eq!(scene.hit(5.0, 5.0), None);
+        assert_eq!(scene.input_at(55.0, 65.0).as_deref(), Some("button"));
+        assert_eq!(scene.input_at(65.0, 75.0).as_deref(), Some("front"));
+        assert_eq!(scene.input_at(5.0, 5.0), None);
         nodes[1]["offset"] = json!([150, 60]);
         nodes[1]["transition_ms"] = json!(100);
         scene.apply(&nodes)?;
         scene.advance(Seconds::new(0.05)?);
-        assert_eq!(scene.hit(105.0, 65.0).as_deref(), Some("button"));
-        assert_eq!(scene.hit(55.0, 65.0), None);
+        assert_eq!(scene.input_at(105.0, 65.0).as_deref(), Some("button"));
+        assert_eq!(scene.input_at(55.0, 65.0), None);
         Ok(())
     }
+    #[test]
+    fn pointer_drag_keeps_its_pressed_target_outside_the_hit_box() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&button())?;
+        scene.pointer(PointerKind::Press, 20.0, 20.0);
+        let events = scene.pointer(PointerKind::Move, 200.0, 200.0);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.key == "button" && event.event == "drag")
+        );
+        let events = scene.pointer(PointerKind::Release, 200.0, 200.0);
+        assert!(events.iter().any(|event| event.event == "release"));
+        assert!(!events.iter().any(|event| event.event == "activate"));
+        assert!(
+            !scene
+                .pointer(PointerKind::Move, 10.0, 10.0)
+                .iter()
+                .any(|event| event.event == "drag")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_selection_requires_a_bounded_input_node() -> Result<()> {
+        let mut nodes = button();
+        nodes[0]["clipboard_text"] = json!("selected λ");
+        validate_nodes(&nodes)?;
+        nodes[0]["input"] = json!(false);
+        assert!(validate_nodes(&nodes).is_err());
+        nodes[0]["input"] = json!(true);
+        nodes[0]["clipboard_text"] = json!("x".repeat(crate::clipboard::MAX_PASTE_BYTES + 1));
+        assert!(validate_nodes(&nodes).is_err());
+        Ok(())
+    }
+
     #[test]
     fn removed_target_and_pointer_leave_cancel_activation() -> Result<()> {
         let mut scene = InteractiveScene::new();

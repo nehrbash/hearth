@@ -364,7 +364,7 @@ fn keyboard_events_carry_generation_and_stale_ones_are_refused() -> Result<()> {
         "name",
         "text",
         (0.0, 0.0),
-        &json!({"text":"x".repeat(300)})
+        &json!({"text":"x".repeat(hearth::clipboard::MAX_PASTE_BYTES + 1)})
     ));
     assert!(!listener.send_input_event(
         &state,

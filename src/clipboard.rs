@@ -2,12 +2,18 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::net::UnixStream,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use smithay_client_toolkit::data_device_manager::{ReadPipe, data_offer::SelectionOffer};
+use smithay_client_toolkit::data_device_manager::{
+    ReadPipe, WritePipe, data_offer::SelectionOffer,
+};
 
 pub const MAX_PASTE_BYTES: usize = 256 * 1024;
 const MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
@@ -39,6 +45,7 @@ pub struct Clipboard {
     results_rx: Receiver<WorkerResult>,
     wake_reader: UnixStream,
     wake_writer: UnixStream,
+    writers: Arc<AtomicUsize>,
 }
 
 impl Clipboard {
@@ -54,11 +61,42 @@ impl Clipboard {
             results_rx,
             wake_reader,
             wake_writer,
+            writers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub fn wake_fd(&self) -> i32 {
         self.wake_reader.as_raw_fd()
+    }
+
+    pub fn send_text(&self, mut pipe: WritePipe, text: Arc<str>) -> io::Result<()> {
+        if self
+            .writers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < 4).then_some(count + 1)
+            })
+            .is_err()
+        {
+            return Err(io::Error::other("Clipboard transfer limit reached"));
+        }
+        let writers = self.writers.clone();
+        let spawned = thread::Builder::new()
+            .name("hearth-clipboard-write".into())
+            .spawn(move || {
+                struct Transfer(Arc<AtomicUsize>);
+                impl Drop for Transfer {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _transfer = Transfer(writers);
+                let _ = write_text(&mut pipe, text.as_bytes());
+            });
+        if let Err(error) = spawned {
+            self.writers.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn request_paste(
@@ -149,6 +187,66 @@ impl Clipboard {
     }
 }
 
+fn write_text(pipe: &mut WritePipe, text: &[u8]) -> io::Result<()> {
+    if text.len() > MAX_PASTE_BYTES {
+        return Err(io::Error::other("Clipboard text exceeds limit"));
+    }
+    let fd = pipe.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Clipboard write timed out",
+            ));
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe {
+            libc::poll(
+                &mut descriptor,
+                1,
+                timeout.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            continue;
+        }
+        match pipe.write(remaining) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Clipboard consumer closed",
+                ));
+            }
+            Ok(count) => remaining = &remaining[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn read_text(mut pipe: ReadPipe) -> io::Result<String> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut bytes = Vec::with_capacity(MAX_PASTE_BYTES.min(4096));
@@ -209,6 +307,46 @@ fn decode_text(bytes: Vec<u8>) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_transfers_unicode_without_blocking_the_caller() -> io::Result<()> {
+        let clipboard = Clipboard::new()?;
+        let (mut reader, writer) = UnixStream::pair()?;
+        reader.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let text: Arc<str> = Arc::from("λ\nselected text".repeat(4096));
+        let buffer_size = 1024i32;
+        if unsafe {
+            libc::setsockopt(
+                writer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&buffer_size as *const i32).cast(),
+                std::mem::size_of::<i32>() as _,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let started = Instant::now();
+        clipboard.send_text(std::os::fd::OwnedFd::from(writer).into(), text.clone())?;
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let mut result = String::new();
+        reader.read_to_string(&mut result)?;
+        assert_eq!(result, text.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_write_rejects_oversize_before_sending_bytes() -> io::Result<()> {
+        let (mut reader, writer) = UnixStream::pair()?;
+        let mut pipe = WritePipe::from(std::os::fd::OwnedFd::from(writer));
+        assert!(write_text(&mut pipe, &vec![b'a'; MAX_PASTE_BYTES + 1]).is_err());
+        drop(pipe);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received)?;
+        assert!(received.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn bounds_clipboard_bytes_before_utf8_conversion() -> io::Result<()> {

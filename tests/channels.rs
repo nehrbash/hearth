@@ -191,6 +191,116 @@ fn ownership_input_receipts_and_subscriptions_are_channel_scoped() -> Result<()>
     assert_eq!(subscriber.read()?["connected"], false);
     Ok(())
 }
+
+#[test]
+fn superseded_advisory_input_is_dropped_but_stale_activation_is_rejected() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    assert_eq!(client.baseline("desktop", 4, 1)?["status"], "applied");
+    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
+    let old = old.channels["desktop"].clone();
+    assert_eq!(client.baseline("desktop", 4, 2)?["status"], "applied");
+    let current = latest(&listener, |state| state.channels["desktop"].seq == 2)?;
+    let current = current.channels["desktop"].clone();
+
+    assert!(listener.send_input_event(&old, "button", "hover_enter", (2.0, 3.0), &json!({})));
+    assert!(listener.send_input_event(&current, "button", "activate", (2.0, 3.0), &json!({})));
+    let delivered = client.read()?;
+    assert_eq!(delivered["event"], "activate");
+    assert_eq!(delivered["seq"], 2);
+    assert!(listener.take_error().is_none());
+
+    assert!(listener.send_input_event(&old, "button", "activate", (2.0, 3.0), &json!({})));
+    assert!(listener.send_input_event(&current, "button", "activate", (2.0, 3.0), &json!({})));
+    assert_eq!(client.read()?["seq"], 2);
+    assert!(
+        listener
+            .take_error()
+            .is_some_and(|error| error.contains("Stale or disconnected renderer event"))
+    );
+    Ok(())
+}
+
+#[test]
+fn advisory_input_from_old_connection_is_not_rebased_after_reconnect() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut old_client = Client::connect(&path)?;
+    assert_eq!(old_client.baseline("desktop", 8, 1)?["status"], "applied");
+    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
+    let old = old.channels["desktop"].clone();
+    drop(old_client);
+    latest(&listener, |state| !state.channels["desktop"].connected)?;
+
+    let mut new_client = Client::connect(&path)?;
+    assert_eq!(new_client.baseline("desktop", 8, 2)?["status"], "applied");
+    let current = latest(&listener, |state| {
+        state.channels["desktop"].connected
+            && state.channels["desktop"].epoch == 8
+            && state.channels["desktop"].seq == 2
+    })?;
+    let current = current.channels["desktop"].clone();
+    assert!(listener.send_input_event(&old, "button", "focus", (0.0, 0.0), &json!({})));
+    assert!(listener.send_input_event(&current, "button", "activate", (0.0, 0.0), &json!({})));
+    assert_eq!(new_client.read()?["event"], "activate");
+    assert!(
+        listener
+            .take_error()
+            .is_some_and(|error| error.contains("Stale or disconnected renderer event"))
+    );
+    Ok(())
+}
+
+#[test]
+fn wheel_metadata_reaches_only_the_displayed_channel_owner() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    assert_eq!(client.baseline("chat", 3, 1)?["status"], "applied");
+    let state = latest(&listener, |state| state.channels.contains_key("chat"))?;
+    let snapshot = &state.channels["chat"];
+    assert!(listener.send_input_event(
+        snapshot,
+        "button",
+        "scroll",
+        (5.0, 6.0),
+        &json!({"delta_x":0.0,"delta_y":-4.5,"steps_x":0.0,"steps_y":-0.25})
+    ));
+    let input = client.read()?;
+    assert_eq!(input["event"], "scroll");
+    assert_eq!(input["steps_y"], -0.25);
+    assert_eq!(input["delta_y"], -4.5);
+    assert_eq!(input["epoch"], 3);
+    let pasted = "λ".repeat(1024);
+    assert!(listener.send_input_event(
+        snapshot,
+        "button",
+        "text",
+        (0.0, 0.0),
+        &json!({"text":pasted})
+    ));
+    assert_eq!(client.read()?["text"], pasted);
+    assert!(!listener.send_input_event(
+        snapshot,
+        "button",
+        "scroll",
+        (5.0, 6.0),
+        &json!({"delta_y":"invalid"})
+    ));
+    assert!(!listener.send_input_event(
+        snapshot,
+        "button",
+        "scroll",
+        (5.0, 6.0),
+        &json!({"steps_y":1_000_001})
+    ));
+    Ok(())
+}
+
 #[test]
 fn partial_lines_bad_major_and_optional_fields_do_not_block_other_clients() -> Result<()> {
     let directory = Directory::new()?;

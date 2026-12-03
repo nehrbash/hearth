@@ -4,11 +4,12 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:use-module (text-editor)
+  #:use-module (woodland-frame)
   #:use-module (theme)
   #:export (make-launcher-ui launcher-mode launcher-query launcher-results launcher-windows
             launcher-selected launcher-status launcher-request! launcher-message! launcher-input!
             launcher-tick! launcher-nodes launcher-data launcher-viewport! launcher-closed?
-            launcher-backend-unavailable!))
+            launcher-backend-unavailable! launcher-layout-provider! launcher-pointer!))
 
 (define (field value key)
   (and (list? value) (or (assoc-ref value key) (assq-ref value (string->symbol key)))))
@@ -18,20 +19,23 @@
   (quotient (* 1000 (get-internal-real-time)) internal-time-units-per-second))
 
 (define-record-type <launcher-ui>
-  (%make-launcher mode editor results windows truncated request-id request-kind request-query serial
-                  selected status error deadline width height closed)
+(%make-launcher mode editor results windows truncated request-id request-kind request-query serial item-generation
+                  selected status error deadline width height closed layout-provider pointer-layout dragging)
   launcher-ui?
   (mode launcher-mode set-mode!) (editor editor)
   (results launcher-results set-results!) (windows launcher-windows set-windows!)
   (truncated truncated? set-truncated!) (request-id request-id set-request-id!)
   (request-kind request-kind set-request-kind!) (request-query request-query set-request-query!)
-  (serial serial set-serial!) (selected launcher-selected set-selected!)
+  (serial serial set-serial!) (item-generation item-generation set-item-generation!)
+  (selected launcher-selected set-selected!)
   (status launcher-status set-status!) (error error set-error!) (deadline deadline set-deadline!)
-  (width width set-width!) (height height set-height!) (closed closed? set-closed!))
+  (width width set-width!) (height height set-height!) (closed closed? set-closed!)
+  (layout-provider layout-provider set-layout-provider!)
+  (pointer-layout pointer-layout set-pointer-layout!) (dragging dragging? set-dragging!))
 
 (define* (make-launcher-ui #:optional (mode "apps"))
-  (%make-launcher mode (make-text-editor) '() '() #f #f #f #f 0 0
-                  "Loading applications…" #f #f 720 760 #f))
+  (%make-launcher mode (make-text-editor) '() '() #f #f #f #f 0 0 0
+                  "Loading applications…" #f #f 720 760 #f #f #f #f))
 (define (launcher-query model) (editor-text (editor model)))
 (define (launcher-closed? model) (closed? model))
 (define (launcher-backend-unavailable! model)
@@ -39,10 +43,71 @@
   (set-request-kind! model #f)
   (set-results! model '())
   (set-windows! model '())
+  (set-item-generation! model (+ 1 (item-generation model)))
   (set-deadline! model #f)
   (set-status! model "Desktop backend unavailable")
   (set-error! model #t))
 (define (launcher-data _model) '((sensitive . #t) (surface . "desktop-launcher")))
+(define (launcher-layout-provider! model proc) (set-layout-provider! model proc))
+(define (invalidate-items! model)
+  (set-item-generation! model (+ 1 (item-generation model))))
+
+(define (geometry-point point)
+  (cond
+    ((and (pair? point) (number? (car point)) (number? (cdr point))) point)
+    ((and (vector? point) (= (vector-length point) 2)
+          (number? (vector-ref point 0)) (number? (vector-ref point 1)))
+     (cons (vector-ref point 0) (vector-ref point 1)))
+    (else #f)))
+
+(define (geometry-row geometry cursor query)
+  (find (lambda (row)
+          (let ((start (field row "start")) (end (field row "end"))
+                (text (field row "text")) (raw (field row "points")))
+            (and (integer? start) (integer? end) (<= start cursor end)
+                 (<= 0 start end (string-length query))
+                 (or (vector? raw) (list? raw))
+                 (let ((points (map geometry-point (if (vector? raw) (vector->list raw) raw))))
+                   (and (pair? points) (every identity points))))))
+        geometry))
+
+(define (fallback-row query cursor width)
+  (let* ((limit (max 1 (inexact->exact (floor (/ width (* 16 0.56))))))
+         (start (max 0 (min (- (string-length query) limit)
+                            (- cursor (quotient limit 2)))))
+         (end (min (string-length query) (+ start limit)))
+         (advance (* 16 0.56)))
+    `((text . ,(substring query start end)) (start . ,start) (end . ,end)
+      (points . ,(list->vector
+                  (map (lambda (index) (cons index (* (- index start) advance)))
+                       (iota (+ 1 (- end start)) start)))))))
+(define (modifier-list message)
+  (let ((modifiers (field message "modifiers")))
+    (cond ((vector? modifiers) (vector->list modifiers))
+          ((list? modifiers) modifiers)
+          (else '()))))
+
+(define (launcher-pointer! model message)
+  (let* ((event (field message "event"))
+         (x (field message "x")) (y (field message "y"))
+         (layout (pointer-layout model)))
+    (cond
+      ((equal? event "cancel") (set-dragging! model #f))
+      ((and layout (number? x) (number? y)
+            (or (and (equal? event "press")
+                     (<= (list-ref layout 0) x (+ (list-ref layout 0) (list-ref layout 2)))
+                     (<= (list-ref layout 1) y (+ (list-ref layout 1) (list-ref layout 3))))
+                (and (member event '("drag" "release")) (dragging? model))))
+       (let* ((points (list-ref layout 4))
+              (nearest (fold (lambda (point best)
+                               (if (< (abs (- x (cdr point))) (abs (- x (cdr best)))) point best))
+                             (car points) (cdr points))))
+         (editor-place! (editor model) (car nearest)
+                        (or (and (not (equal? event "press")) (dragging? model))
+                            (any (lambda (modifier)
+                                   (and (string? modifier) (string-ci=? modifier "shift")))
+                                 (modifier-list message))))
+         (set-dragging! model (not (equal? event "release"))))))))
 
 (define (next-id! model)
   (set-serial! model (+ 1 (serial model)))
@@ -86,6 +151,7 @@
                    (set-deadline! model (now-ms))
                    (begin
                      (set-results! model (result-list result "apps"))
+                     (invalidate-items! model)
                      (set-truncated! model (field result "truncated"))
                      (set-selected! model 0)
                      (set-status! model (format #f "~a application~a~a"
@@ -97,6 +163,7 @@
                    (set-deadline! model (now-ms))
                    (begin
                      (set-windows! model (result-list result "windows"))
+                     (invalidate-items! model)
                      (set-truncated! model (field result "truncated"))
                      (set-selected! model
                        (or (list-index (lambda (window) (field window "focused")) (launcher-windows model)) 0))
@@ -123,6 +190,7 @@
 (define (select-mode! model mode send)
   (unless (equal? mode (launcher-mode model))
     (set-mode! model mode)
+    (invalidate-items! model)
     (set-selected! model 0)
     (set-error! model #f)
     (set-deadline! model #f)
@@ -134,12 +202,25 @@
     (when (> count 0)
       (set-selected! model (modulo (+ (launcher-selected model) delta count) count)))))
 
+(define (result-key-index model key prefix)
+  (let ((parts (string-split key #\-)))
+    (and (= (length parts) 3)
+         (equal? (car parts) prefix)
+         (equal? (cadr parts) (number->string (item-generation model)))
+         (let ((index (string->number (caddr parts))))
+           (and (integer? index)
+                (<= 0 index)
+                (< index (length (if (equal? prefix "app")
+                                     (launcher-results model) (launcher-windows model))))
+                index)))))
+
 (define (launcher-input! model message send)
   (let ((event (field message "event")))
     (cond
       ((equal? event "text")
        (when (and (equal? (launcher-mode model) "apps")
                   (editor-input! (editor model) (value message "text" "") 4096))
+         (set-pointer-layout! model #f)
          (set-deadline! model (+ (now-ms) 120))
          (set-status! model "Waiting to search…")
          (set-error! model #f)))
@@ -150,6 +231,7 @@
            ((member name '("Down" "ArrowDown")) (move-selection! model 1))
            ((equal? name "Return") (request-selection! model send))
            ((and (equal? (launcher-mode model) "apps") (editor-key! (editor model) message))
+            (set-pointer-layout! model #f)
             (set-deadline! model (+ (now-ms) 120))
              (set-status! model "Waiting to search…")))))
       ((equal? event "activate")
@@ -157,12 +239,14 @@
          (cond
            ((equal? key "mode-apps") (select-mode! model "apps" send))
            ((equal? key "mode-windows") (select-mode! model "windows" send))
-           ((and (string? key) (string-prefix? "app-" key))
-            (set-selected! model (string->number (substring key 4)))
-            (request-selection! model send))
-           ((and (string? key) (string-prefix? "window-" key))
-            (set-selected! model (string->number (substring key 7)))
-            (request-selection! model send))))))))
+           ((and (string? key) (string-prefix? "app-" key)
+                 (equal? (launcher-mode model) "apps")
+                 (result-key-index model key "app"))
+            => (lambda (index) (set-selected! model index) (request-selection! model send)))
+           ((and (string? key) (string-prefix? "window-" key)
+                 (equal? (launcher-mode model) "windows")
+                 (result-key-index model key "window"))
+            => (lambda (index) (set-selected! model index) (request-selection! model send)))))))))
 
 (define* (launcher-tick! model send #:optional (timestamp (now-ms)))
   (when (and (deadline model) (>= timestamp (deadline model)))
@@ -176,16 +260,10 @@
 (define (launcher-viewport! model message)
   (let ((w (field message "width")) (h (field message "height")))
     (when (and (number? w) (number? h) (> w 0) (> h 0))
-      (set-width! model w) (set-height! model h))))
+      (set-width! model w) (set-height! model h)
+      (set-pointer-layout! model #f))))
 
-(define (search-display model)
-  (let* ((editor (editor model)) (text (launcher-query model))
-         (selection (editor-selection editor)) (cursor (editor-cursor editor)))
-    (if selection
-        (string-append (substring text 0 (car selection)) "["
-                       (substring text (car selection) (cdr selection)) "]"
-                       (substring text (cdr selection)))
-        (string-append (substring text 0 cursor) "│" (substring text cursor)))))
+(define (search-display model) (launcher-query model))
 
 (define (launcher-nodes model)
   (let* ((vw (width model)) (vh (height model))
@@ -216,6 +294,7 @@
       (rect key bx by bw bh fill '(input . #t)))
     (rect "scrim" 0 0 vw vh (theme-color 'scrim))
     (rect "panel" x y pw ph panel)
+    (for-each add (woodland-frame-nodes "panel-frame" x y pw ph))
     (rect "panel-cap" x y pw 5 (theme-color 'primary))
     (label "title" (+ x 24) (+ y 20) (- pw 48) 36 "Find apps and windows" 28 text-color)
     (button "mode-apps" (+ x 24) (+ y 70) 132 36
@@ -225,11 +304,49 @@
             (if (equal? (launcher-mode model) "windows") (theme-color 'primary-soft) raised))
     (label "mode-windows-label" (+ x 176) (+ y 76) 112 26 "Windows" 14 text-color)
     (when (equal? (launcher-mode model) "apps")
-      (rect "search-box" (+ x 24) (+ y 122) (- pw 48) 42 raised '(input . #t) '(autofocus . #t))
-      (label "search-text" (+ x 36) (+ y 130) (- pw 72) 28
-             (if (string-null? (launcher-query model)) "│ Search applications…"
-                 (search-display model)) 16
-             (if (string-null? (launcher-query model)) muted text-color)))
+      (rect "search-box" (+ x 24) (+ y 122) (- pw 48) 42 raised '(input . #t) '(autofocus . #t)
+            (cons 'clipboard_text
+              (let ((range (editor-selection (editor model))))
+                (if range (substring (launcher-query model) (car range) (cdr range)) ""))))
+      (let* ((query (launcher-query model)) (editor (editor model))
+             (tx (+ x 36)) (ty (+ y 130)) (tw (max 1 (- pw 72))) (th 28)
+             (geometry (and (layout-provider model)
+                            (catch #t (lambda () ((layout-provider model) query tw 'carets))
+                                   (lambda _ '()))))
+             (cursor (editor-cursor editor))
+             (native-row (and (list? geometry) (geometry-row geometry cursor query)))
+             (row (if native-row
+                      (if (string? (field native-row "text")) native-row
+                          (acons 'text (substring query (field native-row "start")
+                                                 (field native-row "end")) native-row))
+                      (fallback-row query cursor tw)))
+             (raw-points (field row "points"))
+             (points (map geometry-point
+                          (if (vector? raw-points) (vector->list raw-points) raw-points)))
+             (points (map (lambda (point) (cons (car point) (+ tx (cdr point)))) points)))
+        (set-pointer-layout! model
+          (list tx ty tw th points))
+        (when (editor-selection editor)
+          (for-each
+            (lambda (pair)
+              (let* ((a (car pair)) (b (cadr pair))
+                     (lo (max (car a) (car (editor-selection editor))))
+                     (hi (min (car b) (cdr (editor-selection editor))))
+                     (left (find (lambda (point) (= (car point) lo)) points))
+                     (right (find (lambda (point) (= (car point) hi)) points)))
+                (when (< lo hi)
+                  (when (and left right)
+                    (rect (format #f "search-selection-~a" (car a)) (min (cdr left) (cdr right)) ty
+                          (max 1 (abs (- (cdr right) (cdr left)))) th (theme-color 'primary-soft))))))
+            (let loop ((rest points) (out '()))
+              (if (or (null? rest) (null? (cdr rest))) (reverse out)
+                  (loop (cdr rest) (cons (list (car rest) (cadr rest)) out))))))
+        (label "search-text" tx ty tw th (if (string-null? query) "Search applications…" (field row "text")) 16
+               (if (string-null? query) muted text-color))
+        (let ((caret (find (lambda (point) (= (car point) cursor)) points)))
+          (rect "search-caret"
+                (if caret (cdr caret) tx)
+                ty 2 th (theme-color 'accent)))))
     (label "status" (+ x 24) (+ y 174) (- pw 48) 26 (launcher-status model) 13
            (if (error model) accent muted))
     (cond
@@ -242,7 +359,8 @@
        (for-each
          (lambda (item index)
            (let* ((row-y (+ list-top (* row-height index)))
-                  (key (format #f "~a-~a" (if (equal? (launcher-mode model) "apps") "app" "window") index))
+                  (key (format #f "~a-~a-~a" (if (equal? (launcher-mode model) "apps") "app" "window")
+                               (item-generation model) index))
                   (selected? (= index (launcher-selected model)))
                   (primary (if (equal? (launcher-mode model) "apps") (field item "name") (field item "title")))
                   (secondary (if (equal? (launcher-mode model) "apps")

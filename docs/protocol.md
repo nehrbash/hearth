@@ -81,6 +81,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `input` | Enable hit testing, default false |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
+| `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |
 | `state` | Producer-selected state name, default `""` |
 | `states` | Name-to-style map; styles may override `color` and `offset` |
 | `transition_ms` | Default transition duration, 150 ms |
@@ -109,6 +110,17 @@ Events are `hover_enter`, `hover_leave`, `press`, `release`, `activate`, and
 current epoch and sequence; stale or disconnected input is rejected. Disconnect
 revokes routing and publishes `connected:false` while retaining the last state.
 Reconnection does not replay queued input.
+
+Pointer wheels and touchpads send `event: "scroll"` to the input node under the
+pointer without changing keyboard focus. `delta_x` and `delta_y` are logical
+pixels; `steps_x` and `steps_y` are wheel steps, including fractional high
+resolution steps, or zero for a pixel-only device. Positive values mean right
+and down. Consumers prefer nonzero steps and otherwise use pixels, accumulating
+fractional movement rather than dropping small touchpad events.
+
+Dragging sends `press`, then `drag` events to the captured input node until
+`release` or `cancel`. Pointer events include logical coordinates and lowercase
+modifier names. A scene update that removes the target cancels its capture.
 
 After rendering a selected channel, Hearth can send:
 
@@ -202,6 +214,16 @@ message limit still applies. Unchanged pixel data reuses native texture identity
 Bounds scale the image; parent offsets and sibling ordering apply. Color alpha
 sets opacity; RGB does not tint pixels. Validation and asset construction occur
 outside the frame loop. No node loads files or URLs.
+
+## Overlay suspension
+
+The private stage control socket accepts `{"command":"suspend"}` to unmap the
+overlay while a screen picker or capture runs. Its reply waits for a Wayland
+display synchronization callback and returns `{"ok":true,"token":"…"}`.
+`{"command":"resume","token":"…"}` restores that suspension and replies after
+the first frame. A later show, hide or suspension invalidates the token.
+Suspension preserves the controller; hide retains its normal dismissal behavior.
+Desktop workers receive the socket path in `HEARTH_PANEL_CONTROL`.
 
 ## Legacy v1
 

@@ -24,7 +24,7 @@ impl Drop for Process {
         unsafe {
             libc::kill(self.0.id() as i32, libc::SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(18);
         while Instant::now() < deadline {
             if self.0.try_wait().ok().flatten().is_some() {
                 return;
@@ -74,9 +74,18 @@ pub fn run(name: &str) -> Result<()> {
     ensure!(
         matches!(
             name,
-            "apps" | "windows" | "audio" | "bluetooth" | "notifications" | "tray" | "media"
+            "apps"
+                | "windows"
+                | "audio"
+                | "bluetooth"
+                | "notifications"
+                | "tray"
+                | "media"
+                | "network"
+                | "display"
+                | "capture"
         ),
-        "Unknown panel; choose apps, windows, audio, bluetooth, notifications, tray or media"
+        "Unknown panel; choose apps, windows, audio, bluetooth, notifications, tray, media, network, display or capture"
     );
     let runtime =
         PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?);
@@ -135,6 +144,7 @@ pub fn run(name: &str) -> Result<()> {
             .arg(&socket)
             .arg(name)
             .arg(bin)
+            .env("HEARTH_PANEL_CONTROL", &control)
             .stdin(Stdio::null())
             .spawn()
             .context("Cannot start panel controller")?,
@@ -155,6 +165,8 @@ pub fn run(name: &str) -> Result<()> {
         };
         let result = unsafe { libc::poll(&mut fd, 1, 25) };
         if result > 0 {
+            drop(renderer);
+            drop(controller);
             return Ok(());
         }
         if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {

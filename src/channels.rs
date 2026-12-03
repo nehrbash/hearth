@@ -185,15 +185,20 @@ impl ChannelListener {
             || key.len() > 128
             || !matches!(
                 event,
-                "hover_enter" | "hover_leave" | "press" | "release" | "activate" | "cancel"
+                "hover_enter"
+                    | "hover_leave"
+                    | "press"
+                    | "release"
+                    | "activate"
+                    | "cancel"
+                    | "drag"
             )
         {
             return false;
         }
         self.send(json!({"type":"input","channel":channel,"epoch":epoch,"seq":seq,"key":key,"event":event,"x":x,"y":y}))
     }
-    /// Relays a keyboard or focus event for the displayed state. `extra` carries
-    /// `text`, `name`, `modifiers`, `repeat`, `generation` and `revision` only.
+    /// Relays validated input metadata for the displayed state.
     pub fn send_input_event(
         &self,
         snapshot: &ChannelSnapshot,
@@ -222,9 +227,13 @@ impl ChannelListener {
                     | "blur"
                     | "text"
                     | "keypress"
+                    | "scroll"
+                    | "drag"
             )
             || !extra.iter().all(|(name, value)| match name.as_str() {
-                "text" => value.as_str().is_some_and(|v| v.len() <= 256),
+                "text" => value
+                    .as_str()
+                    .is_some_and(|v| v.len() <= crate::clipboard::MAX_PASTE_BYTES),
                 "name" => value.as_str().is_some_and(|v| v.len() <= 64),
                 "modifiers" => value.as_array().is_some_and(|v| {
                     v.len() <= 8
@@ -232,6 +241,9 @@ impl ChannelListener {
                             .all(|m| matches!(m.as_str(), Some("ctrl" | "alt" | "shift" | "logo")))
                 }),
                 "repeat" => value.is_boolean(),
+                "delta_x" | "delta_y" | "steps_x" | "steps_y" => value
+                    .as_f64()
+                    .is_some_and(|value| value.is_finite() && value.abs() <= 1_000_000.0),
                 "generation" => value.as_str().is_some_and(|v| v.len() <= 256),
                 "revision" => value.is_u64(),
                 _ => false,
@@ -240,7 +252,7 @@ impl ChannelListener {
             return false;
         }
         let mut message = json!({"type":"input","channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,
-            "key":key,"event":event,"x":position.0,"y":position.1});
+            "key":key,"event":event,"x":position.0,"y":position.1,"_connection":snapshot.connection_id});
         if let Some(object) = message.as_object_mut() {
             object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
@@ -624,6 +636,27 @@ fn run(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let advisory = event["type"] == "input"
+                && matches!(
+                    event["event"].as_str(),
+                    Some("hover_enter" | "hover_leave" | "focus" | "blur")
+                );
+            if advisory
+                && store.get(&channel).is_some_and(|stored| {
+                    stored.owner.is_some()
+                        && event.get("epoch").and_then(Value::as_u64) == Some(stored.snapshot.epoch)
+                        && event
+                            .get("seq")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|seq| seq < stored.snapshot.seq)
+                        && event
+                            .get("_connection")
+                            .and_then(Value::as_u64)
+                            .is_none_or(|connection| Some(connection) == stored.owner)
+                })
+            {
+                continue;
+            }
             let target = store.get(&channel).filter(|stored| {
                 let same_epoch =
                     event.get("epoch").and_then(Value::as_u64) == Some(stored.snapshot.epoch);
@@ -635,7 +668,12 @@ fn run(
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
                 } else {
-                    same_epoch && seq == Some(stored.snapshot.seq)
+                    same_epoch
+                        && seq == Some(stored.snapshot.seq)
+                        && event
+                            .get("_connection")
+                            .and_then(Value::as_u64)
+                            .is_none_or(|connection| Some(connection) == stored.owner)
                 }
             });
             if let Some(target) = target
