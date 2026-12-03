@@ -111,6 +111,37 @@ fn private_frame_stays_private_until_a_public_scene_applies() -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(inspect()?["screenshot"]["png_base64"].is_string());
+    std::thread::scope(|scope| -> Result<()> {
+        let started = Instant::now();
+        let capture = scope.spawn(inspect);
+        let mut maximum = Duration::ZERO;
+        let mut samples = 0;
+        while !capture.is_finished() {
+            let before = Instant::now();
+            let status = hearth::stage_overlay::request(&control, &json!({"command":"status"}))?;
+            maximum = maximum.max(before.elapsed());
+            assert_eq!(status["ok"], true);
+            samples += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = capture
+            .join()
+            .map_err(|_| anyhow::anyhow!("Capture thread panicked"))??;
+        assert_eq!(result["ok"], true);
+        assert!(
+            samples > 0,
+            "No control request overlapped the capture thread"
+        );
+        assert!(
+            maximum < Duration::from_millis(250),
+            "Control stalled during capture: {maximum:?}"
+        );
+        eprintln!(
+            "capture={:?} control_max={maximum:?} samples={samples}",
+            started.elapsed()
+        );
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -177,6 +208,27 @@ fn latest(listener: &ChannelListener, seq: u64) -> Result<Arc<ChannelsSnapshot>>
             libc::poll(&mut fd, 1, 50);
         }
     }
+}
+
+#[test]
+fn initial_focus_is_declarative_and_does_not_steal_later_focus() -> Result<()> {
+    let mut scene = InteractiveScene::new();
+    scene.enable_focus();
+    let nodes = vec![
+        json!({"key":"query","kind":"rect","bounds":[0,0,100,40],"input":true,"autofocus":true}),
+        json!({"key":"result","kind":"rect","bounds":[0,50,100,40],"input":true}),
+    ];
+    scene.apply(&nodes)?;
+    assert_eq!(scene.focused(), Some("query"));
+    scene.focus_cycle(false);
+    scene.apply(&nodes)?;
+    assert_eq!(scene.focused(), Some("result"));
+    scene.pointer(PointerKind::Press, 200.0, 200.0);
+    scene.apply(&nodes)?;
+    assert_eq!(scene.focused(), None);
+    let invalid = vec![json!({"key":"bad","kind":"rect","autofocus":true})];
+    assert!(scene.apply(&invalid).is_err());
+    Ok(())
 }
 
 #[test]

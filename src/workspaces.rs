@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -187,6 +187,173 @@ impl Instance {
             "Monitor/workspace selection changed during inspection"
         );
         Ok(after)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceAction {
+    observed: WorkspaceSnapshot,
+    monitor: String,
+    workspace_id: i64,
+}
+
+impl WorkspaceAction {
+    pub fn capture(observed: &WorkspaceSnapshot, monitor: &str, workspace_id: i64) -> Result<Self> {
+        observed.validate()?;
+        ensure!(
+            observed.monitors.iter().any(|entry| entry.name == monitor),
+            "Selected monitor is not present in the displayed state"
+        );
+        ensure!(
+            observed
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == workspace_id)
+                || (1..=7).contains(&workspace_id),
+            "Workspace is not present in the displayed state"
+        );
+        Ok(Self {
+            observed: observed.clone(),
+            monitor: monitor.into(),
+            workspace_id,
+        })
+    }
+
+    pub fn workspace_id(&self) -> i64 {
+        self.workspace_id
+    }
+
+    fn command(&self, current: &WorkspaceSnapshot) -> Result<Vec<u8>> {
+        current.validate()?;
+        ensure!(
+            current.instance == self.observed.instance,
+            "Compositor instance changed since the workspace was displayed"
+        );
+        ensure!(
+            current
+                .monitors
+                .iter()
+                .any(|monitor| monitor.name == self.monitor),
+            "Selected monitor disappeared"
+        );
+        ensure!(
+            valid_dispatch_name(&self.monitor),
+            "Invalid selected monitor name"
+        );
+        let old_workspace = self
+            .observed
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == self.workspace_id);
+        if let Some(old) = old_workspace {
+            let fresh = current
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == old.id)
+                .context("Workspace disappeared since the click target was displayed")?;
+            ensure!(
+                fresh.name == old.name && fresh.monitor == old.monitor,
+                "Workspace identity or monitor changed since it was displayed"
+            );
+        }
+        let target_monitor = current
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == self.workspace_id)
+            .map_or(self.monitor.as_str(), |workspace| {
+                workspace.monitor.as_str()
+            });
+        ensure!(
+            valid_dispatch_name(target_monitor)
+                && current
+                    .monitors
+                    .iter()
+                    .any(|monitor| monitor.name == target_monitor),
+            "Workspace output is unavailable"
+        );
+        let mut command = format!("[[BATCH]]dispatch focusmonitor {target_monitor};");
+        if self.workspace_id < 0 {
+            let workspace = current
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == self.workspace_id)
+                .context("Special workspace disappeared")?;
+            let name = workspace
+                .name
+                .strip_prefix("special:")
+                .context("Invalid special workspace name")?;
+            ensure!(valid_dispatch_name(name), "Invalid special workspace name");
+            command.push_str(&format!("dispatch togglespecialworkspace {name}"));
+        } else {
+            command.push_str(&format!("dispatch workspace {}", self.workspace_id));
+        }
+        Ok(command.into_bytes())
+    }
+}
+
+fn valid_dispatch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+pub struct WorkspaceActions {
+    requests: Option<mpsc::SyncSender<WorkspaceAction>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WorkspaceActions {
+    pub fn start(instance: Instance) -> Result<Self> {
+        let (requests, receiver) = mpsc::sync_channel::<WorkspaceAction>(1);
+        let worker = thread::Builder::new()
+            .name("hearth-workspace-action".into())
+            .spawn(move || {
+                while let Ok(action) = receiver.recv() {
+                    let result =
+                        instance
+                            .snapshot()
+                            .and_then(|snapshot| action.command(&snapshot))
+                            .and_then(|command| {
+                                request(&instance.directory.join(".socket.sock"), &command)
+                                    .and_then(|reply| {
+                                        let reply = std::str::from_utf8(&reply)?;
+                                        ensure!(
+                                            reply.lines().all(|line| line.trim().is_empty()
+                                                || line.trim() == "ok")
+                                                && reply.contains("ok"),
+                                            "Compositor rejected workspace action: {reply}"
+                                        );
+                                        Ok(())
+                                    })
+                            });
+                    if let Err(error) = result {
+                        eprintln!("Workspace action cancelled or failed: {error}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn submit(&self, action: WorkspaceAction) -> Result<()> {
+        self.requests
+            .as_ref()
+            .context("Workspace action worker is stopped")?
+            .try_send(action)
+            .context("Workspace action worker is busy")
+    }
+}
+
+impl Drop for WorkspaceActions {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -555,6 +722,82 @@ mod tests {
         assert!(snapshot.validate().is_err());
         assert!(WorkspaceSnapshot::from_hyprland("../other", MONITORS, WORKSPACES).is_err());
         assert!(WorkspaceSnapshot::from_hyprland("current", b"[]", b"bad").is_err());
+    }
+
+    #[test]
+    fn workspace_action_builds_output_bound_commands_and_rejects_stale_targets() {
+        let observed =
+            WorkspaceSnapshot::from_hyprland("current", MONITORS, WORKSPACES).expect("snapshot");
+        let action = WorkspaceAction::capture(&observed, "DP-1", 12).expect("action");
+        assert_eq!(
+            action.command(&observed).expect("command"),
+            b"[[BATCH]]dispatch focusmonitor DP-1;dispatch workspace 12"
+        );
+        let mut observed_with_remote = observed.clone();
+        observed_with_remote.monitors.push(Monitor {
+            name: "DP-2".into(),
+            focused: false,
+            active_workspace: 4,
+            special_workspace: None,
+        });
+        observed_with_remote.workspaces.push(Workspace {
+            id: 4,
+            name: "4".into(),
+            monitor: "DP-2".into(),
+            windows: 1,
+        });
+        let moved_action =
+            WorkspaceAction::capture(&observed_with_remote, "DP-1", 4).expect("move action");
+        assert_eq!(
+            moved_action
+                .command(&observed_with_remote)
+                .expect("move command"),
+            b"[[BATCH]]dispatch focusmonitor DP-2;dispatch workspace 4"
+        );
+        let moved = WorkspaceSnapshot::from_hyprland(
+            "current",
+            br#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":1},"specialWorkspace":{"id":0}}]"#,
+            br#"[{"id":12,"name":"writing","monitor":"DP-2","windows":2}]"#,
+        );
+        assert!(action.command(&moved.expect("fresh snapshot")).is_err());
+        let other_instance = WorkspaceSnapshot {
+            instance: "other".into(),
+            ..observed.clone()
+        };
+        assert!(action.command(&other_instance).is_err());
+        let stale_workspace = WorkspaceSnapshot {
+            workspaces: vec![
+                Workspace {
+                    monitor: "DP-2".into(),
+                    ..observed.workspaces[1].clone()
+                },
+                observed.workspaces[0].clone(),
+            ],
+            ..observed.clone()
+        };
+        assert!(action.command(&stale_workspace).is_err());
+    }
+
+    #[test]
+    fn special_workspace_actions_validate_names_before_building_commands() {
+        let observed =
+            WorkspaceSnapshot::from_hyprland("current", MONITORS, WORKSPACES).expect("snapshot");
+        let action = WorkspaceAction::capture(&observed, "DP-1", -98).expect("action");
+        assert_eq!(
+            action.command(&observed).expect("command"),
+            b"[[BATCH]]dispatch focusmonitor DP-1;dispatch togglespecialworkspace mini"
+        );
+        let unsafe_snapshot = WorkspaceSnapshot {
+            workspaces: vec![
+                Workspace {
+                    name: "special:mini,dispatch exit".into(),
+                    ..observed.workspaces[0].clone()
+                },
+                observed.workspaces[1].clone(),
+            ],
+            ..observed.clone()
+        };
+        assert!(action.command(&unsafe_snapshot).is_err());
     }
 
     #[test]

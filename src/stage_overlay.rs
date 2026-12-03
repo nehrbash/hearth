@@ -27,15 +27,23 @@ use raw_window_handle::{
 use serde_json::{Value, json};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat,
+    data_device_manager::{
+        DataDeviceManagerState, WritePipe,
+        data_device::{DataDevice, DataDeviceHandler},
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::DataSourceHandler,
+    },
+    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_layer, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{
+            CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+        },
     },
     shell::{
         WaylandSurface,
@@ -44,16 +52,21 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+    protocol::{
+        wl_data_device, wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output,
+        wl_pointer, wl_seat, wl_surface,
+    },
 };
 
 use crate::{
     animation::Seconds,
     channels::{ChannelListener, ChannelSnapshot},
+    clipboard::Clipboard,
     gpu::Gpu,
     image_data,
     interactive::{InputEvent, InteractiveScene, PointerKind},
@@ -77,6 +90,7 @@ pub struct StageOptions {
     pub channel: String,
     pub monitor: Option<String>,
     pub start_visible: bool,
+    pub exit_on_hide: bool,
 }
 
 fn runtime_directory() -> Result<PathBuf> {
@@ -456,34 +470,52 @@ fn serve(
     stop: &AtomicBool,
     queue: &Mutex<Queue>,
 ) {
-    while !stop.load(Ordering::Acquire) {
-        let mut fds = [
-            libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // The listener and wake socket outlive this poll call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-        if ready < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
+    thread::scope(|scope| {
+        let mut clients: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            let mut fds = [
+                libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // The listener and wake socket outlive this poll call.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
             }
-            return;
+            if fds[1].revents != 0 {
+                return;
+            }
+            let mut index = 0;
+            while index < clients.len() {
+                if clients[index].is_finished() {
+                    let _ = clients.swap_remove(index).join();
+                } else {
+                    index += 1;
+                }
+            }
+            while let Ok((client, _)) = listener.accept() {
+                if clients.len() >= 8 {
+                    drop(client);
+                    continue;
+                }
+                let Ok(client_notify) = notify.try_clone() else {
+                    continue;
+                };
+                clients.push(scope.spawn(move || handle(client, &client_notify, queue)));
+            }
         }
-        if fds[1].revents != 0 {
-            return;
-        }
-        while let Ok((client, _)) = listener.accept() {
-            handle(client, &notify, queue);
-        }
-    }
+    });
 }
 
 fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
@@ -546,6 +578,10 @@ pub enum KeyAction {
     Text(String),
     Press(String),
     Ignore,
+}
+
+fn is_paste_shortcut(keysym: Keysym, modifiers: &Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.alt && !modifiers.logo && matches!(keysym, Keysym::v | Keysym::V)
 }
 
 pub fn modifier_names(modifiers: &Modifiers) -> Vec<&'static str> {
@@ -754,11 +790,88 @@ impl Rendered {
     }
 }
 
+struct PendingInspection {
+    receiver: mpsc::Receiver<Result<Value>>,
+    frame: Option<Rendered>,
+    reply: mpsc::SyncSender<Value>,
+}
+
+fn render_inspection(
+    gpu: &Gpu,
+    scene: &crate::scene::Scene,
+    mut report: Value,
+    png: Option<&Path>,
+    inline: bool,
+    crops: &[CropRequest],
+) -> Result<Value> {
+    let width = report["size"][0]
+        .as_u64()
+        .context("Missing capture width")? as u32;
+    let height = report["size"][1]
+        .as_u64()
+        .context("Missing capture height")? as u32;
+    let scale = report["scale"].as_u64().context("Missing capture scale")? as u32;
+    let visible = report["visible"] == true;
+    let frame = report["latest"].clone();
+    let (pixel_width, pixel_height) = (width * scale, height * scale);
+    let pixels = render::offscreen(gpu, scene, pixel_width, pixel_height)?;
+    let mut screenshot = json!({
+        "source": "offscreen render of the retained scene at overlay size; not a compositor capture",
+        "on_screen": visible,
+        "width": pixel_width,
+        "height": pixel_height,
+        "nonblank_pixels": nonblank_pixels(&pixels),
+        "path": null,
+        "frame": frame,
+        "presented": report["presented"].clone(),
+    });
+    screenshot["logical_size"] = json!([width, height]);
+    screenshot["size_semantics"] =
+        json!("width and height are physical pixels: logical size times scale");
+    if let Some(path) = png {
+        write_png_private(path, pixel_width, pixel_height, &pixels)?;
+        screenshot["path"] = json!(path);
+    }
+    if inline {
+        let crops = crop_report(&pixels, (width, height), scale, crops, &frame);
+        let crop_chars: usize = crops
+            .iter()
+            .filter_map(|c| c["png_base64"].as_str())
+            .map(str::len)
+            .sum();
+        let bytes = encode_png(pixel_width, pixel_height, &pixels)?;
+        let full_chars = bytes.len().div_ceil(3) * 4;
+        if bytes.len() > MAX_INLINE_PNG {
+            screenshot["png_omitted"] = json!(format!(
+                "PNG is {} bytes; inline limit is {MAX_INLINE_PNG}",
+                bytes.len()
+            ));
+        } else if crop_chars + full_chars > MAX_INLINE_TOTAL {
+            screenshot["png_omitted"] = json!(format!(
+                "full PNG ({} bytes) would push inline images past {MAX_INLINE_TOTAL} characters; crops take priority",
+                bytes.len()
+            ));
+        } else {
+            screenshot["png_base64"] = json!(image_data::base64_encode(&bytes));
+        }
+        if !crops.is_empty() {
+            screenshot["crops"] = json!(crops);
+        }
+    }
+    report["rendered"] = frame;
+    report["screenshot"] = screenshot;
+    if !visible {
+        report["warning"] =
+            json!("overlay hidden: nothing is presented; screenshot is retained state only");
+    }
+    Ok(report)
+}
+
 struct Stage {
     qh: QueueHandle<Self>,
     _connection: Connection,
     instance: wgpu::Instance,
-    gpu: Gpu,
+    gpu: Arc<Gpu>,
     renderer: Renderer,
     template: wgpu::SurfaceConfiguration,
     compositor: CompositorState,
@@ -766,8 +879,14 @@ struct Stage {
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_device: Option<(wl_seat::WlSeat, DataDevice)>,
+    clipboard: Clipboard,
+    focus_identity: Option<String>,
+    focus_epoch: u64,
+    shm: Shm,
     keyboard: Option<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
-    pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
     modifiers: Modifiers,
     repeater: Repeater,
     visible: Option<Visible>,
@@ -787,6 +906,10 @@ struct Stage {
     errors: VecDeque<(u64, String)>,
     show_waiters: Vec<mpsc::SyncSender<Value>>,
     exit: bool,
+    exit_on_hide: bool,
+    inspection: Option<PendingInspection>,
+    inspection_wake: UnixStream,
+    inspection_notify: UnixStream,
 }
 
 /// Hiding keeps the last real size so producers do not re-lay out on every toggle.
@@ -899,6 +1022,85 @@ impl Stage {
         }
     }
 
+    fn refresh_focus_epoch(&mut self) {
+        let focused = self.interactive.focused().map(str::to_owned);
+        if self.focus_identity != focused {
+            self.focus_identity = focused;
+            self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        }
+    }
+
+    fn invalidate_focus_epoch(&mut self) {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        self.focus_identity = self.interactive.focused().map(str::to_owned);
+    }
+
+    fn request_paste(&mut self) {
+        self.refresh_focus_epoch();
+        let Some(key) = self.focus_identity.clone() else {
+            return;
+        };
+        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+            return;
+        };
+        let channel_epoch = state.epoch;
+        let channel_seq = state.seq;
+        let offer = self
+            .data_device
+            .as_ref()
+            .and_then(|(_, device)| device.data().selection_offer());
+        if let Err(error) =
+            self.clipboard
+                .request_paste(offer, self.focus_epoch, channel_epoch, channel_seq, key)
+        {
+            self.record_error(format!("Cannot receive clipboard text: {error}"));
+        }
+    }
+
+    fn finish_clipboard(&mut self) {
+        let result = match self.clipboard.take_result() {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_error(format!("Cannot read clipboard result: {error}"));
+                return;
+            }
+        };
+        let Some(result) = result else {
+            return;
+        };
+        self.refresh_focus_epoch();
+        if result.focus_epoch != self.focus_epoch
+            || self.focus_identity.as_deref() != Some(result.focused_key.as_str())
+            || !self.is_visible()
+        {
+            return;
+        }
+        let Some(state) = self.channel_state.clone() else {
+            return;
+        };
+        if !state.connected
+            || state.epoch != result.channel_epoch
+            || state.seq != result.channel_seq
+        {
+            return;
+        }
+        let mut object = serde_json::Map::new();
+        object.insert("text".into(), json!(result.text));
+        let extra = self.extra(&state, object);
+        if !self.channel_listener.send_input_event(
+            &state,
+            &result.focused_key,
+            "text",
+            (0.0, 0.0),
+            &extra,
+        ) {
+            self.record_error(format!(
+                "clipboard text for {} not delivered",
+                result.focused_key
+            ));
+        }
+    }
+
     fn show(&mut self, output: Option<&str>) -> Result<()> {
         if self.visible.is_some() {
             return Ok(());
@@ -952,6 +1154,8 @@ impl Stage {
         let leave = self.interactive.pointer(PointerKind::Leave, 0.0, 0.0);
         self.relay(leave, (0.0, 0.0));
         self.visible = None;
+        self.invalidate_focus_epoch();
+        self.exit |= self.exit_on_hide;
         self.frame_pending = false;
         self.send_viewport();
         for waiter in self.show_waiters.drain(..) {
@@ -1002,6 +1206,7 @@ impl Stage {
             self.record_error(format!("stage nodes rejected: {error}"));
             return Ok(());
         }
+        self.refresh_focus_epoch();
         if state.nodes.is_empty() && state.data.is_some() {
             self.record_error("stage channel carries data but no keyed nodes; nothing to render");
         }
@@ -1094,10 +1299,11 @@ impl Stage {
 
     fn inspect(
         &mut self,
-        png: Option<&Path>,
+        png: Option<PathBuf>,
         inline: bool,
-        crops: &[CropRequest],
-    ) -> Result<Value> {
+        crops: Vec<CropRequest>,
+        reply: mpsc::SyncSender<Value>,
+    ) -> Result<()> {
         ensure!(
             !self
                 .channel_state
@@ -1105,70 +1311,64 @@ impl Stage {
                 .is_some_and(|state| state.sensitive()),
             "Private conversation excludes stage inspection"
         );
-        let mut report = self.status();
-        let (width, height) = self.logical_size();
-        let (pixel_width, pixel_height) = (width * self.scale, height * self.scale);
+        ensure!(
+            self.inspection.is_none(),
+            "An inspection is already running"
+        );
         let scene = self.interactive.scene()?;
-        let pixels = render::offscreen(&self.gpu, &scene, pixel_width, pixel_height)?;
-        let frame: Value = self
-            .channel_state
-            .as_ref()
-            .map(|s| Rendered::of(s).json())
-            .into();
-        let mut screenshot = json!({
-            "source": "offscreen render of the retained scene at overlay size; not a compositor capture",
-            "on_screen": self.is_visible(),
-            "width": pixel_width,
-            "height": pixel_height,
-            "nonblank_pixels": nonblank_pixels(&pixels),
-            "path": null,
-            "frame": frame,
-            "presented": self.presented.as_ref().map(Rendered::json),
+        let report = self.status();
+        let frame = self.channel_state.as_ref().map(|state| Rendered::of(state));
+        let gpu = Arc::clone(&self.gpu);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut wake = self.inspection_notify.try_clone()?;
+        thread::Builder::new()
+            .name("hearth-inspect".into())
+            .spawn(move || {
+                let result =
+                    render_inspection(&gpu, &scene, report, png.as_deref(), inline, &crops);
+                let _ = sender.send(result);
+                let _ = wake.write(&[1]);
+            })?;
+        self.inspection = Some(PendingInspection {
+            receiver,
+            frame,
+            reply,
         });
-        screenshot["logical_size"] = json!([width, height]);
-        screenshot["size_semantics"] =
-            json!("width and height are physical pixels: logical size times scale");
-        if let Some(path) = png {
-            write_png_private(path, pixel_width, pixel_height, &pixels)?;
-            screenshot["path"] = json!(path);
-        }
-        if inline {
-            let crops = crop_report(&pixels, (width, height), self.scale, crops, &frame);
-            let crop_chars: usize = crops
-                .iter()
-                .filter_map(|c| c["png_base64"].as_str())
-                .map(str::len)
-                .sum();
-            let bytes = encode_png(pixel_width, pixel_height, &pixels)?;
-            let full_chars = bytes.len().div_ceil(3) * 4;
-            if bytes.len() > MAX_INLINE_PNG {
-                screenshot["png_omitted"] = json!(format!(
-                    "PNG is {} bytes; inline limit is {MAX_INLINE_PNG}",
-                    bytes.len()
-                ));
-            } else if crop_chars + full_chars > MAX_INLINE_TOTAL {
-                screenshot["png_omitted"] = json!(format!(
-                    "full PNG ({} bytes) would push inline images past {MAX_INLINE_TOTAL} characters; crops take priority",
-                    bytes.len()
-                ));
-            } else {
-                screenshot["png_base64"] = json!(image_data::base64_encode(&bytes));
+        Ok(())
+    }
+
+    fn finish_inspection(&mut self) {
+        let mut wake = [0; 32];
+        let _ = self.inspection_wake.read(&mut wake);
+        let Some(pending) = &self.inspection else {
+            return;
+        };
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Inspection worker stopped"))
             }
-            if !crops.is_empty() {
-                screenshot["crops"] = json!(crops);
-            }
-        }
-        report["rendered"] = self
-            .channel_state
-            .as_ref()
-            .map(|s| Rendered::of(s).json())
-            .into();
-        report["screenshot"] = screenshot;
-        if !self.is_visible() {
-            report["warning"] =
-                json!("overlay hidden: nothing is presented; screenshot is retained state only");
-        }
-        Ok(report)
+        };
+        let Some(pending) = self.inspection.take() else {
+            return;
+        };
+        let current = self.channel_state.as_ref().map(|state| Rendered::of(state));
+        let result = if current != pending.frame
+            || self
+                .channel_state
+                .as_ref()
+                .is_some_and(|state| state.sensitive())
+        {
+            Err(anyhow::anyhow!("Frame changed during inspection"))
+        } else {
+            result
+        };
+        let reply = match result {
+            Ok(value) => value,
+            Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
+        };
+        let _ = pending.reply.send(reply);
     }
 
     fn control(&mut self) {
@@ -1189,9 +1389,9 @@ impl Stage {
                     Ok(Some(self.status()))
                 }
                 Command::Status => Ok(Some(self.status())),
-                Command::Inspect { png, inline, crops } => {
-                    self.inspect(png.as_deref(), inline, &crops).map(Some)
-                }
+                Command::Inspect { png, inline, crops } => self
+                    .inspect(png, inline, crops, reply.clone())
+                    .map(|()| None),
             };
             match result {
                 Ok(Some(value)) => {
@@ -1225,6 +1425,11 @@ impl Stage {
             return;
         }
         let mods = self.modifiers;
+        if !repeat && is_paste_shortcut(event.keysym, &mods) && self.interactive.focused().is_some()
+        {
+            self.request_paste();
+            return;
+        }
         match translate(event.keysym, event.utf8.as_deref(), &mods, repeat) {
             KeyAction::Ignore => {}
             KeyAction::Hide => self.hide(),
@@ -1233,6 +1438,7 @@ impl Stage {
                     return;
                 }
                 let events = self.interactive.focus_cycle(reverse);
+                self.refresh_focus_epoch();
                 self.relay(events, (0.0, 0.0));
             }
             action @ (KeyAction::Text(_) | KeyAction::Press(_)) => {
@@ -1293,6 +1499,25 @@ impl Stage {
         let events = self
             .interactive
             .pointer(kind, position.0 as f32, position.1 as f32);
+        self.refresh_focus_epoch();
+        if let Some(hover) = events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.event.as_str(), "hover_enter" | "hover_leave"))
+        {
+            let icon = if hover.event == "hover_enter" {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            let result = self
+                .pointer
+                .as_ref()
+                .map(|(_, pointer)| pointer.set_cursor(&self._connection, icon));
+            if let Some(Err(error)) = result {
+                self.record_error(format!("Cannot set pointer cursor: {error}"));
+            }
+        }
         self.relay(events, position);
         if self.interactive.take_damage() || self.interactive.is_active() {
             self.draw();
@@ -1410,7 +1635,9 @@ impl SeatHandler for Stage {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
     }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.add_data_device(qh, &seat);
+    }
     fn new_capability(
         &mut self,
         _: &Connection,
@@ -1418,9 +1645,17 @@ impl SeatHandler for Stage {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        self.add_data_device(qh, &seat);
         match capability {
             Capability::Pointer if self.pointer.is_none() => {
-                match self.seats.get_pointer(qh, &seat) {
+                let surface = self.compositor.create_surface(qh);
+                match self.seats.get_pointer_with_theme(
+                    qh,
+                    &seat,
+                    self.shm.wl_shm(),
+                    surface,
+                    ThemeSpec::System,
+                ) {
                     Ok(pointer) => self.pointer = Some((seat, pointer)),
                     Err(error) => self.record_error(format!("Cannot create pointer: {error}")),
                 }
@@ -1450,6 +1685,13 @@ impl SeatHandler for Stage {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.remove_pointer(&seat);
         self.remove_keyboard(&seat);
+        if self
+            .data_device
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == &seat)
+        {
+            self.data_device = None;
+        }
     }
 }
 
@@ -1461,7 +1703,7 @@ impl Stage {
             .is_some_and(|(owner, _)| owner == seat)
         {
             if let Some((_, pointer)) = self.pointer.take() {
-                pointer.release();
+                drop(pointer);
             }
             self.pointer_event(PointerKind::Leave, (0.0, 0.0));
         }
@@ -1476,6 +1718,15 @@ impl Stage {
                 keyboard.release();
             }
             self.repeater.clear();
+            self.invalidate_focus_epoch();
+        }
+    }
+
+    fn add_data_device(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
+        if self.data_device.is_none()
+            && let Some(manager) = &self.data_device_manager
+        {
+            self.data_device = Some((seat.clone(), manager.get_data_device(qh, seat)));
         }
     }
 }
@@ -1483,7 +1734,7 @@ impl Stage {
 impl PointerHandler for Stage {
     fn pointer_frame(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
@@ -1495,6 +1746,15 @@ impl PointerHandler for Stage {
                 .is_some_and(|v| &event.surface == v.layer.wl_surface())
             {
                 continue;
+            }
+            if matches!(event.kind, PointerEventKind::Enter { .. }) {
+                let result = self
+                    .pointer
+                    .as_ref()
+                    .map(|(_, pointer)| pointer.set_cursor(conn, CursorIcon::Default));
+                if let Some(Err(error)) = result {
+                    self.record_error(format!("Cannot set pointer cursor: {error}"));
+                }
             }
             let kind = match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1523,6 +1783,7 @@ impl KeyboardHandler for Stage {
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.invalidate_focus_epoch();
     }
     fn leave(
         &mut self,
@@ -1533,6 +1794,7 @@ impl KeyboardHandler for Stage {
         _: u32,
     ) {
         self.repeater.clear();
+        self.invalidate_focus_epoch();
     }
     fn press_key(
         &mut self,
@@ -1542,8 +1804,9 @@ impl KeyboardHandler for Stage {
         _: u32,
         event: KeyEvent,
     ) {
-        if translate(event.keysym, event.utf8.as_deref(), &self.modifiers, false)
-            != KeyAction::Ignore
+        if !is_paste_shortcut(event.keysym, &self.modifiers)
+            && translate(event.keysym, event.utf8.as_deref(), &self.modifiers, false)
+                != KeyAction::Ignore
         {
             self.repeater.press(
                 HeldKey {
@@ -1601,13 +1864,136 @@ impl KeyboardHandler for Stage {
     }
 }
 
+impl DataDeviceHandler for Stage {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+}
+
+impl DataOfferHandler for Stage {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+}
+
+impl DataSourceHandler for Stage {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: String,
+        _: WritePipe,
+    ) {
+    }
+
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn dnd_dropped(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn dnd_finished(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: DndAction,
+    ) {
+    }
+}
+
 delegate_compositor!(Stage);
+delegate_data_device!(Stage);
 delegate_layer!(Stage);
 delegate_output!(Stage);
 delegate_registry!(Stage);
 delegate_seat!(Stage);
 delegate_pointer!(Stage);
 delegate_keyboard!(Stage);
+delegate_shm!(Stage);
+
+impl ShmHandler for Stage {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
 
 pub fn run(options: StageOptions) -> Result<()> {
     prepare_socket(&options.channel_socket)?;
@@ -1619,6 +2005,8 @@ pub fn run(options: StageOptions) -> Result<()> {
     let qh = events.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
     let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let instance = Gpu::instance();
     // A role-less surface selects a presentation-capable adapter without mapping anything.
     let probe = compositor.create_surface(&qh);
@@ -1632,7 +2020,10 @@ pub fn run(options: StageOptions) -> Result<()> {
             raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(window)),
         })?
     };
-    let gpu = pollster::block_on(Gpu::request(&instance, Some(&probe_surface)))?;
+    let gpu = Arc::new(pollster::block_on(Gpu::request(
+        &instance,
+        Some(&probe_surface),
+    ))?);
     let template = probe_surface
         .get_default_config(&gpu.adapter, NOMINAL_SIZE.0, NOMINAL_SIZE.1)
         .context("No supported surface configuration")?;
@@ -1641,6 +2032,9 @@ pub fn run(options: StageOptions) -> Result<()> {
     let renderer = Renderer::new(&gpu, template.format);
     let mut interactive = InteractiveScene::new();
     interactive.enable_focus();
+    let (inspection_wake, inspection_notify) = UnixStream::pair()?;
+    inspection_wake.set_nonblocking(true)?;
+    inspection_notify.set_nonblocking(true)?;
     let mut stage = Stage {
         qh: qh.clone(),
         _connection: conn.clone(),
@@ -1653,6 +2047,12 @@ pub fn run(options: StageOptions) -> Result<()> {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
+        data_device_manager,
+        data_device: None,
+        clipboard: Clipboard::new()?,
+        focus_identity: None,
+        focus_epoch: 0,
+        shm,
         keyboard: None,
         pointer: None,
         modifiers: Modifiers::default(),
@@ -1674,6 +2074,10 @@ pub fn run(options: StageOptions) -> Result<()> {
         errors: VecDeque::new(),
         show_waiters: Vec::new(),
         exit: false,
+        exit_on_hide: options.exit_on_hide,
+        inspection: None,
+        inspection_wake,
+        inspection_notify,
     };
     stage.repeater.set_info(Some((25, 600)));
     events.roundtrip(&mut stage)?;
@@ -1689,6 +2093,8 @@ pub fn run(options: StageOptions) -> Result<()> {
     while !stage.exit {
         events.dispatch_pending(&mut stage)?;
         stage.apply_channels()?;
+        stage.finish_clipboard();
+        stage.finish_inspection();
         stage.control();
         stage.fire_repeats();
         let Some(guard) = events.prepare_read() else {
@@ -1722,6 +2128,16 @@ pub fn run(options: StageOptions) -> Result<()> {
             },
             libc::pollfd {
                 fd: stage.control.update_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stage.inspection_wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stage.clipboard.wake_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },

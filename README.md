@@ -205,11 +205,13 @@ cargo run -- --workspaces --monitor DP-1
 cargo run -- --workspace-state fixtures/workspaces.json --monitor DP-1 --snapshot artifacts/workspaces.png
 ```
 
-The read-only vertical bar follows Hyprland workspace events on a worker thread.
+The vertical bar follows Hyprland workspace events on a worker thread.
 It shows fixed slots 1–7, occupancy, the active workspace on its actual output,
 other-monitor markers, and additional named/special workspaces. Empty input
 regions pass pointer events through. A 60-pixel exclusive zone reserves its full
-height at the right edge, alongside Burl’s existing left bar.
+height at the right edge, alongside Burl’s existing left bar. Click a slot to
+focus its workspace. Existing workspaces stay on their current monitor; empty
+slots open on the bar's output. Dispatch revalidates the compositor and workspace.
 
 Compositor discovery matches the current Wayland display. An ambiguous match
 requires `--hyprland-instance SIGNATURE`. Snapshot requests are bounded; a lost
@@ -258,6 +260,22 @@ renderer exports and screenshots. Stage inspection resumes after the renderer
 acknowledges a public frame.
 
 ## Host services
+
+`hearth panel apps` opens application search; `hearth panel windows` opens the
+window switcher. Type to filter, use the arrow keys to select, and press Enter
+to open the selection. The same panel host provides `audio`, `bluetooth`,
+`media`, `tray`, and `notifications` views. Escape closes the panel. Invoking
+another panel command while one is open dismisses it.
+
+The notification view connects to an existing Hearth notification server; it
+does not replace the session's notification owner. Quickshell can remain
+running alongside these panels. The [parity checklist](docs/desktop-parity.md)
+tracks the remaining desktop replacement work.
+
+Native text inputs support Ctrl+V through Wayland. Paste is bounded to 256 KiB
+and discarded if the destination changes before it arrives. The conversation
+composer supports keyboard selection and editing; clipboard copy/cut, IME
+composition, and grapheme-aware cursor movement remain incomplete.
 
 The [service adapter](docs/services.md) publishes read-only Hyprland monitor/workspace
 state and UPower battery state to Weft, independently of the frame loop.

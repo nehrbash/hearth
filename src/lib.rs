@@ -36,6 +36,8 @@ pub mod notifications;
 pub mod audio;
 pub mod audio_pipewire;
 
+pub mod clipboard;
+pub mod desktop_panel;
 pub mod icons;
 pub mod image_data;
 pub mod notification_fullscreen;

@@ -80,6 +80,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `input` | Enable hit testing, default false |
+| `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `state` | Producer-selected state name, default `""` |
 | `states` | Name-to-style map; styles may override `color` and `offset` |
 | `transition_ms` | Default transition duration, 150 ms |
@@ -90,6 +91,10 @@ Rust applies base properties, then the selected state, then local `hover` and
 Scheme process is blocked. Zero duration applies immediately. Input follows the
 animated hierarchy and painter order. Arbitrary WGSL, Image, Layer and Clip nodes
 are native APIs, not v2 interactive node kinds.
+
+On keyboard-enabled surfaces, a newly introduced `autofocus` node receives
+focus only when no valid focus remains. Ordinary patches preserve the user's
+pointer and Tab selection. Keep editor keys stable while their content changes.
 
 ## Input and presentation
 

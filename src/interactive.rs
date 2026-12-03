@@ -396,6 +396,8 @@ struct Definition {
     #[serde(default)]
     input: bool,
     #[serde(default)]
+    autofocus: bool,
+    #[serde(default)]
     state: String,
     #[serde(default)]
     states: BTreeMap<String, Style>,
@@ -434,11 +436,19 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
         })
         .collect::<Result<_>>()?;
     let mut keys = HashMap::new();
+    ensure!(
+        nodes.iter().filter(|node| node.autofocus).count() <= 1,
+        "Only one node may request initial focus"
+    );
     let (mut path_commands, mut path_vertices, mut path_indices) = (0usize, 0usize, 0usize);
     let (mut rgba_bytes, mut png_bytes) = (0usize, 0usize);
     let mut unique_images = HashSet::new();
     let mut rendered = 0usize;
     for (index, node) in nodes.iter().enumerate() {
+        ensure!(
+            !node.autofocus || node.input,
+            "Autofocus requires an input node"
+        );
         // Interactive groups are flattened by scene(); a path emits Group, Clip and Path.
         rendered += match node.kind {
             Kind::Group => 0,
@@ -795,6 +805,15 @@ impl InteractiveScene {
         for children in tree.values_mut() {
             children.sort_by_key(|index| retained[*index].definition.order);
         }
+        let autofocus = retained
+            .iter()
+            .find(|node| {
+                node.definition.autofocus
+                    && previous
+                        .get(node.definition.key.as_str())
+                        .is_none_or(|old| !old.definition.autofocus)
+            })
+            .map(|node| node.definition.key.clone());
         self.tree = tree;
         self.nodes = retained;
         self.hover = hover;
@@ -804,6 +823,9 @@ impl InteractiveScene {
                 .iter()
                 .any(|node| node.definition.key == *key && node.definition.input)
         });
+        if self.focus_enabled && self.focus.is_none() {
+            self.focus = autofocus;
+        }
         self.dirty |= changed;
         Ok(changed)
     }

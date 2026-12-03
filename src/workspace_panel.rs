@@ -21,6 +21,18 @@ pub struct WorkspacePanel {
     pub slots: Vec<WorkspaceSlot>,
 }
 
+pub fn hit_test(slots: &[WorkspaceSlot], x: f32, y: f32) -> Option<i64> {
+    slots
+        .iter()
+        .find(|slot| {
+            x >= slot.bounds.x
+                && y >= slot.bounds.y
+                && x < slot.bounds.x + slot.bounds.width
+                && y < slot.bounds.y + slot.bounds.height
+        })
+        .map(|slot| slot.id)
+}
+
 pub fn build(
     snapshot: &WorkspaceSnapshot,
     monitor_name: &str,
@@ -290,7 +302,7 @@ fn image(asset: &ImageAsset, bounds: Bounds) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::build;
+    use super::{build, hit_test};
     use crate::workspaces::{Monitor, Workspace, WorkspaceSnapshot};
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -364,6 +376,24 @@ mod tests {
             view.slots
                 .iter()
                 .any(|s| s.id == 12 && s.occupied.is_none())
+        );
+    }
+
+    #[test]
+    fn hit_testing_uses_slot_bounds_and_excludes_gaps_and_edges() {
+        let view = build(&snapshot(), "DP-1", 120, 1000, 7).expect("panel");
+        let first = &view.slots[0].bounds;
+        assert_eq!(hit_test(&view.slots, first.x, first.y), Some(1));
+        assert_eq!(hit_test(&view.slots, first.x + first.width, first.y), None);
+        assert_eq!(hit_test(&view.slots, 0.0, first.y), None);
+        let special = view
+            .slots
+            .iter()
+            .find(|slot| slot.id == -98)
+            .expect("special");
+        assert_eq!(
+            hit_test(&view.slots, special.bounds.x + 1.0, special.bounds.y + 1.0),
+            Some(-98)
         );
     }
 }

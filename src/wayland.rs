@@ -13,13 +13,15 @@ use raw_window_handle::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat,
+    delegate_seat, delegate_shm,
     output::{OutputData, OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{
+            CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+        },
     },
     shell::{
         WaylandSurface,
@@ -28,6 +30,7 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
@@ -50,7 +53,7 @@ use crate::{
     scene_data,
     text::Label,
     workspace_panel,
-    workspaces::{Instance, WorkspaceFeed, WorkspaceSnapshot},
+    workspaces::{Instance, WorkspaceAction, WorkspaceActions, WorkspaceFeed, WorkspaceSnapshot},
 };
 
 pub struct SurfaceOptions {
@@ -187,12 +190,15 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         "Owner controls require the owner view"
     );
     let workspace_mode = options.workspaces || options.workspace_snapshot.is_some();
-    let workspace_feed = if options.workspaces {
+    let (workspace_feed, workspace_actions) = if options.workspaces {
         let instance = Instance::discover(options.hyprland_instance.as_deref())?;
         eprintln!("workspace_instance={}", instance.signature);
-        Some(WorkspaceFeed::start(instance)?)
+        (
+            Some(WorkspaceFeed::start(instance.clone())?),
+            Some(WorkspaceActions::start(instance)?),
+        )
     } else {
-        None
+        (None, None)
     };
     let shutdown = Shutdown::new()?;
     let listener = options
@@ -216,6 +222,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let qh = events.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
     let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
+    let shm = Shm::bind(&globals, &qh)?;
     let outputs = OutputState::new(&globals, &qh);
     let target = options
         .monitor
@@ -309,9 +316,13 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         interactive: channel_mode.then(crate::interactive::InteractiveScene::new),
         workspace_mode,
         workspace_feed,
+        workspace_actions,
         workspace_snapshot: options.workspace_snapshot,
         workspace_error: None,
         workspace_outputs: Vec::new(),
+        workspace_slots: Vec::new(),
+        workspace_monitor: None,
+        workspace_pressed: None,
         surface,
         layer,
         _connection: conn.clone(),
@@ -329,7 +340,9 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         owner_actions: OwnerActions::new(options.owner_controls)?,
         owner_buttons: Vec::new(),
         pressed: None,
+        compositor,
         seats: SeatState::new(&globals, &qh),
+        shm,
         pointer: None,
         snapshots,
         view: options.view,
@@ -445,15 +458,21 @@ struct App {
     interactive: Option<crate::interactive::InteractiveScene>,
     workspace_mode: bool,
     workspace_feed: Option<WorkspaceFeed>,
+    workspace_actions: Option<WorkspaceActions>,
     workspace_snapshot: Option<WorkspaceSnapshot>,
     workspace_error: Option<String>,
     workspace_outputs: Vec<wl_output::WlOutput>,
+    workspace_slots: Vec<workspace_panel::WorkspaceSlot>,
+    workspace_monitor: Option<String>,
+    workspace_pressed: Option<WorkspaceAction>,
     owner_controls: bool,
     owner_actions: OwnerActions,
     owner_buttons: Vec<OwnerButton>,
     pressed: Option<CommandRequest>,
+    compositor: CompositorState,
     seats: SeatState,
-    pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    shm: Shm,
+    pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
     view: panel::View,
     surface: wgpu::Surface<'static>,
     layer: LayerSurface,
@@ -563,6 +582,24 @@ impl App {
             return Ok(());
         };
         let inputs = interactive.pointer(kind, position.0 as f32, position.1 as f32);
+        if let Some(hover) = inputs
+            .iter()
+            .rev()
+            .find(|input| matches!(input.event.as_str(), "hover_enter" | "hover_leave"))
+        {
+            let icon = if hover.event == "hover_enter" {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            let result = self
+                .pointer
+                .as_ref()
+                .map(|(_, pointer)| pointer.set_cursor(&self._connection, icon));
+            if let Some(Err(error)) = result {
+                eprintln!("Cannot set pointer cursor: {error}");
+            }
+        }
         if let (Some(listener), Some(state)) = (&self.channel_listener, &self.channel_state) {
             for input in inputs {
                 if !listener.send_input(
@@ -604,6 +641,7 @@ impl App {
         }
         if self.workspace_mode {
             self.panel = Some(self.build_workspace_panel()?);
+            self.update_workspace_input_region()?;
             return Ok(());
         }
         if self.panel_renderer.is_some() {
@@ -625,7 +663,9 @@ impl App {
         Ok(())
     }
 
-    fn build_workspace_panel(&self) -> Result<Panel> {
+    fn build_workspace_panel(&mut self) -> Result<Panel> {
+        self.workspace_slots.clear();
+        self.workspace_monitor = None;
         let names: Vec<_> = self
             .workspace_outputs
             .iter()
@@ -641,10 +681,13 @@ impl App {
                     "Awaiting one actual output for this surface"
                 );
                 workspace_panel::build(state, &names[0], self.config.width, self.config.height, 7)
-                    .map(|view| view.panel)
             });
         let (mut panel, error) = match result {
-            Ok(panel) => (panel, self.workspace_error.as_deref()),
+            Ok(view) => {
+                self.workspace_slots = view.slots;
+                self.workspace_monitor = names.first().cloned();
+                (view.panel, self.workspace_error.as_deref())
+            }
             Err(error) => {
                 return self.workspace_status_panel(&format!("Unavailable: {error}"));
             }
@@ -664,6 +707,22 @@ impl App {
             ));
         }
         Ok(panel)
+    }
+
+    fn update_workspace_input_region(&self) -> Result<()> {
+        let region = Region::new(&self.compositor)?;
+        for slot in &self.workspace_slots {
+            let x = slot.bounds.x.floor() as i32;
+            let y = slot.bounds.y.floor() as i32;
+            let right = (slot.bounds.x + slot.bounds.width).ceil() as i32;
+            let bottom = (slot.bounds.y + slot.bounds.height).ceil() as i32;
+            region.add(x, y, right - x, bottom - y);
+        }
+        self.layer
+            .wl_surface()
+            .set_input_region(Some(region.wl_region()));
+        self.layer.wl_surface().commit();
+        Ok(())
     }
 
     fn workspace_status_panel(&self, message: &str) -> Result<Panel> {
@@ -1059,6 +1118,13 @@ delegate_compositor!(App);
 delegate_layer!(App);
 delegate_output!(App);
 delegate_registry!(App);
+delegate_shm!(App);
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
 
 impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -1072,11 +1138,15 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if (self.owner_controls || self.interactive.is_some())
-            && capability == Capability::Pointer
-            && self.pointer.is_none()
-        {
-            match self.seats.get_pointer(qh, &seat) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let surface = self.compositor.create_surface(qh);
+            match self.seats.get_pointer_with_theme(
+                qh,
+                &seat,
+                self.shm.wl_shm(),
+                surface,
+                ThemeSpec::System,
+            ) {
                 Ok(pointer) => self.pointer = Some((seat, pointer)),
                 Err(error) => eprintln!("Cannot create owner pointer: {error}"),
             }
@@ -1105,7 +1175,7 @@ impl App {
             .is_some_and(|(owner, _)| owner == seat)
         {
             if let Some((_, pointer)) = self.pointer.take() {
-                pointer.release();
+                drop(pointer);
             }
             self.pressed = None;
             if let Err(error) =
@@ -1119,7 +1189,7 @@ impl App {
 impl PointerHandler for App {
     fn pointer_frame(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<Self>,
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
@@ -1127,6 +1197,25 @@ impl PointerHandler for App {
         for event in events {
             if &event.surface != self.layer.wl_surface() {
                 continue;
+            }
+            if matches!(event.kind, PointerEventKind::Enter { .. })
+                || (self.interactive.is_none()
+                    && matches!(event.kind, PointerEventKind::Motion { .. }))
+            {
+                let icon = if (self.owner_controls && self.request_at(event.position).is_some())
+                    || self.workspace_target_at(event.position).is_some()
+                {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+                let result = self
+                    .pointer
+                    .as_ref()
+                    .map(|(_, pointer)| pointer.set_cursor(conn, icon));
+                if let Some(Err(error)) = result {
+                    eprintln!("Cannot set pointer cursor: {error}");
+                }
             }
             if self.interactive.is_some() {
                 let kind = match event.kind {
@@ -1146,6 +1235,34 @@ impl PointerHandler for App {
                     && let Err(error) = self.interactive_pointer(kind, event.position, qh)
                 {
                     eprintln!("interactive input failed: {error}");
+                }
+                continue;
+            }
+            if self.workspace_mode {
+                match event.kind {
+                    PointerEventKind::Leave { .. } => self.workspace_pressed = None,
+                    PointerEventKind::Press { button: 0x110, .. } => {
+                        self.workspace_pressed = self.workspace_action_at(event.position);
+                    }
+                    PointerEventKind::Release { button: 0x110, .. } => {
+                        let Some(action) = self.workspace_pressed.take() else {
+                            continue;
+                        };
+                        if workspace_panel::hit_test(
+                            &self.workspace_slots,
+                            event.position.0 as f32,
+                            event.position.1 as f32,
+                        ) != Some(action.workspace_id())
+                        {
+                            continue;
+                        }
+                        if let Some(actions) = &self.workspace_actions
+                            && let Err(error) = actions.submit(action)
+                        {
+                            eprintln!("Workspace action not submitted: {error}");
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -1185,6 +1302,29 @@ impl PointerHandler for App {
                 _ => {}
             }
         }
+    }
+}
+
+impl App {
+    fn workspace_target_at(&self, position: (f64, f64)) -> Option<i64> {
+        if self.workspace_error.is_some()
+            || self.workspace_actions.is_none()
+            || self.workspace_snapshot.is_none()
+            || self.workspace_monitor.is_none()
+        {
+            return None;
+        }
+        workspace_panel::hit_test(&self.workspace_slots, position.0 as f32, position.1 as f32)
+    }
+
+    fn workspace_action_at(&self, position: (f64, f64)) -> Option<WorkspaceAction> {
+        let workspace_id = self.workspace_target_at(position)?;
+        WorkspaceAction::capture(
+            self.workspace_snapshot.as_ref()?,
+            self.workspace_monitor.as_deref()?,
+            workspace_id,
+        )
+        .ok()
     }
 }
 delegate_seat!(App);

@@ -85,6 +85,14 @@ const STAGE_USAGE: &str = "hearth stage show|hide|toggle|status|inspect [--socke
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
+    if raw.peek().is_some_and(|first| first == "panel") {
+        raw.next();
+        let name = raw
+            .next()
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media")?;
+        anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
+        return hearth::desktop_panel::run(&name);
+    }
     if raw.peek().is_some_and(|first| first == "text-layout") {
         anyhow::ensure!(
             raw.nth(1).is_none(),
@@ -106,6 +114,7 @@ fn main() -> Result<()> {
     let mut stage = false;
     let mut stage_control: Option<PathBuf> = None;
     let mut stage_visible = false;
+    let mut stage_exit_on_hide = false;
     let mut snapshot: Option<PathBuf> = None;
     let mut show_scene = false;
     let mut zones: Option<PathBuf> = None;
@@ -187,6 +196,7 @@ fn main() -> Result<()> {
             "--owner-controls" => options.owner_controls = true,
             "--stage" => stage = true,
             "--stage-visible" => stage_visible = true,
+            "--stage-exit-on-hide" => stage_exit_on_hide = true,
             "--stage-control" => {
                 stage_control = Some(
                     args.next()
@@ -204,7 +214,7 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
@@ -241,11 +251,12 @@ fn main() -> Result<()> {
             channel,
             monitor,
             start_visible: stage_visible,
+            exit_on_hide: stage_exit_on_hide,
         });
     }
     anyhow::ensure!(
-        stage_control.is_none() && !stage_visible,
-        "--stage-control and --stage-visible require --stage"
+        stage_control.is_none() && !stage_visible && !stage_exit_on_hide,
+        "Stage lifecycle options require --stage"
     );
     anyhow::ensure!(
         !options.owner_controls || (options.view == panel::View::Owner && snapshot.is_none()),
