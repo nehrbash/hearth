@@ -24,7 +24,7 @@
 (define (keys nodes) (map (lambda (n) (ui-field n "key")) (vector->list nodes)))
 (define (all-texts scene) (filter-map (lambda (n) (ui-field n "text")) (vector->list (car scene))))
 (define (stage-draft-text st id) (stage-answer-draft st id))
-;; Deterministic stand-in for `hearth text-layout`: 0.6 em per character, word wrap, hard split for long words.
+;; UI state tests must not depend on native font metrics.
 (define layout-calls 0)
 (define (fake-line-chars width size) (max 1 (inexact->exact (floor (/ width (* 0.6 size))))))
 (define (fake-wrap text width size)
@@ -317,7 +317,6 @@
   (check (has-text? (stage-scene st) "opt29") "last choice reachable")
   (stage-input! st '(choice "ask" "c" "opt29") '())
   (check (equal? "opt29" (stage-draft st "ask" "c")) "choice picked from a later page"))
-;;; questions: every accepted character of question and options is reachable
 (define (with-decision snap d) (put (put snap "revision" (+ 1 (ui-field snap "revision"))) "decisions" (vector d)))
 (define (ask id question options) `((id . ,id) (participant . "bot") (question . ,question) (state . "pending") (answer . null) (options . ,options)))
 (define (page-through st key needle)
@@ -342,7 +341,6 @@
   (let ((c (car (press st "Confirm answer"))))
     (check (equal? (vector-ref opts 15) (pf c "answer")) "the full option text is the answer")))
 
-;;; free-text questions
 (define (free-stage)
   (let ((st (ready #t)))
     (stage-apply-snapshot! st (with-decision (fixture) (ask "why" "Why did the build fail?" #())))
@@ -376,7 +374,6 @@
   (press st "Select to type") (type! st "   ")
   (check (null? (stage-input! st '(decision-confirm-text "why") '())) "blank answer refused"))
 
-;;; close keeps drafts, discard clears them, unrelated snapshots keep them
 (let ((st (free-stage)))
   (press st "Select to type") (type! st "keep me")
   (press st "Close")
@@ -399,7 +396,6 @@
   (stage-apply-snapshot! st (put (with-decision (fixture) (ask "why" "Why did the build fail?" #())) "generation" "other-gen"))
   (check (equal? "" (stage-draft-text st "why")) "a new generation drops question drafts"))
 
-;;; stale reviews are refused, never sent
 (let ((st (ready #t)))
   (stage-input! st '(decision-open "q1") '())
   (stage-input! st '(decision-pick "q1" "no") '())
@@ -425,7 +421,6 @@
     (check (has-text? (stage-scene st) "already answered") "bridge refusal visible over the modal")
     (check (not (stage-next-request! st)) "refused answer not replayed")))
 
-;;; read-only viewer sees everything but cannot act
 (let ((st (ready #f)))
   (stage-apply-snapshot! st (with-decision (fixture) (ask "why" "Why did the build fail?" #())))
   (stage-input! st '(decision-open "why") '())
@@ -624,7 +619,6 @@
   (check (not (ok? (zone-put (fixture) "count" "participant" (uni 129)))) "129 characters are refused")
   (check (ok? (put (fixture) "decisions" (vector `((id . ,(uni 128)) (question . ,(uni 4096)) (state . "pending") (options . #(,(uni 100))))))) "multibyte question within 4096 characters"))
 
-;;; effect provenance and outcomes, as the isolated host sends them
 (define (effects-snap effects) (put (put (put (fixture) "revision" 50) "workspace" "w1") "effects" (list->vector effects)))
 (let ((st (ready #t)))
   (stage-apply-snapshot! st (effects-snap
@@ -663,7 +657,6 @@
 (check (stage-validate-snapshot (effects-snap (list '((id . 1) (state . "completed") (type . "t") (summarized . #t)))))
        "effects without provenance remain valid")
 
-;;; the question modal stays inside small accepted viewports
 (for-each
   (lambda (size)
     (let ((st (ready #t)))
@@ -683,7 +676,6 @@
         (check (page-through st "q:v" "second option") "options reachable"))))
   '((1280 . 720) (640 . 480)))
 
-;;; native text layout: lines are drawn exactly as measured, cached, and failures are explicit
 (let ((st (ready #t)) (q (string-append "Measured question " (make-string 300 #\W))))
   (stage-apply-snapshot! st (with-decision (fixture) (ask "m" q #("one" "two"))))
   (stage-input! st '(decision-open "m") '())
@@ -722,7 +714,6 @@
   (check (has-text? (stage-scene st) "a\\x01b") "escaped control character visible")
   (stage-text-layout-set! fake-layout))
 
-;;; a long single-line payload is measured whole: no character chunks
 (define (effect-snap-with payload)
   (put (put (fixture) "revision" 70) "effects"
        (vector `((id . 9) (state . "pending") (type . "notify") (proposer . "bot") (session . null) (payload . ,payload)))))
@@ -737,7 +728,6 @@
   (check (member "Approve exactly this" (modal-texts st)) "long payload can be approved after reading")
   (stage-text-layout-set! fake-layout))
 
-;;; answer drafts cannot collide with zone drafts
 (let ((st (ready #t)))
   (stage-apply-snapshot! st (with-decision (add-zone (fixture) `((id . "decision:why") (kind . "form") (revision . 1) (participant . "bot")
                                                                  (ports . #()) (data . ((fields . #(((name . "answer") (label . "A") (type . "text"))))))))
@@ -753,7 +743,6 @@
   (check (equal? "zone text" (stage-draft st "decision:why" "answer")) "answering does not wipe the zone draft")
   (check (equal? "" (stage-answer-draft st "why")) "answer draft cleared after success"))
 
-;;; 320x240 (the smallest accepted viewport): readable question, editor and actions
 (define (inside? n w h)
   (let ((b (ui-field n "bounds")))
     (and (>= (vector-ref b 0) 0) (>= (vector-ref b 1) 0) (>= (vector-ref b 2) 0) (>= (vector-ref b 3) 0)
@@ -800,12 +789,13 @@
   (check (every (lambda (n) (inside? n 320 240)) (filter (lambda (n) (>= (ui-field n "order") (* 12 3600))) (vector->list (car (stage-scene st)))))
          "effect dialog inside 320x240"))
 
-;;; helper process: one deadline covers write, read and exit; failures are errors, never hangs
 (sigaction SIGPIPE SIG_IGN)
 (define helper-dir (mkdtemp "/tmp/stage-helper-XXXXXX"))
+(define helper-shell (or (search-path (string-split (getenv "PATH") #\:) "sh")
+                         (error "No shell found for helper fixtures")))
 (define (helper name body)
   (let ((path (string-append helper-dir "/" name)))
-    (call-with-output-file path (lambda (p) (display (string-append "#!/bin/sh\n" body "\n") p)))
+    (call-with-output-file path (lambda (p) (display (string-append "#!" helper-shell "\n" body "\n") p)))
     (chmod path #o755) path))
 (define (elapsed thunk) (let ((t0 (get-internal-real-time))) (thunk) (/ (- (get-internal-real-time) t0) internal-time-units-per-second 1.)))
 (define (helper-error bin items)
@@ -850,7 +840,6 @@
     (check (every (lambda (n) (inside? n 320 240)) (filter (lambda (n) (>= (ui-field n "order") (* 12 3600))) (vector->list (car (stage-scene st)))))
            "refusal stays inside 320x240")))
 
-;;; the real helper, when built, keeps every visible character in order
 (when (and (file-exists? "target/debug/hearth") (not (getenv "STAGE_SKIP_NATIVE")))
   (let* ((layout (stage-hearth-text-layout "target/debug/hearth"))
          (texts (list (make-string 200 #\W) "naïve café – Ελληνικά, кириллица, e\u0301 and ünïcödé" "/very/long/path/without/spaces/that/must/still/wrap/somewhere/file.txt"
