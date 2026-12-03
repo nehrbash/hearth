@@ -3,6 +3,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+/// Node and path-mesh limits that `Scene::replace` enforces; interactive validation shares them.
+pub(crate) const MAX_SCENE_NODES: usize = 4096;
+pub(crate) const MAX_PATH_VERTICES: usize = 1_048_576;
+pub(crate) const MAX_PATH_INDICES: usize = 6_291_456;
+
 static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -233,7 +238,10 @@ impl Scene {
         ) -> anyhow::Result<()> {
             anyhow::ensure!(depth <= 64, "Scene nesting exceeds 64");
             *count += nodes.len();
-            anyhow::ensure!(*count <= 4096, "Scene exceeds 4096 nodes");
+            anyhow::ensure!(
+                *count <= MAX_SCENE_NODES,
+                "Scene exceeds {MAX_SCENE_NODES} nodes"
+            );
             for node in nodes {
                 match node {
                     Node::Path(path) => {
@@ -347,7 +355,7 @@ impl Scene {
                         totals.0 += path.vertices().len();
                         totals.1 += path.indices().len();
                         anyhow::ensure!(
-                            totals.0 <= 1_048_576 && totals.1 <= 6_291_456,
+                            totals.0 <= MAX_PATH_VERTICES && totals.1 <= MAX_PATH_INDICES,
                             "Scene exceeds path mesh budget"
                         );
                     }

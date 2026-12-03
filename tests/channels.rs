@@ -238,10 +238,15 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         assert_eq!(client.reader.read_line(&mut String::new())?, 0);
     }
     let mut client = Client::raw(&path)?;
-    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe"]}))?;
+    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(6));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(7));
+    assert!(
+        reply["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.contains(&json!("path")))
+    );
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
     Ok(())
 }
@@ -297,5 +302,63 @@ fn stalled_clients_are_bounded_and_listener_remains_responsive() -> Result<()> {
     let _ = extra.send(json!({"type":"hello","major":2}));
     assert!(extra.read().is_err());
     assert_eq!(clients[0].baseline("ui", 1, 1)?["status"], "applied");
+    Ok(())
+}
+fn edge(key: &str) -> Value {
+    json!({"key":key,"kind":"path","bounds":[0,0,20,20],"color":[1.0,0.5,0.0,1.0],
+        "path":{"commands":[["M",0,0],["L",9,9]],"stroke":{"width":1}}})
+}
+fn giant(key: &str) -> Value {
+    json!({"key":key,"kind":"path","bounds":[0,0,20,20],"color":[1.0,0.5,0.0,1.0],
+        "path":{"commands":[["M",-1000000,-1000000],["C",1000000,-1000000,-1000000,1000000,1000000,1000000]],
+        "stroke":{"width":16}}})
+}
+#[test]
+fn path_scene_budgets_are_refused_before_the_ack_and_keep_the_committed_scene() -> Result<()> {
+    let directory = Directory::new()?;
+    let socket = directory.0.join("socket");
+    let listener = ChannelListener::bind(&socket)?;
+    let mut client = Client::connect(&socket)?;
+    // 1365 paths x 3 scene nodes + 1 rect fills the 4096-node scene exactly.
+    let mut nodes: Vec<Value> = (0..1365).map(|i| edge(&format!("e{i}"))).collect();
+    nodes.push(node("button"));
+    client.send(
+        json!({"type":"baseline","channel":"graph","epoch":1,"seq":1,"nodes":nodes,"data":{}}),
+    )?;
+    assert_eq!(client.read()?["status"], "applied");
+    client.send(json!({"type":"patch","channel":"graph","epoch":1,"seq":2,"upsert":[edge("e1365")],"remove":[]}))?;
+    let reply = client.read()?;
+    assert_eq!(reply["status"], "rejected");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("path node e1365: scene exceeds 4096 rendered nodes")),
+        "{reply}"
+    );
+    let state = latest(&listener, |state| state.channels["graph"].seq == 1)?;
+    assert_eq!(state.channels["graph"].nodes.len(), 1366);
+    // Fifty widest curves fit the vertex budget; a 51st exceeds it before any ack.
+    let giants: Vec<Value> = (0..50).map(|i| giant(&format!("g{i}"))).collect();
+    client.send(
+        json!({"type":"baseline","channel":"mesh","epoch":1,"seq":1,"nodes":giants,"data":{}}),
+    )?;
+    assert_eq!(client.read()?["status"], "applied");
+    client.send(json!({"type":"patch","channel":"mesh","epoch":1,"seq":2,"upsert":[giant("g50")],"remove":[]}))?;
+    let reply = client.read()?;
+    assert_eq!(reply["status"], "rejected");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("path node g50: scene exceeds the path mesh budget")),
+        "{reply}"
+    );
+    client.send(
+        json!({"type":"patch","channel":"graph","epoch":1,"seq":2,"upsert":[],"remove":["e0"]}),
+    )?;
+    assert_eq!(
+        client.read()?["status"],
+        "applied",
+        "the refused seq was not consumed"
+    );
     Ok(())
 }

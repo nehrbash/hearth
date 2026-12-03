@@ -1,13 +1,20 @@
 use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
     image_data,
-    scene::{Bounds, ImageAsset, Node, Scene},
+    path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
+    scene::{
+        Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
+    },
     text::Label,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +23,7 @@ enum Kind {
     Text,
     Group,
     Image,
+    Path,
 }
 /// `rgba` is raw pixels from Scheme; `png` is base64 PNG from a stage image zone.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
@@ -94,12 +102,283 @@ fn font_size() -> f32 {
 fn duration() -> u32 {
     150
 }
+const MAX_PATH_COMMANDS: usize = 64;
+const MAX_SCENE_PATH_COMMANDS: usize = 4096;
+const MAX_PATH_COORDINATE: f64 = 1_000_000.0;
+/// Buffer scales `set_scale` can select; mesh size is not monotonic in scale, so each is checked.
+const SCALES: std::ops::RangeInclusive<u32> = 1..=8;
+/// Scene nodes one path expands to: Group, Clip and Path.
+const PATH_SCENE_NODES: usize = 3;
+const STATS_CACHE_ENTRIES: usize = 2048;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPath {
+    commands: Vec<Vec<Value>>,
+    #[serde(default)]
+    fill: bool,
+    #[serde(default)]
+    stroke: Option<RawStroke>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStroke {
+    #[serde(default = "stroke_width")]
+    width: f32,
+}
+fn stroke_width() -> f32 {
+    1.0
+}
+
+/// A validated path: commands relative to the node's bounds origin, painted in the node colour.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(try_from = "RawPath")]
+struct PathShape {
+    commands: Vec<Command>,
+    fill: bool,
+    stroke: Option<f32>,
+}
+impl TryFrom<RawPath> for PathShape {
+    type Error = String;
+    fn try_from(raw: RawPath) -> std::result::Result<Self, String> {
+        let count = raw.commands.len();
+        if !(1..=MAX_PATH_COMMANDS).contains(&count) {
+            return Err(format!(
+                "needs 1..={MAX_PATH_COMMANDS} commands, has {count}"
+            ));
+        }
+        let stroke = raw.stroke.map(|s| s.width);
+        if let Some(width) = stroke
+            && !(width.is_finite() && (0.5..=16.0).contains(&width))
+        {
+            return Err("stroke width must be 0.5..16".into());
+        }
+        if !raw.fill && stroke.is_none() {
+            return Err("needs fill or stroke".into());
+        }
+        let mut commands = Vec::with_capacity(count);
+        let (mut open, mut drawn) = (false, false);
+        for (index, entry) in raw.commands.iter().enumerate() {
+            let tag = entry
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("command {index} must start with a string tag"))?;
+            let arity = match tag {
+                "M" | "L" => 2,
+                "Q" => 4,
+                "C" => 6,
+                "Z" => 0,
+                other => return Err(format!("command {index} has unknown tag {other:?}")),
+            };
+            if entry.len() != arity + 1 {
+                return Err(format!(
+                    "command {index} ({tag}) needs {arity} numbers, has {}",
+                    entry.len() - 1
+                ));
+            }
+            let mut n = [[0.0f32; 2]; 3];
+            for (i, value) in entry[1..].iter().enumerate() {
+                let v = value
+                    .as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= MAX_PATH_COORDINATE)
+                    .ok_or_else(|| {
+                        format!("command {index} ({tag}) coordinates must be finite numbers within +/-1e6")
+                    })?;
+                n[i / 2][i % 2] = v as f32;
+            }
+            match tag {
+                "M" => {
+                    ensure_string(!open || drawn, index, "M follows an empty subpath")?;
+                    (open, drawn) = (true, false);
+                    commands.push(Command::Move(n[0]));
+                }
+                "Z" => {
+                    ensure_string(open && drawn, index, "Z needs a drawn subpath")?;
+                    (open, drawn) = (false, false);
+                    commands.push(Command::Close);
+                }
+                _ => {
+                    ensure_string(
+                        open,
+                        index,
+                        if index == 0 {
+                            "path must begin with M"
+                        } else {
+                            "segment needs an open subpath; start it with M"
+                        },
+                    )?;
+                    drawn = true;
+                    commands.push(match tag {
+                        "L" => Command::Line(n[0]),
+                        "Q" => Command::Quad(n[0], n[1]),
+                        _ => Command::Cubic(n[0], n[1], n[2]),
+                    });
+                }
+            }
+        }
+        ensure_string(
+            !open || drawn,
+            count - 1,
+            "path ends with a move that draws nothing",
+        )?;
+        Ok(Self {
+            commands,
+            fill: raw.fill,
+            stroke,
+        })
+    }
+}
+fn ensure_string(ok: bool, index: usize, message: &str) -> std::result::Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("command {index}: {message}"))
+    }
+}
+impl PathShape {
+    fn build(&self, scale: f32, color: [f32; 4]) -> Result<PathData> {
+        #[cfg(test)]
+        BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let scaled: Vec<Command> = self
+            .commands
+            .iter()
+            .map(|command| {
+                let s = |p: [f32; 2]| [p[0] * scale, p[1] * scale];
+                match *command {
+                    Command::Move(a) => Command::Move(s(a)),
+                    Command::Line(a) => Command::Line(s(a)),
+                    Command::Quad(a, b) => Command::Quad(s(a), s(b)),
+                    Command::Cubic(a, b, c) => Command::Cubic(s(a), s(b), s(c)),
+                    Command::Close => Command::Close,
+                }
+            })
+            .collect();
+        PathData::new(
+            &scaled,
+            self.fill.then_some(Fill {
+                color,
+                rule: FillRule::NonZero,
+            }),
+            self.stroke.map(|width| Stroke {
+                color,
+                width: width * scale,
+                cap: LineCap::Round,
+                join: LineJoin::Round,
+            }),
+        )
+    }
+}
+
+impl PathShape {
+    fn key(&self) -> Vec<u32> {
+        let mut key = vec![
+            u32::from(self.fill),
+            u32::from(self.stroke.is_some()),
+            self.stroke.map_or(0, f32::to_bits),
+        ];
+        for command in &self.commands {
+            let (tag, points): (u32, Vec<[f32; 2]>) = match *command {
+                Command::Move(a) => (1, vec![a]),
+                Command::Line(a) => (2, vec![a]),
+                Command::Quad(a, b) => (3, vec![a, b]),
+                Command::Cubic(a, b, c) => (4, vec![a, b, c]),
+                Command::Close => (5, Vec::new()),
+            };
+            key.push(tag);
+            key.extend(points.iter().flatten().map(|v| v.to_bits()));
+        }
+        key
+    }
+}
+
+/// Largest vertex and index counts of a shape over every supported scale.
+type MeshStats = (usize, usize);
+
+/// Validation counts by exact shape. Channel validation and apply both parse the
+/// full scene with no shared state, so this keeps unchanged paths from being
+/// tessellated at every scale twice per patch. Counts only; LRU-bounded.
+type StatsTable = HashMap<Vec<u32>, (MeshStats, u64)>;
+static PATH_STATS: LazyLock<Mutex<StatsTable>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static STATS_TICK: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn mesh_stats(shape: &PathShape) -> Result<MeshStats> {
+    let key = shape.key();
+    let tick = STATS_TICK.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut table = PATH_STATS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Path stats poisoned"))?;
+        if let Some((stats, used)) = table.get_mut(&key) {
+            *used = tick;
+            return Ok(*stats);
+        }
+    }
+    let mut stats = (0, 0);
+    for scale in SCALES {
+        let path = shape
+            .build(scale as f32, [1.0; 4])
+            .map_err(|error| anyhow::anyhow!("at scale {scale}: {error:#}"))?;
+        stats = (
+            stats.0.max(path.vertices().len()),
+            stats.1.max(path.indices().len()),
+        );
+    }
+    let mut table = PATH_STATS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Path stats poisoned"))?;
+    if table.len() >= STATS_CACHE_ENTRIES
+        && let Some(oldest) = table
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+    {
+        table.remove(&oldest);
+    }
+    table.insert(key, (stats, tick));
+    Ok(stats)
+}
+
+#[cfg(test)]
+fn stats_entries() -> usize {
+    PATH_STATS.lock().map(|t| t.len()).unwrap_or_default()
+}
+
+/// Tessellation kept with its node; reused until the shape, scale or colour changes.
+type CachedPath = (PathShape, f32, [f32; 4], PathData);
+#[derive(Clone, Default)]
+struct PathCache(Arc<Mutex<Option<CachedPath>>>);
+impl PathCache {
+    fn get(&self, shape: &PathShape, scale: f32, color: [f32; 4]) -> Result<PathData> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Path cache poisoned"))?;
+        if let Some((cached, s, c, path)) = slot.as_ref()
+            && cached == shape
+            && *s == scale
+            && *c == color
+        {
+            return Ok(path.clone());
+        }
+        let path = shape.build(scale, color)?;
+        *slot = Some((shape.clone(), scale, color, path.clone()));
+        Ok(path)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Definition {
     key: String,
     kind: Kind,
     #[serde(default)]
     image: Option<ImageDefinition>,
+    #[serde(default)]
+    path: Option<PathShape>,
     #[serde(default)]
     parent: Option<String>,
     #[serde(default)]
@@ -140,12 +419,45 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
     let nodes: Vec<Definition> = values
         .iter()
         .cloned()
-        .map(serde_json::from_value)
-        .collect::<std::result::Result<_, _>>()?;
+        .map(|value| {
+            let path_key = (value.get("kind").and_then(Value::as_str) == Some("path")).then(|| {
+                value
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned()
+            });
+            serde_json::from_value(value).map_err(|error| match path_key {
+                Some(key) => anyhow::anyhow!("path node {key}: {error}"),
+                None => anyhow::Error::from(error),
+            })
+        })
+        .collect::<Result<_>>()?;
     let mut keys = HashMap::new();
+    let (mut path_commands, mut path_vertices, mut path_indices) = (0usize, 0usize, 0usize);
     let (mut rgba_bytes, mut png_bytes) = (0usize, 0usize);
     let mut unique_images = HashSet::new();
+    let mut rendered = 0usize;
     for (index, node) in nodes.iter().enumerate() {
+        // Interactive groups are flattened by scene(); a path emits Group, Clip and Path.
+        rendered += match node.kind {
+            Kind::Group => 0,
+            Kind::Path => PATH_SCENE_NODES,
+            _ => 1,
+        };
+        if rendered > MAX_SCENE_NODES {
+            let message = format!(
+                "scene exceeds {MAX_SCENE_NODES} rendered nodes (a path counts {PATH_SCENE_NODES})"
+            );
+            anyhow::bail!(
+                "{}",
+                if node.kind == Kind::Path {
+                    format!("path node {}: {message}", node.key)
+                } else {
+                    message
+                }
+            );
+        }
         if node.kind == Kind::Image {
             let keyed =
                 |error: anyhow::Error| anyhow::anyhow!("image node {}: {error:#}", node.key);
@@ -184,6 +496,48 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
             ensure!(
                 values[index].get("image").is_none(),
                 "Image field requires image kind"
+            );
+        }
+        if node.kind == Kind::Path {
+            let keyed = |message: String| anyhow::anyhow!("path node {}: {message}", node.key);
+            let shape = node
+                .path
+                .as_ref()
+                .ok_or_else(|| keyed("requires path data".into()))?;
+            ensure!(!node.input, "{}", keyed("cannot take input".into()));
+            ensure!(
+                node.bounds[2] > 0.0 && node.bounds[3] > 0.0,
+                "{}",
+                keyed("bounds must have positive size".into())
+            );
+            path_commands += shape.commands.len();
+            ensure!(
+                path_commands <= MAX_SCENE_PATH_COMMANDS,
+                "{}",
+                keyed(format!(
+                    "scene exceeds {MAX_SCENE_PATH_COMMANDS} path commands"
+                ))
+            );
+            ensure!(
+                valid_color(&node.color),
+                "{}",
+                keyed("invalid color".into())
+            );
+            let (vertices, indices) =
+                mesh_stats(shape).map_err(|error| keyed(format!("{error:#}")))?;
+            path_vertices += vertices;
+            path_indices += indices;
+            ensure!(
+                path_vertices <= MAX_PATH_VERTICES && path_indices <= MAX_PATH_INDICES,
+                "{}",
+                keyed(format!(
+                    "scene exceeds the path mesh budget ({path_vertices} vertices, {path_indices} indices at their worst supported scale; limits {MAX_PATH_VERTICES} and {MAX_PATH_INDICES})"
+                ))
+            );
+        } else {
+            ensure!(
+                values[index].get("path").is_none(),
+                "Path field requires path kind"
             );
         }
         ensure!(
@@ -270,6 +624,7 @@ pub fn validate_nodes(nodes: &[Value]) -> Result<()> {
 struct Retained {
     definition: Definition,
     image: Option<ImageAsset>,
+    mesh: PathCache,
     color: Prop<Rgba>,
     x: Prop<f64>,
     y: Prop<f64>,
@@ -280,6 +635,7 @@ impl Retained {
         Ok(Self {
             definition,
             image,
+            mesh: PathCache::default(),
             color: Prop::new(Rgba(color.map(f64::from)))?,
             x: Prop::new(f64::from(offset[0]))?,
             y: Prop::new(f64::from(offset[1]))?,
@@ -585,6 +941,23 @@ impl InteractiveScene {
                         color.map(|v| (v * 255.0).round() as u8),
                     ))),
                     Kind::Group => collect(scene, Some(&definition.key), offset, output)?,
+                    Kind::Path => {
+                        let shape = definition
+                            .path
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("Missing retained path"))?;
+                        let path = node.mesh.get(shape, s, color).map_err(|error| {
+                            anyhow::anyhow!("path node {}: {error:#}", definition.key)
+                        })?;
+                        // Group moves the cached mesh without re-tessellating; Clip confines strokes.
+                        output.push(Node::Group {
+                            offset: [x, y],
+                            children: vec![Node::Clip {
+                                bounds: Bounds::new(0.0, 0.0, width, height),
+                                children: vec![Node::Path(path)],
+                            }],
+                        });
+                    }
                     Kind::Image => {
                         let image = node
                             .image
@@ -714,6 +1087,466 @@ impl InteractiveScene {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rendered_node_budget_counts_paths_as_three_and_groups_as_zero() -> Result<()> {
+        let short = |i: usize| {
+            path_node(
+                &format!("p{i}"),
+                serde_json::json!({"commands":[["M",0,0],["L",9,9]],"stroke":{}}),
+            )
+        };
+        let rect =
+            |i: usize| serde_json::json!({"key":format!("r{i}"),"kind":"rect","bounds":[0,0,5,5]});
+        let group = |i: usize| serde_json::json!({"key":format!("g{i}"),"kind":"group"});
+        // 1365 paths + 1 rect is exactly 4096 rendered nodes.
+        let mut full: Vec<Value> = (0..1365).map(short).collect();
+        full.push(rect(0));
+        full.extend((0..100).map(group));
+        validate_nodes(&full)?;
+        let mut scene = InteractiveScene::new();
+        scene.apply(&full)?;
+        scene.scene()?;
+        let mut over = full.clone();
+        over.push(rect(1));
+        assert!(reason(&over).starts_with("scene exceeds 4096 rendered nodes"));
+        let mut over = full.clone();
+        over.push(short(1365));
+        let message = reason(&over);
+        assert!(
+            message.starts_with("path node p1365: scene exceeds 4096 rendered nodes"),
+            "{message}"
+        );
+        // 1366 paths pass the input-node and command limits yet exceed the scene.
+        let many: Vec<Value> = (0..1366).map(short).collect();
+        assert!(many.len() <= 4096 && 1366 * 2 <= MAX_SCENE_PATH_COMMANDS);
+        assert!(reason(&many).starts_with("path node p1365:"));
+        assert!(scene.apply(&many).is_err());
+        assert!(!scene.apply(&full)?, "the 4096-node scene was kept");
+        scene.scene()?;
+        // Mixed: 1000 paths + 1096 chrome nodes is also exactly 4096.
+        let mut mixed: Vec<Value> = (0..1000).map(short).collect();
+        mixed.extend((0..548).map(rect));
+        mixed.extend((0..548).map(|i| {
+            serde_json::json!({"key":format!("t{i}"),"kind":"text","bounds":[0,0,5,5],"text":"x"})
+        }));
+        validate_nodes(&mixed)?;
+        InteractiveScene::new().apply(&mixed)?;
+        mixed.push(rect(9999));
+        assert!(reason(&mixed).starts_with("scene exceeds 4096 rendered nodes"));
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_hierarchy_adds_no_scene_depth_to_paths() -> Result<()> {
+        let mut nodes = vec![serde_json::json!({"key":"g0","kind":"group"})];
+        for i in 1..64 {
+            nodes.push(serde_json::json!({"key":format!("g{i}"),"kind":"group","parent":format!("g{}", i - 1)}));
+        }
+        let mut leaf = path_node("leaf", unique_line(7100));
+        leaf["parent"] = serde_json::json!("g63");
+        nodes.push(leaf);
+        validate_nodes(&nodes)?;
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        scene.scene()?;
+        Ok(())
+    }
+
+    fn builds() -> u64 {
+        super::BUILDS.with(std::cell::Cell::get)
+    }
+    /// A path no other test uses, so the shared stats memo starts cold for it.
+    fn unique_line(seed: i32) -> Value {
+        serde_json::json!({"commands":[["M",0,seed],["L",100,50+seed]],"stroke":{"width":2}})
+    }
+    fn giant(i: usize) -> Value {
+        path_node(
+            &format!("g{i}"),
+            serde_json::json!({"commands":[["M",-1000000,-1000000],
+                ["C",1000000,-1000000,-1000000,1000000,1000000,1000000]],"stroke":{"width":16}}),
+        )
+    }
+
+    #[test]
+    fn aggregate_mesh_budget_is_enforced_before_apply_and_keeps_the_old_scene() -> Result<()> {
+        // Each widest curve is valid alone; 51 pass the
+        // command budget easily but exceed the scene's 1,048,576-vertex mesh budget.
+        let ok: Vec<Value> = (0..50).map(giant).collect();
+        validate_nodes(&ok)?;
+        let mut scene = InteractiveScene::new();
+        scene.apply(&ok)?;
+        scene.set_scale(8);
+        scene.scene()?;
+        let mut over = ok.clone();
+        over.push(giant(50));
+        let message = reason(&over);
+        assert!(
+            message.starts_with("path node g50:") && message.contains("path mesh budget"),
+            "{message}"
+        );
+        assert!(scene.apply(&over).is_err());
+        assert!(!scene.apply(&ok)?, "the previous 50 nodes were kept");
+        assert_eq!(scene.nodes.len(), 50);
+        scene.scene()?;
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_paths_are_not_retessellated_by_validation_apply_or_draw() -> Result<()> {
+        let scales = SCALES.count() as u64;
+        let mut nodes = vec![
+            serde_json::json!({"key":"bg","kind":"rect","bounds":[0,0,50,50]}),
+            path_node("a", unique_line(7001)),
+        ];
+        let start = builds();
+        validate_nodes(&nodes)?;
+        assert_eq!(builds() - start, scales, "first sight: one build per scale");
+        validate_nodes(&nodes)?;
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        assert_eq!(
+            builds() - start,
+            scales,
+            "revalidation and apply reuse the counts"
+        );
+        scene.scene()?;
+        scene.scene()?;
+        assert_eq!(builds() - start, scales + 1, "one draw mesh, then reused");
+
+        nodes[0]["color"] = serde_json::json!([0.3, 0.3, 0.3, 1]);
+        nodes[1]["bounds"] = serde_json::json!([5, 5, 60, 60]);
+        validate_nodes(&nodes)?;
+        scene.apply(&nodes)?;
+        scene.scene()?;
+        assert_eq!(
+            builds() - start,
+            scales + 1,
+            "unrelated and geometry-neutral patches"
+        );
+
+        nodes[1]["path"] = unique_line(7002);
+        validate_nodes(&nodes)?;
+        scene.apply(&nodes)?;
+        assert_eq!(
+            builds() - start,
+            2 * scales + 1,
+            "a changed shape is validated once"
+        );
+        scene.scene()?;
+        assert_eq!(builds() - start, 2 * scales + 2);
+        Ok(())
+    }
+
+    // Lyon emits more vertices for this curve at scale 5 than at scale 8.
+    fn nonmonotone() -> Value {
+        serde_json::json!({"commands":[["M",2.25,1.25],["L",1.25,2.25],["Q",1.375,0.625,0.625,1.875],
+            ["C",1.875,1.875,0.125,1.875,1.25,2.375],["L",0.25,0.0]],
+            "fill":false,"stroke":{"width":9.333977}})
+    }
+
+    #[test]
+    fn mesh_counts_take_the_maximum_over_every_supported_scale() -> Result<()> {
+        let shape: PathShape = serde_json::from_value(nonmonotone())?;
+        let count = |scale: u32| {
+            let path = shape.build(scale as f32, [1.0; 4]).expect("builds");
+            (path.vertices().len(), path.indices().len())
+        };
+        let top = count(*SCALES.end());
+        assert!(
+            SCALES.clone().any(|s| count(s).0 > top.0),
+            "fixture must be non-monotonic: {:?}",
+            SCALES.map(count).collect::<Vec<_>>()
+        );
+        let expected = SCALES.fold((0, 0), |m, s| (m.0.max(count(s).0), m.1.max(count(s).1)));
+        assert_eq!(mesh_stats(&shape)?, expected);
+        assert!(expected.0 > top.0 && expected.1 > top.1);
+        Ok(())
+    }
+
+    #[test]
+    fn set_scale_only_selects_integer_scales_in_the_validated_range() {
+        let mut scene = InteractiveScene::new();
+        for (asked, expected) in [
+            (0, 1.0),
+            (1, 1.0),
+            (5, 5.0),
+            (8, 8.0),
+            (9, 8.0),
+            (u32::MAX, 8.0),
+        ] {
+            scene.set_scale(asked);
+            assert_eq!(scene.scale(), expected, "asked {asked}");
+            assert!(SCALES.contains(&(scene.scale() as u32)));
+        }
+    }
+
+    #[test]
+    fn the_worst_scale_memo_is_bounded() -> Result<()> {
+        for seed in 0..(super::STATS_CACHE_ENTRIES as i32 + 64) {
+            validate_nodes(&[path_node("m", unique_line(10_000 + seed))])?;
+            assert!(super::stats_entries() <= super::STATS_CACHE_ENTRIES);
+        }
+        Ok(())
+    }
+
+    fn path_node(key: &str, path: Value) -> Value {
+        serde_json::json!({"key":key,"kind":"path","bounds":[10,20,200,100],
+            "color":[1,0.5,0,1],"path":path})
+    }
+    fn line() -> Value {
+        serde_json::json!({"commands":[["M",0,0],["L",100,50]],"stroke":{"width":2}})
+    }
+    fn reason(nodes: &[Value]) -> String {
+        format!("{:#}", validate_nodes(nodes).expect_err("must be refused"))
+    }
+    fn mesh(scene: &InteractiveScene, key: &str) -> crate::path::PathData {
+        let node = scene
+            .nodes
+            .iter()
+            .find(|n| n.definition.key == key)
+            .expect("node");
+        let shape = node.definition.path.as_ref().expect("path");
+        let color = node.color.value().0.map(|v| v as f32);
+        node.mesh.get(shape, scene.scale(), color).expect("mesh")
+    }
+
+    #[test]
+    fn malformed_paths_are_refused_naming_the_node() {
+        let c = |commands: Value| serde_json::json!({"commands":commands,"stroke":{}});
+        for (path, why) in [
+            (c(serde_json::json!([])), "needs 1..=64 commands"),
+            (c(serde_json::json!([["L", 1, 1]])), "begin with M"),
+            (c(serde_json::json!([["Z"]])), "Z needs a drawn subpath"),
+            (
+                c(serde_json::json!([["M", 0, 0], ["Z"]])),
+                "Z needs a drawn subpath",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["L", 1, 1], ["Z"], ["Z"]])),
+                "Z needs a drawn subpath",
+            ),
+            (
+                c(serde_json::json!([
+                    ["M", 0, 0],
+                    ["L", 1, 1],
+                    ["Z"],
+                    ["L", 2, 2]
+                ])),
+                "open subpath",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["M", 1, 1], ["L", 2, 2]])),
+                "empty subpath",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["L", 1, 1], ["M", 2, 2]])),
+                "draws nothing",
+            ),
+            (c(serde_json::json!([["M", 0]])), "needs 2 numbers, has 1"),
+            (
+                c(serde_json::json!([["M", 0, 0], ["L", 1, 1, 2]])),
+                "needs 2 numbers, has 3",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["Q", 1, 1, 2]])),
+                "needs 4 numbers",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["C", 1, 1, 2, 2, 3]])),
+                "needs 6 numbers",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["Z", 1]])),
+                "needs 0 numbers",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["X", 1, 1]])),
+                "unknown tag",
+            ),
+            (c(serde_json::json!([[1, 0, 0]])), "string tag"),
+            (c(serde_json::json!([[]])), "string tag"),
+            (
+                c(serde_json::json!([["M", "0", 0], ["L", 1, 1]])),
+                "finite numbers",
+            ),
+            (
+                c(serde_json::json!([["M", null, 0], ["L", 1, 1]])),
+                "finite numbers",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["L", 1000001, 1]])),
+                "within +/-1e6",
+            ),
+            (
+                c(serde_json::json!([["M", 0, 0], ["L", -1000001, 1]])),
+                "within +/-1e6",
+            ),
+            (
+                serde_json::json!({"commands":[["M",0,0],["L",1,1]]}),
+                "needs fill or stroke",
+            ),
+            (
+                serde_json::json!({"commands":[["M",0,0],["L",1,1]],"stroke":{"width":0.4}}),
+                "0.5..16",
+            ),
+            (
+                serde_json::json!({"commands":[["M",0,0],["L",1,1]],"stroke":{"width":16.5}}),
+                "0.5..16",
+            ),
+            (
+                serde_json::json!({"commands":[["M",0,0],["L",1,1]],"stroke":{"colour":1}}),
+                "unknown field",
+            ),
+            (
+                serde_json::json!({"commands":[["M",0,0],["L",1,1]],"stroke":{},"dash":[1]}),
+                "unknown field",
+            ),
+            (serde_json::json!({"fill":true}), "commands"),
+        ] {
+            let message = reason(&[path_node("edge-1", path)]);
+            assert!(
+                message.starts_with("path node edge-1:") && message.contains(why),
+                "{why}: {message}"
+            );
+        }
+        let mut node = path_node("e", line());
+        node["color"] = serde_json::json!([2, 0, 0, 1]);
+        let message = reason(&[node]);
+        assert!(
+            message.starts_with("path node e:") && message.contains("color"),
+            "{message}"
+        );
+        let mut node = path_node("e", line());
+        node["bounds"] = serde_json::json!([0, 0, 0, 10]);
+        assert!(reason(&[node]).starts_with("path node e: bounds"));
+        let mut node = path_node("e", line());
+        node["bounds"] = serde_json::json!([0, 0, 10, 1e9]);
+        assert!(reason(&[node]).contains("Invalid node geometry"));
+        let mut node = path_node("e", line());
+        node["input"] = serde_json::json!(true);
+        assert!(reason(&[node]).starts_with("path node e: cannot take input"));
+        let mut node = path_node("e", line());
+        node["image"] = serde_json::json!({"width":1,"height":1,"rgba":[0,0,0,0]});
+        assert!(reason(&[node]).contains("Image field requires image kind"));
+        let no_path = serde_json::json!({"key":"p","kind":"path","bounds":[0,0,5,5]});
+        assert!(reason(&[no_path]).starts_with("path node p: requires path data"));
+        let rect = serde_json::json!({"key":"r","kind":"rect","path":line()});
+        assert!(reason(&[rect]).contains("Path field requires path kind"));
+        let mut image = png_node("i", 1, 0);
+        image["path"] = line();
+        assert!(reason(&[image]).contains("Path field requires path kind"));
+    }
+
+    #[test]
+    fn command_and_scene_budgets_are_exact() -> Result<()> {
+        let long = |n: usize| {
+            let mut commands = vec![serde_json::json!(["M", 0, 0])];
+            commands.extend((1..n).map(|i| serde_json::json!(["L", i, i % 7])));
+            serde_json::json!({"commands":commands,"stroke":{"width":0.5}})
+        };
+        validate_nodes(&[path_node("a", long(64))])?;
+        let message = reason(&[path_node("a", long(65))]);
+        assert!(
+            message.starts_with("path node a:") && message.contains("has 65"),
+            "{message}"
+        );
+        let full: Vec<Value> = (0..64)
+            .map(|i| path_node(&format!("p{i}"), long(64)))
+            .collect();
+        validate_nodes(&full)?;
+        let mut over = full.clone();
+        over.push(path_node(
+            "p64",
+            serde_json::json!({"commands":[["M",0,0],["L",1,1]],"stroke":{}}),
+        ));
+        let message = reason(&over);
+        assert!(
+            message.starts_with("path node p64:") && message.contains("4096 path commands"),
+            "{message}"
+        );
+        for width in [0.5, 16.0] {
+            validate_nodes(&[path_node(
+                "w",
+                serde_json::json!({
+                "commands":[["M",-1000000,1000000],["L",1000000,-1000000]],"stroke":{"width":width}}),
+            )])?;
+        }
+        validate_nodes(&[path_node(
+            "c",
+            serde_json::json!({
+            "commands":[["M",0,0],["Q",5,0,5,5],["C",5,9,0,9,0,5],["Z"],["M",20,20],["L",30,30],["Z"]],
+            "fill":true,"stroke":{}}),
+        )])?;
+        // The widest legal curve tessellates at every scale.
+        validate_nodes(&[path_node(
+            "huge",
+            serde_json::json!({
+            "commands":[["M",-1000000,-1000000],["C",1000000,-1000000,-1000000,1000000,1000000,1000000]],
+            "stroke":{"width":16}}),
+        )])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_scene_leaves_the_previous_one_in_place() -> Result<()> {
+        let good = vec![path_node("a", line())];
+        let mut scene = InteractiveScene::new();
+        scene.apply(&good)?;
+        let before = mesh(&scene, "a");
+        let mut bad = good.clone();
+        bad.push(path_node(
+            "b",
+            serde_json::json!({"commands":[["L",1,1]],"stroke":{}}),
+        ));
+        assert!(scene.apply(&bad).is_err());
+        assert!(!scene.apply(&good)?, "previous nodes were kept");
+        assert!(mesh(&scene, "a").same_mesh(&before));
+        assert_eq!(scene.nodes.len(), 1);
+        scene.scene()?;
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_paths_keep_their_tessellation_across_patches_and_motion() -> Result<()> {
+        let mut nodes = vec![
+            serde_json::json!({"key":"bg","kind":"rect","bounds":[0,0,50,50]}),
+            path_node("a", line()),
+        ];
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        let first = mesh(&scene, "a");
+        assert!(
+            mesh(&scene, "a").same_mesh(&first),
+            "repeated draws reuse it"
+        );
+        nodes[0]["color"] = serde_json::json!([0.2, 0.2, 0.2, 1]);
+        scene.apply(&nodes)?;
+        assert!(mesh(&scene, "a").same_mesh(&first), "unrelated patch");
+        nodes[1]["bounds"] = serde_json::json!([40, 30, 200, 100]);
+        nodes[1]["offset"] = serde_json::json!([5, 5]);
+        scene.apply(&nodes)?;
+        assert!(
+            mesh(&scene, "a").same_mesh(&first),
+            "moving the node moves a group, not the mesh"
+        );
+        scene.set_scale(2);
+        let scaled = mesh(&scene, "a");
+        assert!(!scaled.same_mesh(&first), "scale changes the mesh");
+        assert!(mesh(&scene, "a").same_mesh(&scaled));
+        nodes[1]["color"] = serde_json::json!([0, 1, 0, 1]);
+        scene.apply(&nodes)?;
+        scene.advance(Seconds::new(1.0)?);
+        assert!(
+            !mesh(&scene, "a").same_mesh(&scaled),
+            "colour is baked into the mesh"
+        );
+        nodes[1]["path"] = serde_json::json!({"commands":[["M",0,0],["L",9,9]],"stroke":{}});
+        let before = mesh(&scene, "a");
+        scene.apply(&nodes)?;
+        assert!(!mesh(&scene, "a").same_mesh(&before), "changed commands");
+        Ok(())
+    }
+
     use crate::image_data::{base64_encode, decode_count};
 
     fn png_node(key: &str, side: u32, shade: u8) -> Value {

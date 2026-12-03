@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 const MAX_VERTICES: usize = 65536;
 const MAX_INDICES: usize = 393216;
-const LIMIT: f32 = 1_000_000.0;
+/// Logical coordinates reach 1e6 and are multiplied by the largest buffer scale (8).
+const LIMIT: f32 = 8_100_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -182,6 +183,10 @@ impl PathData {
     pub fn bounds(&self) -> Bounds {
         self.0.bounds
     }
+    #[cfg(test)]
+    pub(crate) fn same_mesh(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn vertices(&self) -> &[Vertex] {
         &self.0.vertices
     }
@@ -192,7 +197,7 @@ impl PathData {
 fn validate_point(p: [f32; 2]) -> Result<()> {
     ensure!(
         p.iter().all(|v| v.is_finite() && v.abs() <= LIMIT),
-        "Path coordinates exceed finite +/-1e6 range"
+        "Path coordinates exceed the finite range"
     );
     Ok(())
 }

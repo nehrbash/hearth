@@ -124,3 +124,80 @@ fn png_image_nodes_render_the_same_pixels_as_raw_rgba() -> Result<()> {
     );
     Ok(())
 }
+
+fn render(gpu: &Gpu, nodes: &[Value], scale: u32) -> Result<Vec<u8>> {
+    let mut scene = InteractiveScene::new();
+    scene.set_scale(scale);
+    scene.apply(nodes)?;
+    render::offscreen(gpu, &scene.scene()?, 400 * scale, 240 * scale)
+}
+
+#[test]
+fn path_nodes_draw_lines_and_arrowheads_clipped_to_their_bounds() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let orange = [1.0, 0.5, 0.0, 1.0];
+    let nodes = vec![
+        json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0.04,0.06,0.1,1]}),
+        json!({"key":"swatch","kind":"rect","bounds":[340,200,20,20],"color":orange}),
+        json!({"key":"edge","kind":"path","bounds":[20,20,300,120],"color":orange,
+            "path":{"commands":[["M",0,40],["L",180,40]],"stroke":{"width":4}}}),
+        json!({"key":"arrow","kind":"path","bounds":[20,20,300,120],"color":orange,
+            "path":{"commands":[["M",180,30],["L",200,40],["L",180,50],["Z"]],"fill":true}}),
+        json!({"key":"escape","kind":"path","bounds":[20,20,300,120],"color":orange,
+            "path":{"commands":[["M",0,100],["L",600,100]],"stroke":{"width":4}}}),
+        json!({"key":"hollow","kind":"path","bounds":[20,160,100,60],"color":orange,
+            "path":{"commands":[["M",10,10],["L",90,10],["L",90,50],["L",10,50],["Z"]],"stroke":{"width":2}}}),
+    ];
+    for scale in [1u32, 2] {
+        let pixels = render(&gpu, &nodes, scale)?;
+        let width = (400 * scale) as usize;
+        let at = |x: u32, y: u32| {
+            let i = (y as usize * scale as usize * width + x as usize * scale as usize) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let (background, filled) = (at(0, 0), at(350, 210));
+        assert_ne!(background, filled);
+        assert_eq!(at(120, 60), filled, "line body at scale {scale}");
+        assert_eq!(at(210, 60), filled, "arrowhead body at scale {scale}");
+        assert_eq!(at(217, 60), filled, "arrowhead near the tip");
+        assert_eq!(at(214, 53), background, "above the arrowhead's slope");
+        assert_eq!(at(214, 67), background, "below the arrowhead's slope");
+        assert_eq!(at(223, 60), background, "beyond the tip");
+        assert_eq!(at(214, 57), filled, "inside the arrowhead near its slope");
+        assert_eq!(at(120, 52), background, "above the line");
+        assert_eq!(at(120, 68), background, "below the line");
+        assert_eq!(at(100, 120), filled, "escape line inside its bounds");
+        assert_eq!(at(318, 120), filled, "escape line up to the right bound");
+        assert_eq!(at(322, 120), background, "clipped at the node bounds");
+        assert_eq!(at(60, 170), filled, "outline top edge");
+        assert_eq!(at(60, 190), background, "outline stays hollow");
+    }
+    Ok(())
+}
+
+#[test]
+fn path_fill_uses_the_node_colour_and_state_transitions_recolour_it() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let node = |color: [f32; 4]| {
+        vec![
+            json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0,0,0,1]}),
+            json!({"key":"box","kind":"path","bounds":[10,10,50,50],"color":color,
+                "path":{"commands":[["M",0,0],["L",50,0],["L",50,50],["L",0,50],["Z"]],"fill":true}}),
+            json!({"key":"rect","kind":"rect","bounds":[100,10,50,50],"color":color}),
+        ]
+    };
+    for color in [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.2, 0.7, 0.4, 1.0],
+        [0.0, 0.0, 1.0, 0.5],
+    ] {
+        let pixels = render(&gpu, &node(color), 1)?;
+        let at = |x: usize, y: usize| &pixels[(y * 400 + x) * 4..][..4];
+        assert_eq!(
+            at(30, 30),
+            at(130, 30),
+            "path matches a rect of colour {color:?}"
+        );
+    }
+    Ok(())
+}

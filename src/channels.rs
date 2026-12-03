@@ -30,6 +30,7 @@ const CAPABILITIES: &[&str] = &[
     "input",
     "presented",
     "subscribe",
+    "path",
 ];
 
 fn validate_required_capabilities(value: &Value) -> Result<()> {
