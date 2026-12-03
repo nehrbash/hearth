@@ -10,14 +10,14 @@
             stage-connection stage-session stage-ui stage-ui-set! stage-bridge-state stage-notice stage-notice-set!
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
-            stage-zone participant-label stage-driver-label stage-ports stage-kind-info
+            stage-zone stage-driver-label stage-ports stage-kind-info
             stage-driving stage-may-arrange? stage-acquiring? stage-control-pending? stage-driving-epoch stage-layout-optimistic stage-layout-optimistic-set!
             stage-draft stage-draft-set! stage-answer-draft stage-answer-draft-set! stage-focus stage-focus-set! stage-selection stage-selection-set!
             stage-pending-decision stage-pending-decision-set! stage-form-error stage-form-error-set!
             stage-look-report stage-image stage-capture-bad! stage-capture-bad stage-capture-renderer-reset! stage-graph stage-image-fetch! stage-images-supported? reply-error-text))
 
 (define stage-protocol "weft-stage/1")
-(define max-zones 64) (define max-routes 256) (define max-participants 128) (define max-decisions 128)
+(define max-zones 64) (define max-routes 256) (define max-participants 256) (define max-decisions 128)
 (define max-effects 256) (define max-effect-payload 196608)
 
 (define supported-kinds
@@ -236,8 +236,6 @@
        (find (lambda (z) (equal? (f z "id") id)) (vector->list (f (stage-snapshot st) "zones")))))
 (define (stage-ports zone direction)
   (filter (lambda (p) (equal? (f p "direction") direction)) (vector->list (f zone "ports"))))
-(define (participant-label p)
-  (string-append (f p "id") (if (and (eq? #f (f p "verified")) (not (equal? (f p "kind") "owner"))) " (unverified)" "")))
 (define (stage-driver-label st)
   (let* ((c (and (stage-snapshot st) (f (stage-snapshot st) "control"))))
     (cond ((not c) "no stage")

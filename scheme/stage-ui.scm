@@ -658,7 +658,7 @@
                                   ((equal? presence "unknown") amber) (else muted))))
                 (rect! (+ x 12) (+ y 72 (* i 24)) 10 10 color 0)
                 (text! (+ x 30) (+ y 68 (* i 24)) (- w status-width 48)
-                       (participant-label p) 13 (if retired? muted ink) 1)
+                       (f p "id") 13 (if retired? muted ink) 1)
                 (text! (- (+ x w) status-width 12) (+ y 68 (* i 24)) status-width
                        (string-append (if retired? "retired · " "") presence) 13 (if (equal? presence "working") ink color) 1)))
             (slice ps start n) (iota n))))
