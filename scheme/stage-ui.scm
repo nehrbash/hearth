@@ -618,7 +618,9 @@
     new))
 
 (define (stage-handle-bridge! st reply)
-  (stage-reply! st reply))
+  (let ((result (stage-reply! st reply)))
+    (when (eq? result 'snapshot) (reset-reported!))
+    result))
 
 (define* (stage-inspection st client actual-nodes #:optional screenshot)
   (let* ((report (stage-look-report st #f (vector->list (ui-nodes* client)) actual-nodes last-presented current-summaries))
