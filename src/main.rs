@@ -95,7 +95,7 @@ fn main() -> Result<()> {
         raw.next();
         let name = raw
             .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet")?;
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|clipboard|emoji")?;
         anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
         return hearth::desktop_panel::run(&name);
     }
@@ -252,7 +252,7 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION].\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION].\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }

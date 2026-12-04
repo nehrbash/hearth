@@ -3,6 +3,8 @@
   #:use-module (launcher-ui)
   #:use-module (desktop-services)
   #:use-module (cheatsheet-ui)
+  #:use-module (reminders-ui)
+  #:use-module (session-ui)
   #:use-module (controls)
   #:use-module (worker-io)
   #:use-module (theme)
@@ -30,6 +32,11 @@
   ((desktop-service-data adapter) (desktop-service-model adapter)))
 (define (request-cheatsheet-inventory! send!)
   (send! "desktop" '((request_id . "cheatsheet-inventory") (type . "list_keybinds"))))
+(define (panel-closed? name model)
+  (cond ((equal? name "cheatsheet") (cheatsheet-closed? model))
+        ((equal? name "reminders") (reminders-closed? model))
+        ((equal? name "session") (session-closed? model))
+        (else #f)))
 (define (node-set node key value)
   (let ((name (string->symbol key)))
     (acons name value (filter (lambda (entry) (not (eq? (car entry) name))) node))))
@@ -476,8 +483,7 @@
           (when (safe-callback
                  (lambda () ((desktop-service-tick! adapter) (desktop-service-model adapter) (now-ms))))
             (set! dirty? #t))
-          (when (and (equal? name "cheatsheet")
-                     (cheatsheet-closed? (desktop-service-model adapter)))
+          (when (panel-closed? name (desktop-service-model adapter))
             (throw 'panel-closed 0))
           (catch #t
             (lambda ()
@@ -554,7 +560,8 @@
           ((member name '("apps" "windows" "clipboard" "emoji"))
            (run-launcher socket name bin-directory (lambda () stopped?)))
           ((member name '("audio" "bluetooth" "notifications" "tray" "media"
-                          "network" "display" "capture" "dashboard" "cheatsheet"))
+                          "network" "display" "capture" "dashboard" "cheatsheet"
+                          "reminders" "session"))
            (run-service socket name bin-directory (lambda () stopped?)))
           (else (error "Unknown desktop panel" name))))
       (lambda (key . arguments)

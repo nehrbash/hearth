@@ -40,7 +40,7 @@ own acceptance work.
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks and wallpaper selection |
 | Lock | PAM attempt service | Compositor session-lock protocol, secure lifecycle and independent security review |
 | Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation | Native capture/clipboard action checks, share picker and recording |
-| Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet | Reminders and session actions |
+| Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet; reminders panel over the Emacs task observer; session panel with confirmed logout, suspend, reboot and power off | |
 
 Implementation is grouped into input/responsiveness, reusable controls,
 desktop panels, bar/popups, and session services. Integrate each group before
@@ -54,10 +54,18 @@ identity remain part of their integration gate.
 
 The keybind cheatsheet reads `$XDG_STATE_HOME/burl/keybinds.json`, which the
 compositor configuration generates, since Lua callbacks do not retain
-descriptions in `hyprctl binds`. It never executes a binding. Reminders and
-session actions remain. Task actions
-must go through the existing Emacs task API; rendering never advances a task
-phase or changes its preferences.
+descriptions in `hyprctl binds`. It never executes a binding.
+
+The reminders panel renders the Emacs task observer (`hearth-tasks --observe`)
+and offers four actions, each a fixed `emacsclient -e` call into the Emacs task
+API: toggle clock-in reminders, toggle Pomodoro on clock-in, end break and clock
+out. Rendering never advances a task phase or changes its preferences.
+
+The session panel offers lock, logout, suspend, reboot and power off through
+`hearth-desktop`, which maps each action name to a fixed command: `loginctl
+lock-session`, `hyprctl dispatch exit`, and `loginctl suspend`, `reboot` and
+`poweroff` through elogind. Everything except lock requires
+an explicit Confirm step; Escape or Cancel abandons it.
 
 Display settings follow the [configuration ownership contract](display-settings.md).
 

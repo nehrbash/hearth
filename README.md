@@ -254,6 +254,9 @@ widgets; two PNGs verify a signal-driven update without manual invalidation.
 
 ## Workspace conversations
 
+The shared stage controller and its overlay are described in
+[docs/stage.md](docs/stage.md) and [docs/stage-overlay.md](docs/stage-overlay.md).
+
 Click an agent in the stage's participant list to open its existing conversation
 in an independent native window. History, tool activity, drafts and permission
 requests stay private. A busy conversation controlled elsewhere is read-only;
@@ -281,8 +284,10 @@ acknowledges a public frame.
 `hearth panel apps` opens application search; `hearth panel windows` opens the
 window switcher. Type to filter, use the arrow keys to select, and press Enter
 to open the selection. The same panel host provides `audio`, `bluetooth`,
-`media`, `tray`, `notifications`, `network`, `display`, `capture`, `dashboard`
-and `cheatsheet` views. `hearth panel clipboard` filters clipboard history locally; `hearth panel
+`media`, `tray`, `notifications`, `network`, `display`, `capture`, `dashboard`,
+`cheatsheet`, `reminders` and `session` views. `reminders` acts through
+`emacsclient`; `session` asks for confirmation before logout, suspend, reboot or
+power off. `hearth panel clipboard` filters clipboard history locally; `hearth panel
 emoji` searches the bundled catalog. Enter copies the selected entry. Clipboard
 deletion and clearing require confirmation.
 Escape closes the panel. Invoking another panel command while one is open dismisses it.

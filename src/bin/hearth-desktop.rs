@@ -10,12 +10,38 @@ use std::{
     io::{self, BufRead, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
+    process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
 
 const MAX_KEYBINDS_FILE: usize = 512 * 1024;
 const MAX_KEYBINDS_ENTRIES: usize = 1024;
+const TASK_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+// Same commands as Burl's session config defaults; suspend has no Burl command.
+// elogind provides power actions on Guix; there is no systemctl or logout executable.
+const SESSION_ACTIONS: &[(&str, &[&str])] = &[
+    ("lock", &["loginctl", "lock-session"]),
+    ("logout", &["hyprctl", "dispatch", "exit"]),
+    ("suspend", &["loginctl", "suspend"]),
+    ("reboot", &["loginctl", "reboot"]),
+    ("poweroff", &["loginctl", "poweroff"]),
+];
+
+// Emacs task API entry points; the panel only names one, never sends Lisp.
+const TASK_ACTIONS: &[(&str, &str)] = &[
+    (
+        "toggle-clock-in-reminders",
+        "(sn-tasks/toggle-clock-in-reminders)",
+    ),
+    (
+        "toggle-pomodoro-on-clock-in",
+        "(sn-tasks/toggle-pomodoro-on-clock-in)",
+    ),
+    ("end-break", "(sn-tasks/end-break)"),
+    ("clock-out", "(sn-tasks/clock-out)"),
+];
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -48,6 +74,14 @@ enum Request {
     },
     ListKeybinds {
         request_id: String,
+    },
+    SessionAction {
+        request_id: String,
+        action: String,
+    },
+    TaskAction {
+        request_id: String,
+        action: String,
     },
     FocusWindow {
         request_id: String,
@@ -235,6 +269,8 @@ fn handle(request: Request, catalog: &AppCatalog) -> Result<Value> {
         }
         Request::ListWindows { .. } => Ok(serde_json::to_value(desktop_apps::windows()?)?),
         Request::ListKeybinds { .. } => read_keybinds(),
+        Request::SessionAction { action, .. } => run_session_action(&action),
+        Request::TaskAction { action, .. } => run_task_action(&action),
         Request::FocusWindow {
             instance,
             address,
@@ -256,6 +292,8 @@ fn request_id(request: &Request) -> String {
         | Request::LaunchApp { request_id, .. }
         | Request::ListWindows { request_id }
         | Request::ListKeybinds { request_id }
+        | Request::SessionAction { request_id, .. }
+        | Request::TaskAction { request_id, .. }
         | Request::FocusWindow { request_id, .. } => request_id,
     };
     if !value.is_empty()
@@ -267,6 +305,52 @@ fn request_id(request: &Request) -> String {
         value.clone()
     } else {
         String::new()
+    }
+}
+
+fn run_session_action(action: &str) -> Result<Value> {
+    let (_, argv) = SESSION_ACTIONS
+        .iter()
+        .find(|(name, _)| *name == action)
+        .context("Unknown session action")?;
+    let mut child = Command::new(argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Cannot run {}", argv[0]))?;
+    // Power commands may outlive the panel; reap without blocking the request loop.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(serde_json::json!({"action": action}))
+}
+
+fn run_task_action(action: &str) -> Result<Value> {
+    let (_, expression) = TASK_ACTIONS
+        .iter()
+        .find(|(name, _)| *name == action)
+        .context("Unknown task action")?;
+    let mut child = Command::new("emacsclient")
+        .args(["--timeout=5", "-e", expression])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Cannot run emacsclient")?;
+    let deadline = std::time::Instant::now() + TASK_ACTION_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "Emacs rejected the task action");
+            return Ok(serde_json::json!({"action": action}));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Emacs did not confirm; check the state");
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
