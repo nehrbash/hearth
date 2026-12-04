@@ -1,0 +1,93 @@
+# Stage controller
+
+`scheme/stage-ui.scm` renders Weft's shared stage on v2 channel `stage` and relays owner input to the host. `scheme/stage.scm` holds validation, state and the request queue. The controller reflects the host's snapshot; Weft owns zones, kinds, leases, routes, layout and questions. The native surface is described in [stage-overlay.md](stage-overlay.md).
+
+```
+guile -L scheme scheme/stage-ui.scm SOCKET [--inspect HEARTH_BIN] [--text-layout HEARTH_BIN] [--bridge ARGV...]
+```
+
+`--inspect` and `--text-layout` require `--bridge`.
+
+`ARGV` is the verbatim bridge command, for example `weft stage-bridge` or `weft stage-connect HOST`; no shell is involved. `HEARTH_BIN stage inspect --inline` supplies screenshots and zone crops.
+
+## Bridge protocol
+
+JSON lines over the child's stdio: `{id,method,params}` answered by exactly one `{id,ok,result|error:{code,message}}`. One request is in flight at a time; user actions queue ahead of the 100 ms `snapshot` poll.
+
+| Method | Params from the controller |
+| --- | --- |
+| `hello` | `{protocol,renderable,viewport}` |
+| `snapshot` | `{generation,revision}`; reply is a snapshot or `{unchanged:true}` |
+| `act` | `{zone,revision,port,value}` |
+| `layout` | `{epoch,layout:[{zone,x,y,width,height}]}` (whole list) |
+| `route` | `{epoch,op:add\|remove,route,from?,to?}`; add id is `FZONE:FPORT:TZONE:TPORT` |
+| `control` | `{op:take\|release\|lock\|unlock}` |
+| `answer` | `{id,answer}`; owner channel only |
+| `decide` | `{generation:SNAPSHOT.workspace,id,expected:"(TYPE PAYLOAD)",decision:approve\|reject}`; owner channel only |
+| `image` | `{zone,sha256}`; fetches an image zone's bytes, only if the bridge offers it |
+| `renderer-report` | per zone: `{generation,zone,revision,state,status,summary,errors,inspection?}` |
+
+Mutating methods also carry the snapshot `generation`. Authority comes from the bridge channel (`hello` result `channel:"owner"`), never from a field the widget sends. A viewer connection gets no control, layout, route or answer buttons.
+
+## Recovery
+
+- `baseline-required`, `stale-generation`, `stale-zone` or `stale-revision` (on any method but `hello`) clears the baseline: queued work is dropped, a fresh `snapshot` is requested, and nothing is replayed. `stale-image` only triggers a fresh `snapshot`.
+- Bridge EOF drops pending requests, respawns after one second, and sends `hello` then `snapshot` before any mutation is allowed.
+- A snapshot of the same generation must have a higher revision; a new generation resets selection and UI state and keeps drafts only for zone ids that still exist.
+
+## Reports
+
+Sent per zone after a scene change, presented receipt, visibility change or reconnect, only when the zone's `(revision,state,status,summary,errors)` changed.
+
+- `state`: `presented` (renderer confirmed this scene is on screen), `offscreen` (renderer holds it but it is hidden or unconfirmed), `unavailable` (no renderer connection).
+- `status`: `error` when the zone failed to render, is fully covered, the renderer lacks an expected node, or the inspection has a stage-wide error (no baseline, no nodes).
+- `inspection` is an offscreen render of the retained scene with its native `source` label, never a compositor capture. Image and graph zones attach a crop of their own acknowledged pixels (at most four crops per round, least recently served first); other zones attach the whole-stage PNG once. Neither is attached for `unavailable`.
+
+## Zone kinds drawn
+
+| Kind | Drawing | Ports used |
+| --- | --- | --- |
+| `text` | wrapped string | |
+| `metric` | large number or string | |
+| `stats` | all labelled values, 4 per row, paged | |
+| `table` | header and rows; row click selects | `selection` out |
+| `form` | text, number, integer, choice, boolean fields; Return submits | `submit` out |
+| `controls` | all buttons, paged | `press` out |
+| `log`, `code` | last lines | |
+| `diff` | `+`/`-` coloured lines | |
+| `transcript`, `timeline` | speaker rows, dated rows | |
+| `job` | title, state, progress bar | |
+| `chart` | 12 bars per page, paged; negative values draw below a zero baseline in the danger colour | |
+| `inspector`, `wiring` | key/value rows | |
+| `image` | PNG (at most 94208 bytes, 1024 px per side) fetched by sha256 through `image`, alt text drawn beneath | |
+| `graph` | layered drawing of native paths, or a paged adjacency list when it does not fit or the renderer lacks `path` | node selection |
+
+Registered but unsupported, drawn as a labelled placard: `map`, `audio`, `video`, `pdf`, `terminal`, `canvas`, `shader`, `patcher`, `page`.
+
+Every zone has a **Details** button that opens its full `data`, `inputs` and `outputs` in a paged modal.
+
+A form field type other than number, integer, choice or boolean/checkbox is drawn and submitted as a plain text field.
+
+## Effects and decisions
+
+A pending `effects` entry appears under "Waiting for you". The owner opens it to see the type and the full printed payload; approve and reject send `decide` with `expected` built from exactly the displayed type and payload. A payload too long to show in full can only be rejected. A refused decision shows the host's reason and fetches a fresh snapshot; it is never retried.
+
+Approval is review-gated: the modal shows total lines and bytes, and "Approve exactly this" appears only after the last page has been shown. Reject and Close are always available.
+
+## Input
+
+Node keys are per-scene counters; actions resolve through a table rebuilt with each scene. Text entry uses renderer `text` and `keypress` events on the focused field; `Escape` and `Tab` are handled by the renderer. While a modal is open, nothing behind it is focusable. Zone moves use explicit `< > ^ v - +` buttons on the owner view. Questions open only when the owner selects one under "Waiting for you".
+
+Tables, form fields, choice lists, decision lists and effect payloads page through one pager keyed by string (`effect:ID`, `detail:ID`, zone ids). Page position is per key and survives re-renders.
+
+A refused command keeps drafts and the open modal and shows the refusal until the next command is sent. A new generation keeps drafts only for zone ids that still exist.
+
+Colours are authored in sRGB and converted to the renderer's linear space when a node is emitted. Hover raises RGB and keeps alpha, and the scrim has no hover state.
+
+## Routed inputs
+
+`zone.inputs` wins over `zone.data` for display: `inputs.value` for text and metric, `inputs.rows` for table. Form `inputs.values` are the effective field values for render, edit and submit; they are never auto-submitted, and a local draft overrides them.
+
+## Tests
+
+`guile -L scheme tests/stage.scm` runs the pure tests against `fixtures/stage-domain-snapshot.json`, a snapshot captured from the Weft domain; graph tests use `fixtures/stage-graph-snapshot.json`.
