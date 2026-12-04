@@ -237,16 +237,20 @@ fn sigterm_reaps_a_blocked_region_selector_and_resumes_private_panel() -> Result
     fs::create_dir_all(&runtime)?;
     let pid_file = temp.path().join("selector.pid");
     let sleep = find_executable("sleep")?;
+    let shell = find_executable("sh")?;
     let selector = bin.join("slurp");
     fs::write(
         &selector,
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$SELECTOR_PID_FILE\"\nexec \"$SELECTOR_SLEEP\" 60\n",
+        format!(
+            "#!{}\nprintf '%s\\n' \"$$\" > \"$SELECTOR_PID_FILE\"\nexec \"$SELECTOR_SLEEP\" 60\n",
+            shell.display()
+        ),
     )?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&selector, fs::Permissions::from_mode(0o700))?;
     for command in ["grim", "wl-copy"] {
         let fake = bin.join(command);
-        fs::write(&fake, "#!/bin/sh\nexit 1\n")?;
+        fs::write(&fake, format!("#!{}\nexit 1\n", shell.display()))?;
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
     }
     let mut fake_selector = FakeSelector::default();

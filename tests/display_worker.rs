@@ -89,9 +89,16 @@ impl Fixture {
         fs::write(&monitor_config, ORIGINAL_CONFIG)?;
         let command_log = temp.path().join("hyprctl.log");
         let hyprctl = bin.join("hyprctl");
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join("sh"))
+            .find(|path| path.is_file())
+            .context("Could not find sh on the test PATH")?;
         fs::write(
             &hyprctl,
-            r##"#!/bin/sh
+            format!(
+                "#!{}\n{}",
+                shell.display(),
+                r##"
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 if [ "$1" = "instances" ]; then
   printf '%s\n' '[{"instance":"test_instance","wl_socket":"wayland-test"}]'
@@ -113,7 +120,8 @@ case "$1" in
   reload|eval) : ;;
   *) exit 2 ;;
 esac
-"##,
+"##
+            ),
         )?;
         fs::set_permissions(&hyprctl, fs::Permissions::from_mode(0o700))?;
         Ok(Self {
