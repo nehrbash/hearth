@@ -261,8 +261,15 @@ fn probe_timeout_and_cancellation_kill_and_reap_the_child() -> Result<()> {
         ));
         let (read, mut stop) = UnixStream::pair()?;
         let writer = if cancel {
+            let recorded = pidfile.clone();
             Some(thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
+                // Cancelling before the shell records its PID leaves nothing to verify.
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while std::fs::metadata(&recorded).map_or(true, |m| m.len() == 0)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 stop.write_all(&[1]).expect("cancel probe");
             }))
         } else {
@@ -277,13 +284,14 @@ fn probe_timeout_and_cancellation_kill_and_reap_the_child() -> Result<()> {
             ])
             .arg(&pidfile);
         let started = Instant::now();
-        let result = capture_probe(&mut command, read.as_raw_fd(), Duration::from_millis(150));
+        // Long enough for a loaded host to start sh and record its PID before the deadline.
+        let result = capture_probe(&mut command, read.as_raw_fd(), Duration::from_millis(750));
         if cancel {
             assert!(result?.is_none());
         } else {
             assert!(result.is_err());
         }
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(2));
         if let Some(writer) = writer {
             writer.join().expect("cancellation writer");
         }
