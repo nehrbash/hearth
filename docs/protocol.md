@@ -80,6 +80,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `input` | Enable hit testing, default false |
+| `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |
 | `state` | Producer-selected state name, default `""` |
@@ -87,7 +88,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `transition_ms` | Default transition duration, 150 ms |
 | `transitions` | Optional per-property durations: `color` and `offset` |
 
-Rust applies base properties, then the selected state, then local `hover` and
+Rust applies base properties, then the selected state, then `focus`, local `hover` and
 `pressed` overrides. Transitions use Rust's frame clock and continue while the
 Scheme process is blocked. Zero duration applies immediately. Input follows the
 animated hierarchy and painter order. Arbitrary WGSL, Image, Layer and Clip nodes
@@ -96,6 +97,10 @@ are native APIs, not v2 interactive node kinds.
 On keyboard-enabled surfaces, a newly introduced `autofocus` node receives
 focus only when no valid focus remains. Ordinary patches preserve the user's
 pointer and Tab selection. Keep editor keys stable while their content changes.
+The native `focus` style reaches decorative descendants of the focused node,
+stopping at nested input controls. Shared buttons use this for keyboard feedback
+without a producer round trip. Button handlers must reject repeated or modified
+activation keys; generic inputs retain typed spaces.
 
 ## Input and presentation
 
@@ -224,6 +229,11 @@ display synchronization callback and returns `{"ok":true,"token":"…"}`.
 the first frame. A later show, hide or suspension invalidates the token.
 Suspension preserves the controller; hide retains its normal dismissal behavior.
 Desktop workers receive the socket path in `HEARTH_PANEL_CONTROL`.
+
+Ordinary windows exit when hidden unless started with `--window-retain`.
+A retained window reports `viewport` with `visible: false` and keeps its
+producer connection and scene. The controller owns attachment lifetime;
+`show` remaps the same renderer and reports presentation before returning.
 
 ## Legacy v1
 

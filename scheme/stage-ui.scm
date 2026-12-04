@@ -11,6 +11,7 @@
   #:use-module (ice-9 match)
   #:use-module (ice-9 regex)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-11)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 popen)
@@ -19,7 +20,8 @@
   #:use-module (ice-9 threads)
   #:use-module (rnrs bytevectors)
   #:export (stage-scene stage-input! stage-patch-for stage-render! stage-handle-bridge!
-            stage-handle-renderer! run-stage-ui stage-channel stage-client-hello))
+            stage-handle-renderer! run-stage-ui stage-channel stage-client-hello
+            conversation-window-scene conversation-window-data stage-key-input! stage-scroll-input!))
 
 (define stage-channel "stage")
 (define node-budget 3600)
@@ -653,18 +655,284 @@
         ((not (eq? 'ready (stage-bridge-state st))) "unknown")
         ((string? (f p "presence")) (f p "presence"))
         (else "unknown")))
+(define (known-conversation-session st id origin)
+  (let ((target
+         (find (lambda (c) (equal? (conversation-target c) (list id origin)))
+               (conversations-all (stage-conversations st)))))
+    (let ((session (and target (f (conversation-snapshot target) "session"))))
+      (and (string? session) (not (string-null? session)) session))))
+
+(define max-chat-windows 4)
+(define-record-type <chat-window>
+  (make-chat-window pid key port wire started control state show-port show-wire show-sent show-start)
+  chat-window?
+  (pid chat-window-pid)
+  (key chat-window-key)
+  (port chat-window-port)
+  (wire chat-window-wire)
+  (started chat-window-started)
+  (control chat-window-control set-chat-window-control!)
+  (state chat-window-state set-chat-window-state!)
+  (show-port chat-window-show-port set-chat-window-show-port!)
+  (show-wire chat-window-show-wire set-chat-window-show-wire!)
+  (show-sent chat-window-show-sent? set-chat-window-show-sent!)
+  (show-start chat-window-show-start set-chat-window-show-start!))
+
+(define (chat-windows st) (stage-chat-windows st))
+(define (set-chat-windows! st entries) (stage-chat-windows-set! st entries))
+(define (chat-reapers st) (stage-chat-reapers st))
+(define (set-chat-reapers! st entries) (stage-chat-reapers-set! st entries))
+(define (chat-clock) (/ (get-internal-real-time) internal-time-units-per-second))
+(define (reap-chat-windows! st)
+  (set-chat-reapers!
+    st
+    (filter
+      (lambda (entry)
+        (let ((pid (car entry)))
+          (and (zero? (car (catch 'system-error
+                            (lambda () (waitpid pid WNOHANG))
+                            (lambda _ (cons pid 1)))))
+               (begin
+                 (when (>= (- (chat-clock) (cdr entry)) 2)
+                   (catch 'system-error (lambda () (kill pid SIGKILL)) (lambda _ #f)))
+                 #t))))
+      (chat-reapers st))))
+
+(define (chat-control-path? path)
+  (let ((runtime (getenv "XDG_RUNTIME_DIR")))
+    (and runtime (string-prefix? "/" runtime)
+         (string? path) (< (bytevector-length (string->utf8 path)) 108)
+         (let* ((base (string-append runtime "/hearth/conversations/"))
+                (suffix (and (string-prefix? base path)
+                             (substring path (string-length base))))
+                (parts (and suffix (string-split suffix #\/))))
+           (and parts (= (length parts) 2) (equal? (cadr parts) "ctl.sock")
+                (not (member (car parts) '("" "." "..")))
+                (not (string-any (lambda (char)
+                                   (let ((n (char->integer char)))
+                                     (or (< n 32) (<= 127 n 159)))) path))
+                (catch 'system-error
+                  (lambda () (and (equal? path (canonicalize-path path))
+                                  (eq? 'socket (stat:type (lstat path)))
+                                  (= (geteuid) (stat:uid (lstat path)))))
+                  (lambda _ #f)))))))
+
+(define (chat-window-flags message)
+  (map (lambda (key)
+         (let ((entry (or (assoc key message) (assq (string->symbol key) message))))
+           (unless (and entry (boolean? (cdr entry))) (error "Invalid chat window state"))
+           (cons key (cdr entry))))
+       '("busy" "draft" "attention" "visible")))
+
+(define (close-chat-show! entry)
+  (when (chat-window-show-port entry)
+    (close-port (chat-window-show-port entry)))
+  (set-chat-window-show-port! entry #f)
+  (set-chat-window-show-wire! entry #f)
+  (set-chat-window-show-sent! entry #f))
+
+(define (show-chat-window! st entry)
+  (unless (chat-window-show-port entry)
+    (let ((port (socket AF_UNIX SOCK_STREAM 0)))
+      (catch #t
+        (lambda ()
+          (fcntl port F_SETFD FD_CLOEXEC)
+          (set-chat-window-show-wire! entry (ui-reader port))
+          (catch 'system-error
+            (lambda () (connect port AF_UNIX (chat-window-control entry)))
+            (lambda (key . args)
+              (unless (memv (system-error-errno (cons key args)) (list EINPROGRESS EAGAIN))
+                (apply throw key args))))
+          (set-chat-window-show-port! entry port)
+          (set-chat-window-show-start! entry (chat-clock)))
+        (lambda _
+          (close-port port)
+          (set-chat-window-show-wire! entry #f)
+          (stage-notice-set! st "Chat is retained, but its window could not be shown"))))))
+
+(define (poll-chat-show! st entry)
+  (and (chat-window-show-port entry)
+       (catch #t
+         (lambda ()
+           (let ((port (chat-window-show-port entry)))
+             (when (> (- (chat-clock) (chat-window-show-start entry)) 2)
+               (error "Chat window show timed out"))
+             (when (and (not (chat-window-show-sent? entry))
+                        (pair? (cadr (select '() (list port) '() 0))))
+               (unless (zero? (getsockopt port SOL_SOCKET SO_ERROR))
+                 (error "Chat window connection failed"))
+               (ui-write-json! port '((command . "show")))
+               (set-chat-window-show-sent! entry #t))
+             (let ((reply (and (chat-window-show-sent? entry)
+                               (ui-read-json (chat-window-show-wire entry) 0))))
+               (and reply
+                    (begin
+                      (unless (eq? #t (f reply "ok")) (error "Chat window show failed"))
+                      (close-chat-show! entry)
+                      #t)))))
+         (lambda _
+           (close-chat-show! entry)
+           (stage-notice-set! st "Chat is retained, but its window could not be shown")
+           #t))))
+
+(define (close-chat-window-ports! entry)
+  (close-chat-show! entry)
+  (unless (port-closed? (chat-window-port entry)) (close-port (chat-window-port entry))))
+
+(define (chat-window-exited? entry)
+  (catch 'system-error
+    (lambda () (not (zero? (car (waitpid (chat-window-pid entry) WNOHANG)))))
+    (lambda (key . args)
+      (let ((errno (system-error-errno (cons key args))))
+        (cond ((= errno ECHILD) #t)
+              ((= errno EINTR) #f)
+              (else (apply throw key args)))))))
+
+(define (retire-chat-window! st entry)
+  (close-chat-window-ports! entry)
+  (let ((pid (chat-window-pid entry)))
+    (catch 'system-error (lambda () (kill pid SIGTERM)) (lambda _ #f))
+    (set-chat-reapers! st (cons (cons pid (chat-clock)) (chat-reapers st)))))
+
+(define (conversation-window-argv id origin session)
+  (define (identity? value limit)
+    (and (string? value) (<= 1 (bytevector-length (string->utf8 value)) limit)
+         (not (string-any (lambda (char)
+                            (let ((n (char->integer char)))
+                              (or (< n 32) (<= 127 n 159)))) value))))
+  (and (identity? id 128) (identity? origin 128)
+       (or (not session) (identity? session 256))
+       (append (list "conversation-window" id origin)
+               (if session (list session) '()))))
+
+(define (spawn-conversation-window! argv)
+  (let ((ports (socketpair AF_UNIX SOCK_STREAM 0)))
+    (catch #t
+      (lambda ()
+        (for-each (lambda (port) (fcntl port F_SETFD FD_CLOEXEC)) (list (car ports) (cdr ports)))
+        (let ((pid (spawn "hearth" (cons "hearth" argv)
+                     #:output (cdr ports)
+                     #:environment
+                     (cons "HEARTH_CONVERSATION_READY_FD=1"
+                           (filter (lambda (entry)
+                                     (not (string-prefix? "HEARTH_CONVERSATION_READY_FD=" entry)))
+                                   (environ))))))
+          (close-port (cdr ports))
+          (fcntl (car ports) F_SETFL (logior O_NONBLOCK (fcntl (car ports) F_GETFL)))
+          (list pid (car ports))))
+      (lambda (key . args)
+        (for-each (lambda (port) (unless (port-closed? port) (close-port port)))
+                  (list (car ports) (cdr ports)))
+        (apply throw key args)))))
+
+(define (fallback-conversation-window! st entry reason)
+  (let* ((identity (chat-window-key entry)) (id (car identity)) (origin (cadr identity))
+         (session (caddr identity))
+         (model (conversations-select! (stage-conversations st) id origin))
+         (command (conversation-action! model (list 'open id origin session))))
+    (stage-notice-set! st
+      (string-append "Chat window failed to start; opened chat in the stage (" reason ")"))
+    (when (and command (eq? 'ready (stage-bridge-state st)))
+      (stage-conversation-command! st command model))))
+
+(define (conversation-window-launches! st)
+  (let ((dirty? #f))
+    (reap-chat-windows! st)
+    (set-chat-windows!
+      st
+      (filter-map
+        (lambda (entry)
+          (if (chat-window-exited? entry)
+              (begin
+                (close-chat-window-ports! entry)
+                (unless (chat-window-control entry)
+                  (fallback-conversation-window! st entry "the host exited during startup"))
+                (set! dirty? #t)
+                #f)
+              (begin
+                (when (poll-chat-show! st entry) (set! dirty? #t))
+                (catch #t
+                  (lambda ()
+                    (unless (or (chat-window-control entry)
+                                (< (- (chat-clock) (chat-window-started entry)) 10))
+                      (error "startup timed out"))
+                    (unless (port-closed? (chat-window-port entry))
+                      (let loop ((remaining 8))
+                        (when (> remaining 0)
+                          (let ((message (ui-read-json (chat-window-wire entry) 0)))
+                            (when message
+                              (let ((state (chat-window-flags message)))
+                                (if (chat-window-control entry)
+                                    (unless (equal? (f message "type") "window-state")
+                                      (error "Invalid chat window update"))
+                                    (begin
+                                      (unless (and (equal? (f message "type") "window-ready")
+                                                   (chat-control-path? (f message "control")))
+                                        (error "Invalid chat window readiness"))
+                                      (set-chat-window-control! entry (f message "control"))))
+                                (unless (equal? state (chat-window-state entry))
+                                  (set-chat-window-state! entry state)
+                                  (set! dirty? #t)))
+                              (loop (- remaining 1)))))))
+                    entry)
+                  (lambda (key . args)
+                    (set! dirty? #t)
+                    (if (chat-window-control entry)
+                        (begin
+                          (unless (port-closed? (chat-window-port entry))
+                            (close-port (chat-window-port entry)))
+                          (stage-notice-set! st "Chat status connection was lost; the retained chat is still available")
+                          entry)
+                        (begin
+                          (retire-chat-window! st entry)
+                          (fallback-conversation-window! st entry (error-text key args))
+                          #f)))))))
+        (chat-windows st)))
+    dirty?))
+
+(define* (launch-conversation-window! st id origin session #:optional (launcher spawn-conversation-window!))
+  (conversation-window-launches! st)
+  (let* ((argv (conversation-window-argv id origin session))
+         (key (list id origin session))
+         (windows (chat-windows st))
+         (existing (find (lambda (entry) (equal? key (chat-window-key entry))) windows)))
+    (cond
+      ((not argv) (error "Participant identity is invalid"))
+      (existing
+       (when (chat-window-control existing) (show-chat-window! st existing))
+       'retained)
+      ((>= (+ (length windows) (length (chat-reapers st))) max-chat-windows)
+       (stage-notice-set! st "Four chats are retained; finish and close one before opening another")
+       'full)
+      (else
+       (let* ((spawned (launcher argv)) (port (cadr spawned))
+              (entry (make-chat-window (car spawned) key port (ui-reader port)
+                                      (chat-clock) #f '() #f #f #f #f)))
+         (set-chat-windows! st (cons entry windows))
+         'started)))))
+
 (define (render-sidebar! st x y w h owner?)
   (let ((snap (stage-snapshot st)))
     (rect! x y w h panel)
     (text! (+ x 12) (+ y 8) 138 "Participants" 16 amber 1)
     (when owner?
-      (let* ((retained (conversations-retained (stage-conversations st)))
+      (let* ((windows (filter chat-window-control (chat-windows st)))
+             (native-attention
+               (or (find (lambda (entry) (and (f (chat-window-state entry) "attention")
+                                             (not (f (chat-window-state entry) "visible")))) windows)
+                   (find (lambda (entry) (f (chat-window-state entry) "attention")) windows)))
+             (native-hidden (find (lambda (entry) (not (f (chat-window-state entry) "visible"))) windows))
+             (retained (conversations-retained (stage-conversations st)))
              (needs-input (find (lambda (c) (pair? (arr (f (conversation-snapshot c) "permissions")))) retained))
-             (target (or needs-input (and (pair? retained) (car retained)))))
-        (when target
+             (target (or needs-input (and (pair? retained) (car retained))))
+             (native (or native-attention (and (not needs-input) native-hidden)
+                         (and (not target) (pair? windows) (car windows)))))
+        (when (or native target)
           (button! (+ x w -146) (+ y 4) 134 26
-                   (if needs-input "Chat needs you" (format #f "Open chat (~a)" (length retained)))
-                   moss-dim `(conversation open ,@(conversation-target target)) 2))))
+                   (if (or native-attention needs-input) "Chat needs you"
+                       (format #f "Open chat (~a)" (+ (length retained) (length windows))))
+                   moss-dim (if native `(conversation window ,@(chat-window-key native))
+                                `(conversation open ,@(conversation-target target))) 2))))
     (when snap
       (let* ((all (arr (f snap "participants")))
              (historical? (lambda (p) (or (eq? #t (f p "retired")) (equal? "offline" (participant-presence st p)))))
@@ -687,7 +955,8 @@
                 (rect! (+ x 12) (+ y 72 (* i 24)) 10 10 color 0)
                 (when (and owner? (equal? (f p "kind") "agent"))
                   (rect! (+ x 26) (+ y 68 (* i 24)) (- w 38) 22 panel 0
-                         `(conversation open ,(f p "id") ,(f p "origin"))))
+                         `(conversation window ,(f p "id") ,(f p "origin")
+                           ,(known-conversation-session st (f p "id") (f p "origin")))))
                 (text! (+ x 30) (+ y 68 (* i 24)) (- w status-width 48)
                        (f p "id") 13 (if retired? muted ink) 1)
                 (text! (- (+ x w) status-width 12) (+ y 68 (* i 24)) status-width
@@ -1205,58 +1474,7 @@
                            (render-effect! st w h)
                            (render-effect-history! st w h)
                            (render-zone-detail! st w h))
-                         (render-conversation! (stage-conversation st) w h
-                           (lambda (op . args)
-                             (define (color key)
-                               (assoc-ref woodland-colors
-                                          (case key
-                                            ((scrim) 'scrim) ((panel) 'surface) ((panel2) 'surface-raised)
-                                            ((moss) 'primary) ((moss-dim) 'primary-soft) ((amber) 'accent)
-                                            ((muted) 'text-muted) ((danger) 'danger) (else 'text))))
-                             (define (draw-button! x y width height label shade action size)
-                               (rect! x y width height (color shade) 22 action)
-                               (let ((pad (if (< width 40) 4 8)))
-                                 (text! (+ x pad) (+ y (max 2 (quotient (- height size) 2)))
-                                        (- width pad 2) label size (button-ink (color shade)) 23)))
-                             (match (cons op args)
-                               (('frame x y width height)
-                                (for-each
-                                  (lambda (node)
-                                    (when (and (not (budget-full? path-scene-weight))
-                                               (<= (+ path-commands (vector-length (f (f node "path") "commands"))) path-command-budget))
-                                      (set! path-commands (+ path-commands (vector-length (f (f node "path") "commands"))))
-                                      (set! node-count (+ node-count (- path-scene-weight 1)))
-                                      (emit! (acons 'order 21 (alist-delete 'order node)))))
-                                  (woodland-frame-nodes "conversation-frame" x y width height)))
-                               (('rect x y width height shade action)
-                                (rect! x y width height (color shade) 20 action
-                                       (equal? action '(conversation focus chat))
-                                       (and (equal? action '(conversation focus chat)) "conversation-composer"))
-                                (when (equal? action '(conversation focus chat))
-                                  (let* ((model (stage-conversation st)) (range (conversation-selection model)))
-                                    (when range
-                                      (set! nodes (cons (acons 'clipboard_text
-                                        (substring (conversation-draft model) (car range) (cdr range))
-                                        (car nodes)) (cdr nodes)))))))
-                               (('button x y width height label action) (draw-button! x y width height label 'moss-dim action 14))
-                               (('button x y width height label shade action) (draw-button! x y width height label shade action 14))
-                               (('button x y width height label shade action size) (draw-button! x y width height label shade action size))
-                               (('text x y width label shade) (text! x y width label 13 (color shade) 22))
-                               (('text x y width label shade size) (text! x y width label size (color shade) 22))
-                               (('line x y width label shade) (line! x y width label 13 (color shade) 22))
-                               (('line x y width label shade size) (line! x y width label size (color shade) 22))))
-                         (lambda (text width . mode)
-                             (let ((r (and (not (and (pair? mode) (eq? (car mode) 'revision)))
-                                           (lay-out text width 13))))
-                             (cond
-                               ((and (pair? mode) (eq? (car mode) 'revision)) (layout-revision))
-                               ((and (pair? mode) (eq? (car mode) 'ready?)) (laid-out? r))
-                               ((and (pair? mode) (eq? (car mode) 'widths))
-                                (if (laid-out? r) (f r "widths") '()))
-                               ((and (pair? mode) (eq? (car mode) 'carets))
-                                (layout-carets text width 13))
-                               (else (if (laid-out? r) (f r "lines")
-                                         (wrap text (max 1 (inexact->exact (floor (/ width 8)))))))))))
+                         (render-conversation-scene! st w h)
                          (set! order-bias 0)
                          (modal-overlays before w h))))
       ;; Native Tab walks every input node, so nothing behind an open modal may stay focusable.
@@ -1268,9 +1486,94 @@
       (list (list->vector (reverse nodes)) (reverse actions) (reverse summaries) (reverse scene-errors)
             (annotate-captures (reverse scene-captures) (car modal) (cons bay (cadr modal)))))))
 
+(define (conversation-window-data _st) '((sensitive . #t)))
+
+(define* (render-conversation-scene! st w h #:key (modal? #t))
+  (let* ((model (stage-conversation st))
+         (snapshot (conversation-snapshot model))
+         (previous (stage-ui-ref st 'conversation-controls '()))
+         (current '())
+         (serial (stage-ui-ref st 'conversation-control-serial 0)))
+    (define (control-key action)
+      (let* ((permission (match action
+                           (('conversation 'permission id _)
+                            (find (lambda (entry) (equal? id (f entry "id")))
+                                  (arr (f snapshot "permissions"))))
+                           (_ #f)))
+             (signature (list (conversation-target model) (f snapshot "handle") action permission))
+             (key (or (assoc-ref current signature) (assoc-ref previous signature)
+                      (begin (set! serial (+ serial 1))
+                             (format #f "conversation-control-~a" serial)))))
+        (unless (assoc signature current) (set! current (acons signature key current)))
+        key))
+    (define (color key)
+      (assoc-ref woodland-colors
+                 (case key
+                   ((scrim) 'scrim) ((panel) 'surface) ((panel2) 'surface-raised)
+                   ((moss) 'primary) ((moss-dim) 'primary-soft) ((amber) 'accent)
+                   ((muted) 'text-muted) ((danger) 'danger) (else 'text))))
+    (define (draw-button! x y width height label shade action size)
+      (rect! x y width height (color shade) 22 action #f (control-key action))
+      (let ((pad (if (< width 40) 4 8)))
+        (text! (+ x pad) (+ y (max 2 (quotient (- height size) 2)))
+               (- width pad 2) label size (button-ink (color shade)) 23)))
+    (render-conversation! model w h
+      (lambda (op . args)
+        (match (cons op args)
+          (('frame x y width height)
+           (for-each
+             (lambda (node)
+               (when (and (not (budget-full? path-scene-weight))
+                          (<= (+ path-commands (vector-length (f (f node "path") "commands"))) path-command-budget))
+                 (set! path-commands (+ path-commands (vector-length (f (f node "path") "commands"))))
+                 (set! node-count (+ node-count (- path-scene-weight 1)))
+                 (emit! (acons 'order 21 (alist-delete 'order node)))))
+             (woodland-frame-nodes "conversation-frame" x y width height)))
+          (('rect x y width height shade action)
+           (rect! x y width height (color shade) 20 action
+                  (equal? action '(conversation focus chat))
+                  (and (equal? action '(conversation focus chat)) "conversation-composer"))
+           (when (equal? action '(conversation focus chat))
+             (let ((range (conversation-selection model)))
+               (when range
+                 (set! nodes (cons (acons 'clipboard_text
+                   (substring (conversation-draft model) (car range) (cdr range))
+                   (car nodes)) (cdr nodes)))))))
+          (('button x y width height label action) (draw-button! x y width height label 'moss-dim action 14))
+          (('button x y width height label shade action) (draw-button! x y width height label shade action 14))
+          (('button x y width height label shade action size) (draw-button! x y width height label shade action size))
+          (('text x y width label shade) (text! x y width label 13 (color shade) 22))
+          (('text x y width label shade size) (text! x y width label size (color shade) 22))
+          (('line x y width label shade) (line! x y width label 13 (color shade) 22))
+          (('line x y width label shade size) (line! x y width label size (color shade) 22))))
+      (lambda (text width . mode)
+        (let ((r (and (not (and (pair? mode) (eq? (car mode) 'revision)))
+                      (lay-out text width 13))))
+          (cond
+            ((and (pair? mode) (eq? (car mode) 'revision)) (layout-revision))
+            ((and (pair? mode) (eq? (car mode) 'ready?)) (laid-out? r))
+            ((and (pair? mode) (eq? (car mode) 'widths)) (if (laid-out? r) (f r "widths") '()))
+            ((and (pair? mode) (eq? (car mode) 'carets)) (layout-carets text width 13))
+            (else (if (laid-out? r) (f r "lines")
+                      (wrap text (max 1 (inexact->exact (floor (/ width 8))))))))))
+      #:modal? modal?)
+    (stage-ui-set! st
+      (acons 'conversation-controls current
+             (acons 'conversation-control-serial serial
+                    (alist-delete 'conversation-controls
+                      (alist-delete 'conversation-control-serial (stage-ui st))))))))
+
+(define (conversation-window-scene st)
+  (reset-scene!)
+  (let* ((vp (stage-viewport st)) (w (car vp)) (h (cdr vp)))
+    (rect! 0 0 w h bg)
+    (render-conversation-scene! st w h #:modal? #f)
+    (values (list->vector (reverse nodes)) (reverse actions))))
+
 (define (guarded st thunk)
   (catch #t thunk
     (lambda (key . args)
+      (when (memq key '(quit interrupt)) (apply throw key args))
       (stage-notice-set! st (string-append "Cannot send: " (error-text key args)))
       '())))
 
@@ -1331,10 +1634,26 @@
     (('conversation action ...)
      (guarded st (lambda ()
        (match action
-         (('open id origin) (conversations-select! (stage-conversations st) id origin))
-         (_ #f))
-       (let ((command (conversation-action! (stage-conversation st) action)))
-         (when command (stage-conversation-command! st command)) '()))))
+         (('window id origin session)
+          (catch #t
+            (lambda ()
+              (let ((result (launch-conversation-window! st id origin session)))
+                (when (eq? result 'existing) (stage-notice-set! st "That chat window is already open"))))
+            (lambda (key . args)
+              (when (memq key '(quit interrupt)) (apply throw key args))
+              (let* ((model (conversations-select! (stage-conversations st) id origin))
+                     (command (conversation-action! model (list 'open id origin session))))
+                (stage-notice-set! st
+                  (string-append "Separate chat window failed; opened chat in the stage ("
+                                 (error-text key args) ")"))
+                (when command (stage-conversation-command! st command model))))))
+         (_
+          (match action
+            (('open id origin) (conversations-select! (stage-conversations st) id origin))
+            (_ #f))
+          (let ((command (conversation-action! (stage-conversation st) action)))
+            (when command (stage-conversation-command! st command)))))
+       '())))
     (('people-history on?)
      (stage-ui-set! st (cons (cons 'people-history on?) (filter (lambda (p) (not (eq? (car p) 'people-history))) (stage-ui st))))
      '())
@@ -1484,7 +1803,8 @@
                 (_ #f)))
              (else #f)))))))
 (define (stage-key-event? m) (member (f m "event") '("text" "keypress")))
-(export stage-key-input! stage-key-event? stage-text-layout-set! stage-hearth-text-layout)
+(export stage-key-input! stage-key-event? stage-text-layout-set! stage-layout-async-set!
+        stage-layout-results! stage-hearth-text-layout)
 
 (define (node-table nodes)
   (let ((table (make-hash-table)))
@@ -1910,7 +2230,9 @@
   (match (f message "type")
     ("input"
      (when (and (equal? (f message "channel") stage-channel) (equal? (f message "epoch") (ui-epoch client))
-                (equal? (f message "seq") (ui-applied-seq client)))
+                (equal? (f message "seq") (ui-applied-seq client))
+                (or (not (equal? (f message "event") "activate"))
+                    (equal? (f message "seq") (ui-seq client))))
        (let* ((event (f message "event")) (action (assoc-ref current-actions (f message "key"))))
          (cond
            ((stage-key-event? message) (stage-key-input! st message action))
@@ -2014,6 +2336,7 @@
                   (set! dirty #t) (drain)))))
           (lambda (key . args) (lose-bridge! (format #f "bridge ended (~a)" key)))))
       (when (stage-helper-drain! st client send!) (set! dirty #t))
+      (when (conversation-window-launches! st) (set! dirty #t))
       (when dirty
         (catch #t
           (lambda () (stage-render! st client) (set! dirty #f))

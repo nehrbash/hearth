@@ -57,6 +57,17 @@
 
 ;;; validation
 (check (stage-validate-snapshot (fixture)) "domain snapshot must validate")
+(let ((st (ready #t)))
+  (stage-disconnected! st "connection lost")
+  (handshake! st #t (fixture))
+  (check (eq? 'ready (stage-bridge-state st)) "unchanged full baseline completes reconnect")
+  (check (not (stage-apply-snapshot! st (fixture))) "duplicate baseline stays a no-op while ready"))
+(let ((st (make-stage)))
+  (handshake! st #t (put (fixture) "revision" 100))
+  (stage-disconnected! st "connection lost")
+  (handshake! st #t (put (fixture) "revision" 99))
+  (check (eq? 'awaiting-snapshot (stage-bridge-state st)) "older baseline cannot complete reconnect")
+  (check (= 100 (stage-revision st)) "older reconnect baseline preserves current revision"))
 (for-each
   (lambda (mutate) (check (fails? (lambda () (stage-validate-snapshot (mutate (fixture))))) "malformed snapshot accepted"))
   (list (lambda (s) (put s "protocol" "weft-stage/9"))

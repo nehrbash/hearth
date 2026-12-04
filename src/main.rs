@@ -95,9 +95,27 @@ fn main() -> Result<()> {
         raw.next();
         let name = raw
             .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture")?;
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet")?;
         anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
         return hearth::desktop_panel::run(&name);
+    }
+    if raw
+        .peek()
+        .is_some_and(|first| first == "conversation-window")
+    {
+        raw.next();
+        let participant = raw
+            .next()
+            .context("conversation-window requires a participant ID")?;
+        let origin = raw
+            .next()
+            .context("conversation-window requires an origin")?;
+        let session = raw.next();
+        anyhow::ensure!(
+            raw.next().is_none(),
+            "conversation-window accepts participant, origin, and optional session"
+        );
+        return hearth::conversation_window::run(&participant, &origin, session.as_deref());
     }
     if raw.peek().is_some_and(|first| first == "text-layout") {
         anyhow::ensure!(
@@ -121,6 +139,9 @@ fn main() -> Result<()> {
     let mut stage_control: Option<PathBuf> = None;
     let mut stage_visible = false;
     let mut stage_exit_on_hide = false;
+    let mut window_title = None;
+    let mut window_min_size = None;
+    let mut window_retain = false;
     let mut snapshot: Option<PathBuf> = None;
     let mut show_scene = false;
     let mut zones: Option<PathBuf> = None;
@@ -136,8 +157,8 @@ fn main() -> Result<()> {
                     Some(args.next().context("--ui-socket requires a path")?.into())
             }
             "--channel" => options.channel = args.next().context("--channel requires a name")?,
-            "--size" => {
-                let value = args.next().context("--size requires WIDTHxHEIGHT")?;
+            "--size" | "--min-size" => {
+                let value = args.next().context("Size requires WIDTHxHEIGHT")?;
                 let (width, height) = value
                     .split_once('x')
                     .context("--size requires WIDTHxHEIGHT")?;
@@ -146,7 +167,11 @@ fn main() -> Result<()> {
                     (1..=4096).contains(&width) && (1..=4096).contains(&height),
                     "Channel size must be 1..4096 pixels per side"
                 );
-                channel_size = Some((width, height));
+                if arg == "--min-size" {
+                    window_min_size = Some((width, height));
+                } else {
+                    channel_size = Some((width, height));
+                }
             }
             "--frames" => {
                 options.frames = Some(args.next().context("--frames requires a count")?.parse()?)
@@ -201,7 +226,14 @@ fn main() -> Result<()> {
             }
             "--owner-controls" => options.owner_controls = true,
             "--stage" => stage = true,
+            "--window" => {
+                stage = true;
+                stage_visible = true;
+                stage_exit_on_hide = true;
+                window_title = Some(args.next().context("--window requires a title")?);
+            }
             "--stage-visible" => stage_visible = true,
+            "--window-retain" => window_retain = true,
             "--stage-exit-on-hide" => stage_exit_on_hide = true,
             "--stage-control" => {
                 stage_control = Some(
@@ -220,13 +252,21 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION].\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
             _ => bail!("Unknown argument: {arg}"),
         }
     }
+    anyhow::ensure!(
+        window_min_size.is_none() || window_title.is_some(),
+        "--min-size requires --window"
+    );
+    anyhow::ensure!(
+        !window_retain || window_title.is_some(),
+        "--window-retain requires --window"
+    );
     if stage {
         anyhow::ensure!(
             snapshot.is_none()
@@ -238,7 +278,7 @@ fn main() -> Result<()> {
                 && !show_scene
                 && !options.animate
                 && animation_snapshots.is_none(),
-            "--stage is a standalone overlay mode"
+            "Stage and window presentation require a standalone scene"
         );
         let channel = if options.channel == "widget" {
             "stage".to_owned()
@@ -257,7 +297,15 @@ fn main() -> Result<()> {
             channel,
             monitor,
             start_visible: stage_visible,
-            exit_on_hide: stage_exit_on_hide,
+            exit_on_hide: stage_exit_on_hide && !window_retain,
+            presentation: match window_title {
+                Some(title) => hearth::stage_overlay::Presentation::Window {
+                    title,
+                    size: channel_size.unwrap_or((744, 784)),
+                    min_size: window_min_size.unwrap_or((360, 240)),
+                },
+                None => hearth::stage_overlay::Presentation::Overlay,
+            },
         });
     }
     anyhow::ensure!(
@@ -394,10 +442,11 @@ fn main() -> Result<()> {
             let view = workspace_panel::build(
                 state,
                 monitor,
-                options.width,
-                options.height,
+                (options.width, options.height),
                 7,
                 &workspace_panel::Clock::now(),
+                &hearth::bar_status::BarStatus::unavailable(),
+                &mut workspace_panel::TrayImageCache::default(),
             )?;
             (
                 options.width,

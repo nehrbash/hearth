@@ -66,7 +66,7 @@
           (require (< (monotonic-us) deadline) "UI write timed out")
           (require (ready? port #t deadline) "UI write timed out")
           (let ((count (would-block (lambda () (send port (slice line offset (+ size 1)) 0)))))
-            (when count (require (> count 0) "UI socket closed during write"))
+            (when (and count (zero? count)) (throw 'ui-disconnected))
             (loop (+ offset (or count 0)))))))))
 
 (define (parse-json bytes)
@@ -98,7 +98,7 @@
           (else
            (let ((count (would-block (lambda () (recv! (wire-port wire) buffer 0)))))
              (when count
-               (require (> count 0) "UI renderer disconnected")
+               (when (zero? count) (throw 'ui-disconnected))
                (let ((next (join-bytes pending buffer count)))
                  (require (<= (bytevector-length next) (+ limit 8192)) "UI message exceeds 1 MiB")
                  (set-wire-pending! wire next)))

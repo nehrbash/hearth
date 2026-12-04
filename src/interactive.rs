@@ -371,6 +371,14 @@ impl PathCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRole {
+    #[default]
+    Generic,
+    Button,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Definition {
     key: String,
@@ -395,6 +403,8 @@ struct Definition {
     font_size: f32,
     #[serde(default)]
     input: bool,
+    #[serde(default)]
+    input_role: InputRole,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -649,7 +659,7 @@ struct Retained {
 }
 impl Retained {
     fn new(definition: Definition, image: Option<ImageAsset>) -> Result<Self> {
-        let (color, offset) = style(&definition, false, false);
+        let (color, offset) = style(&definition, false, false, false);
         Ok(Self {
             definition,
             image,
@@ -659,8 +669,8 @@ impl Retained {
             y: Prop::new(f64::from(offset[1]))?,
         })
     }
-    fn retarget(&mut self, hover: bool, pressed: bool) -> Result<()> {
-        let (color, offset) = style(&self.definition, hover, pressed);
+    fn retarget(&mut self, hover: bool, pressed: bool, focus: bool) -> Result<()> {
+        let (color, offset) = style(&self.definition, hover, pressed, focus);
         let transition = |ms| -> Result<Transition> {
             Ok(Transition::Tween {
                 duration: Seconds::new(f64::from(ms) / 1000.0)?,
@@ -697,11 +707,12 @@ impl Retained {
         self.color.is_active() || self.x.is_active() || self.y.is_active()
     }
 }
-fn style(node: &Definition, hover: bool, pressed: bool) -> ([f32; 4], [f32; 2]) {
+fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4], [f32; 2]) {
     let mut color = node.color;
     let mut offset = node.offset;
     for name in [
         Some(node.state.as_str()),
+        focus.then_some("focus"),
         hover.then_some("hover"),
         pressed.then_some("pressed"),
     ]
@@ -790,7 +801,7 @@ impl InteractiveScene {
                 .nodes
                 .get(index)
                 .is_none_or(|n| n.definition != definition);
-            let mut node = if let Some(old) = previous.get(definition.key.as_str()) {
+            let node = if let Some(old) = previous.get(definition.key.as_str()) {
                 let mut node = (*old).clone();
                 node.definition = definition;
                 node.image = image;
@@ -798,10 +809,6 @@ impl InteractiveScene {
             } else {
                 Retained::new(definition, image)?
             };
-            node.retarget(
-                hover.as_deref() == Some(&node.definition.key),
-                pressed.as_deref() == Some(&node.definition.key),
-            )?;
             retained.push(node);
         }
         let mut tree: HashMap<String, Vec<usize>> = HashMap::new();
@@ -834,6 +841,7 @@ impl InteractiveScene {
         if self.focus_enabled && self.focus.is_none() {
             self.focus = autofocus;
         }
+        self.retarget_states()?;
         self.dirty |= changed;
         Ok(changed)
     }
@@ -843,6 +851,12 @@ impl InteractiveScene {
     }
     pub fn focused(&self) -> Option<&str> {
         self.focus.as_deref()
+    }
+    pub fn focused_role(&self) -> InputRole {
+        self.nodes
+            .iter()
+            .find(|node| Some(node.definition.key.as_str()) == self.focused())
+            .map_or(InputRole::Generic, |node| node.definition.input_role)
     }
     /// Integer buffer scale; `scene` emits physical-pixel geometry, hit testing stays logical.
     pub fn set_scale(&mut self, scale: u32) {
@@ -889,6 +903,9 @@ impl InteractiveScene {
             });
             self.focus = Some(key);
         }
+        let result = self.retarget_states();
+        debug_assert!(result.is_ok());
+        self.dirty = true;
         events
     }
     /// Moves focus to the next (or previous) input node in paint order, wrapping.
@@ -1105,17 +1122,38 @@ impl InteractiveScene {
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
         }
-        for node in &mut self.nodes {
+        let result = self.retarget_states();
+        debug_assert!(result.is_ok());
+        events
+    }
+
+    fn retarget_states(&mut self) -> Result<()> {
+        let focused = self
+            .nodes
+            .iter()
+            .position(|node| self.focus.as_deref() == Some(node.definition.key.as_str()));
+        let mut focus = vec![false; self.nodes.len()];
+        let mut pending: Vec<_> = focused.into_iter().collect();
+        while let Some(index) = pending.pop() {
+            let node = &self.nodes[index].definition;
+            if Some(index) != focused && node.input {
+                continue;
+            }
+            focus[index] = true;
+            if let Some(children) = self.tree.get(&node.key) {
+                pending.extend(children);
+            }
+        }
+        for (index, node) in self.nodes.iter_mut().enumerate() {
             let before = (node.color.value(), node.x.value(), node.y.value());
-            // Definitions are validated before entering retained state.
-            let result = node.retarget(
+            node.retarget(
                 self.hover.as_deref() == Some(&node.definition.key),
                 self.pressed.as_deref() == Some(&node.definition.key),
-            );
-            debug_assert!(result.is_ok());
+                focus[index],
+            )?;
             self.dirty |= before != (node.color.value(), node.x.value(), node.y.value());
         }
-        events
+        Ok(())
     }
 }
 

@@ -184,6 +184,11 @@
 (check (equal? (assoc-ref (assoc-ref root-group 'states) 'hover)
                '((offset . #(10 2)))) "large viewport changed control transition offsets")
 
+(check (equal? ((@@ (desktop-ui) launcher-worker-name) '((type . "search_apps"))) "desktop")
+       "application request selected the wrong worker")
+(check (equal? ((@@ (desktop-ui) launcher-worker-name) '((action . "emoji-search"))) "utilities")
+       "utility request selected the wrong worker")
+
 (define small-scene (fit-service-nodes source-scene 480 320))
 (define small-layout (find (lambda (node) (equal? (assoc-ref node 'key) "service-layout"))
                            (vector->list small-scene)))

@@ -127,14 +127,22 @@ fn combining_marks_and_scripts_stay_whole() {
 }
 
 #[test]
-fn emoji_without_a_bundled_glyph_is_an_explicit_error() {
-    let item = one("deploy 🚀 now", 300.0, 14.0);
+fn emoji_sequences_share_measured_and_rendered_bounds() {
+    for text in ["deploy 🚀 now", "🌳 🌲 🍄", "👩🏽‍💻 🇺🇸"] {
+        let item = one(text, 100.0, 16.0);
+        assert_complete(text, &item, 100.0);
+    }
+}
+
+#[test]
+fn unavailable_glyph_is_an_explicit_error() {
+    let item = one("missing \u{10ffff} glyph", 300.0, 14.0);
     assert_eq!(item["ok"], false, "{item}");
     assert_eq!(item["error"], "missing-glyph");
     assert!(
         item["message"]
             .as_str()
-            .is_some_and(|m| m.contains("U+1F680") && !m.contains('🚀')),
+            .is_some_and(|m| m.contains("U+10FFFF") && !m.contains('\u{10ffff}')),
         "{item}"
     );
 }

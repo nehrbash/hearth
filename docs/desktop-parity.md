@@ -26,25 +26,38 @@ own acceptance work.
 | --- | --- | --- |
 | Input | SCTK keyboard, system cursors, native clipboard, wheel/touchpad and captured drag input | IME composition, accessibility and physical input checks at each display scale |
 | Workspace | Live participants, continuous private conversations, fixed composer, tail following, owner decisions | Verify typing and scrolling latency with long histories and slow helpers |
-| Controls | Burl Nocturne palette and frame, shared scene buttons and grapheme-aware editor | Apply controls across every service panel; keyboard and pointer parity |
-| Bar | Hyprland workspaces, output hotplug, clock and ten panel launchers | Active window, live status, icons and pomodoro |
-| Launcher | App search, keyboard selection, GIO launch, guarded window focus | Icons, richer search ranking and physical selection checks |
+| Controls | Burl Nocturne palette and frame, shared service buttons, native focus feedback and grapheme-aware editor | Physical keyboard and pointer checks at both output scales |
+| Windows | Shared renderer and controller transport for service panels, overlays and independent agent chat windows | Multi-window resource checks and responsive panel layout |
+| Bar | Hyprland workspaces, active window, clock, service status, tray icons and Emacs task countdown | Native visual comparison, selected-item tray menu popouts and status interaction checks |
+| Launcher | Weighted fuzzy search, private usage ranking, bounded lazy icons, GIO launch and guarded window focus | Additional scoped providers, configurable search preferences and physical selection checks |
 | Audio | PipeWire controls and Bluetooth connection workflow | Compact popout, volume OSD and keyboard operation |
 | Bluetooth | Discovery, pairing and device controls | Unified settings presentation and adapter lifecycle checks |
 | Media | Native MPRIS panel and guarded transport, seek and volume | Dashboard composition and artwork |
 | Notifications | Server, history, actions, images and fullscreen suppression | Popup lifecycle, center, DND, explicit handover from the running server |
 | Tray | StatusNotifier and menu controllers | Bar integration and menus at each output scale |
-| Dashboard | Battery, workspace and media observations | Weather, tasks, performance and composed cards |
-| Network | Native NetworkManager inventory, paged access points and security-bound connection requests | Enterprise authentication, saved-profile editing and status in the bar |
+| Dashboard | Battery, workspace, media and authoritative Emacs task cards | Weather, performance, artwork and explicit task actions |
+| Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks and wallpaper selection |
 | Lock | PAM attempt service | Compositor session-lock protocol, secure lifecycle and independent security review |
 | Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation | Native capture/clipboard action checks, share picker and recording |
-| Utilities | Scene inspection and snapshots | Clipboard history, emoji, settings, reminders and cheatsheet |
+| Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet | Reminders and session actions |
 
 Implementation is grouped into input/responsiveness, reusable controls,
 desktop panels, bar/popups, and session services. Integrate each group before
 running the shared build and review gate. Keep Quickshell available until the
 replacement covers the enabled host features.
+
+Independent agent windows and launcher utilities share the native host and
+existing conversation and launcher models. Clipboard history uses `cliphist`;
+emoji search uses Burl's catalog. Window startup, shutdown and permission-target
+identity remain part of their integration gate.
+
+The keybind cheatsheet reads `$XDG_STATE_HOME/burl/keybinds.json`, which the
+compositor configuration generates, since Lua callbacks do not retain
+descriptions in `hyprctl binds`. It never executes a binding. Reminders and
+session actions remain. Task actions
+must go through the existing Emacs task API; rendering never advances a task
+phase or changes its preferences.
 
 Display settings follow the [configuration ownership contract](display-settings.md).
 

@@ -42,6 +42,8 @@ use wayland_client::{
 use crate::{
     animation::Seconds,
     animation_demo::Demo,
+    bar_runtime::BarRuntime,
+    bar_status::BarStatus,
     binding::BoundScene,
     gpu::Gpu,
     owner::{CommandRequest, OwnerActions},
@@ -63,6 +65,10 @@ const MAX_PANEL_CHILDREN: usize = 8;
 enum BarPress {
     Workspace(WorkspaceAction),
     Control(workspace_panel::BarControlKind),
+    Tray {
+        button: u32,
+        request: crate::tray::ActionRequest,
+    },
 }
 
 pub struct SurfaceOptions {
@@ -199,15 +205,16 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         "Owner controls require the owner view"
     );
     let workspace_mode = options.workspaces || options.workspace_snapshot.is_some();
-    let (workspace_feed, workspace_actions) = if options.workspaces {
+    let (workspace_feed, workspace_actions, bar_runtime) = if options.workspaces {
         let instance = Instance::discover(options.hyprland_instance.as_deref())?;
         eprintln!("workspace_instance={}", instance.signature);
         (
             Some(WorkspaceFeed::start(instance.clone())?),
-            Some(WorkspaceActions::start(instance)?),
+            Some(WorkspaceActions::start(instance.clone())?),
+            Some(BarRuntime::spawn(instance)?),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let shutdown = Shutdown::new()?;
     let listener = options
@@ -336,11 +343,14 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         workspace_mode,
         workspace_feed,
         workspace_actions,
+        bar_runtime,
         workspace_snapshot: options.workspace_snapshot,
         workspace_error: None,
         workspace_outputs: Vec::new(),
         workspace_slots: Vec::new(),
         workspace_controls: Vec::new(),
+        tray_items: Vec::new(),
+        tray_images: workspace_panel::TrayImageCache::default(),
         workspace_monitor: None,
         workspace_pressed: None,
         panel_children: Vec::new(),
@@ -380,6 +390,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     while !app.exit {
         events.dispatch_pending(&mut app)?;
         app.apply_workspace_updates(&qh)?;
+        app.apply_bar_updates(&qh)?;
         app.apply_updates(&qh)?;
         app.apply_channels(&qh)?;
         app.apply_completions(&qh)?;
@@ -399,7 +410,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut fds = [
+        let mut fds = vec![
             libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: interests,
@@ -440,9 +451,20 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
                 revents: 0,
             },
         ];
+        if let Some(runtime) = &app.bar_runtime {
+            fds.extend(runtime.wake_fds().into_iter().map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+        }
         // The prepared Wayland read and listener own these descriptors through poll.
         let timeout = if app.workspace_mode {
-            app.clock_refresh
+            app.bar_runtime
+                .as_ref()
+                .map_or(app.clock_refresh, |runtime| {
+                    runtime.next_deadline().min(app.clock_refresh)
+                })
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(i32::MAX as u128) as i32
@@ -509,11 +531,14 @@ struct App {
     workspace_mode: bool,
     workspace_feed: Option<WorkspaceFeed>,
     workspace_actions: Option<WorkspaceActions>,
+    bar_runtime: Option<BarRuntime>,
     workspace_snapshot: Option<WorkspaceSnapshot>,
     workspace_error: Option<String>,
     workspace_outputs: Vec<wl_output::WlOutput>,
     workspace_slots: Vec<workspace_panel::WorkspaceSlot>,
     workspace_controls: Vec<workspace_panel::BarControl>,
+    tray_items: Vec<workspace_panel::TrayItemControl>,
+    tray_images: workspace_panel::TrayImageCache,
     workspace_monitor: Option<String>,
     workspace_pressed: Option<BarPress>,
     panel_children: Vec<Child>,
@@ -720,7 +745,13 @@ impl App {
     fn build_workspace_panel(&mut self) -> Result<Panel> {
         self.workspace_slots.clear();
         self.workspace_controls.clear();
+        self.tray_items.clear();
         self.workspace_monitor = None;
+        let unavailable_status = BarStatus::unavailable();
+        let status = self
+            .bar_runtime
+            .as_ref()
+            .map_or(&unavailable_status, BarRuntime::status);
         let expected_monitor = self.explicit_monitor.clone().or_else(|| {
             self.desired_workspace_output()
                 .and_then(|output| self.outputs.info(&output).and_then(|info| info.name))
@@ -747,16 +778,18 @@ impl App {
                 workspace_panel::build(
                     state,
                     &names[0],
-                    self.config.width,
-                    self.config.height,
+                    (self.config.width, self.config.height),
                     7,
                     &workspace_panel::Clock::now(),
+                    status,
+                    &mut self.tray_images,
                 )
             });
         let (mut panel, error) = match result {
             Ok(view) => {
                 self.workspace_slots = view.slots;
                 self.workspace_controls = view.controls;
+                self.tray_items = view.tray_items;
                 self.workspace_monitor = names.first().cloned();
                 (view.panel, self.workspace_error.as_deref())
             }
@@ -766,8 +799,11 @@ impl App {
                     self.config.height,
                     &format!("{error}"),
                     &workspace_panel::Clock::now(),
+                    status,
+                    &mut self.tray_images,
                 )?;
                 self.workspace_controls = unavailable.controls;
+                self.tray_items = unavailable.tray_items;
                 return Ok(unavailable.panel);
             }
         };
@@ -804,10 +840,49 @@ impl App {
             let bottom = (control.bounds.y + control.bounds.height).ceil() as i32;
             region.add(x, y, right - x, bottom - y);
         }
+        for item in &self.tray_items {
+            let bounds = item.bounds;
+            region.add(
+                bounds.x.floor() as i32,
+                bounds.y.floor() as i32,
+                bounds.width.ceil() as i32,
+                bounds.height.ceil() as i32,
+            );
+        }
         self.layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
         self.layer.wl_surface().commit();
+        Ok(())
+    }
+
+    fn apply_bar_updates(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let Some(runtime) = &mut self.bar_runtime else {
+            return Ok(());
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let update = runtime.drain(Instant::now(), now_ms);
+        for result in update.action_results {
+            if !matches!(result["status"].as_str(), Some("applied" | "executed")) {
+                eprintln!(
+                    "Tray action {}: {} ({})",
+                    result["request_id"], result["status"], result["error"]
+                );
+            }
+        }
+        for error in update.errors {
+            eprintln!("Bar service: {error}");
+        }
+        if update.changed {
+            self.rebuild_panel()?;
+            if self.configured {
+                self.draw(qh);
+            }
+        }
         Ok(())
     }
 
@@ -1285,6 +1360,7 @@ impl PointerHandler for App {
                 let icon = if (self.owner_controls && self.request_at(event.position).is_some())
                     || self.workspace_target_at(event.position).is_some()
                     || self.workspace_control_at(event.position).is_some()
+                    || self.tray_item_at(event.position).is_some()
                 {
                     CursorIcon::Pointer
                 } else {
@@ -1322,6 +1398,14 @@ impl PointerHandler for App {
             if self.workspace_mode {
                 match event.kind {
                     PointerEventKind::Leave { .. } => self.workspace_pressed = None,
+                    PointerEventKind::Press { button, .. }
+                        if matches!(button, 0x110..=0x112)
+                            && self.tray_item_at(event.position).is_some() =>
+                    {
+                        self.workspace_pressed = self
+                            .tray_request_at(event.position, button)
+                            .map(|request| BarPress::Tray { button, request });
+                    }
                     PointerEventKind::Press { button: 0x110, .. } => {
                         self.workspace_pressed = self
                             .workspace_action_at(event.position)
@@ -1331,17 +1415,18 @@ impl PointerHandler for App {
                                     .map(BarPress::Control)
                             });
                     }
-                    PointerEventKind::Release { button: 0x110, .. } => {
+                    PointerEventKind::Release { button, .. } if matches!(button, 0x110..=0x112) => {
                         let Some(pressed) = self.workspace_pressed.take() else {
                             continue;
                         };
                         match pressed {
                             BarPress::Workspace(action) => {
-                                if workspace_panel::hit_test(
-                                    &self.workspace_slots,
-                                    event.position.0 as f32,
-                                    event.position.1 as f32,
-                                ) != Some(action.workspace_id())
+                                if button != 0x110
+                                    || workspace_panel::hit_test(
+                                        &self.workspace_slots,
+                                        event.position.0 as f32,
+                                        event.position.1 as f32,
+                                    ) != Some(action.workspace_id())
                                 {
                                     continue;
                                 }
@@ -1352,8 +1437,29 @@ impl PointerHandler for App {
                                 }
                             }
                             BarPress::Control(kind) => {
-                                if self.workspace_control_at(event.position) == Some(kind) {
+                                if button == 0x110
+                                    && self.workspace_control_at(event.position) == Some(kind)
+                                {
                                     self.launch_panel(kind);
+                                }
+                            }
+                            BarPress::Tray {
+                                button: pressed_button,
+                                request,
+                            } => {
+                                if button != pressed_button
+                                    || !self.tray_item_at(event.position).is_some_and(|item| {
+                                        item.service == request.service
+                                            && item.owner == request.owner
+                                            && item.path == request.path
+                                    })
+                                {
+                                    continue;
+                                }
+                                if let Some(runtime) = &mut self.bar_runtime
+                                    && let Err(error) = runtime.send_tray_action(request)
+                                {
+                                    eprintln!("Tray action not submitted: {error}");
                                 }
                             }
                         }
@@ -1402,6 +1508,40 @@ impl PointerHandler for App {
 }
 
 impl App {
+    fn tray_item_at(&self, position: (f64, f64)) -> Option<&workspace_panel::TrayItemControl> {
+        self.tray_items.iter().find(|item| {
+            let b = item.bounds;
+            position.0 >= f64::from(b.x)
+                && position.1 >= f64::from(b.y)
+                && position.0 < f64::from(b.x + b.width)
+                && position.1 < f64::from(b.y + b.height)
+        })
+    }
+
+    fn tray_request_at(
+        &self,
+        position: (f64, f64),
+        button: u32,
+    ) -> Option<crate::tray::ActionRequest> {
+        let item = self.tray_item_at(position)?;
+        let output = self.workspace_outputs.first()?;
+        let (origin_x, origin_y) = self.outputs.info(output)?.logical_position?;
+        let x = origin_x.saturating_add(position.0.round() as i32);
+        let y = origin_y.saturating_add(position.1.round() as i32);
+        let action = match button {
+            0x110 if !item.item_is_menu => crate::tray::Action::Activate { x, y },
+            0x112 => crate::tray::Action::SecondaryActivate { x, y },
+            _ => crate::tray::Action::ContextMenu { x, y },
+        };
+        Some(crate::tray::ActionRequest {
+            session: item.session.clone(),
+            service: item.service.clone(),
+            owner: item.owner.clone(),
+            path: item.path.clone(),
+            action,
+        })
+    }
+
     fn workspace_target_at(&self, position: (f64, f64)) -> Option<i64> {
         if self.workspace_error.is_some()
             || self.workspace_actions.is_none()
@@ -1534,6 +1674,7 @@ impl App {
         self.workspace_outputs.clear();
         self.workspace_slots.clear();
         self.workspace_controls.clear();
+        self.tray_items.clear();
         self.workspace_monitor = None;
         self.workspace_pressed = None;
         self.panel = None;
@@ -1573,6 +1714,8 @@ impl App {
             workspace_panel::BarControlKind::Tray => "tray",
             workspace_panel::BarControlKind::Display => "display",
             workspace_panel::BarControlKind::Capture => "capture",
+            workspace_panel::BarControlKind::Battery => "dashboard",
+            workspace_panel::BarControlKind::Tasks => "dashboard",
         };
         let result = std::env::current_exe()
             .map_err(anyhow::Error::from)

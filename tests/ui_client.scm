@@ -90,6 +90,14 @@
 (check (fails? (lambda () (ui-read-json (ui-reader (cdr pair)) 0.02))) "Partial reply escaped deadline")
 (close-port (car pair)) (close-port (cdr pair))
 
+(let ((sockets (socketpair AF_UNIX SOCK_STREAM 0)))
+  (close-port (car sockets))
+  (check (catch 'ui-disconnected
+           (lambda () (ui-read-json (ui-reader (cdr sockets))) #f)
+           (lambda _ #t))
+         "Peer closure did not report its typed disconnect")
+  (close-port (cdr sockets)))
+
 (let* ((sockets (socketpair AF_UNIX SOCK_STREAM 0)) (reader (ui-reader (cdr sockets))))
   (send (car sockets) (string->utf8 "{\"type\":") 0)
   (check (not (ui-read-json reader 0)) "Nonblocking poll must retain an incomplete frame")

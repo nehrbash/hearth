@@ -157,3 +157,35 @@ The [tray worker and Scheme controls](tray.md) cooperate with an existing
 StatusNotifier watcher and acquire ownership only when free. Separate native
 item/menu controls and sanitized Weft publication share bounded observations.
 Use the tray publisher to remove icon bytes before storing `hearth-tray`.
+
+## Tasks
+
+`hearth-tasks --observe` reads the Emacs task snapshot at
+`$XDG_CACHE_HOME/sn-tasks-state.json`, falling back to `~/.cache`. The publisher
+replaces the file atomically on task and break transitions. Its `generated_at`
+timestamp can be old while the state remains valid; the observer emits its own
+five-second heartbeat and reports missing or malformed files as unavailable.
+
+Emacs owns task clocks and pomodoro phases. Hearth subtracts elapsed time from
+an active countdown and clamps it to zero without advancing the phase. Every
+bar output and the dashboard read the same state. Opening the dashboard does
+not refresh Emacs, start a clock, or change a break.
+
+## Clipboard and emoji
+
+`hearth-utilities --serve` accepts newline-delimited JSON requests with a
+`request_id` and `action`. Clipboard actions are `clipboard-list`,
+`clipboard-copy`, `clipboard-delete`, and `clipboard-wipe`; copy and delete
+require an `id` from the last emitted inventory. A fresh backend read must still
+match that entry before either action runs. Listing and mutations use
+`cliphist`; copying pipes decoded bytes directly to `wl-copy`.
+
+`emoji-search` accepts `query` or a `queries` array; `emoji-copy` accepts a
+catalog `glyph`. The bundled catalog and its license are in `assets/data/`.
+Neither picker publishes its content to Weft or permits renderer screenshots.
+
+Replies carry `type: "result"`, the request ID and a status of `applied`,
+`rejected`, or `unknown`. Listings include `entries` and `truncated`; mutation
+results never include decoded clipboard contents. Requests cap at 64 KiB,
+clipboard listings at 200 entries, and emoji results at 40. Helpers have a
+five-second deadline. An uncertain mutation is never retried automatically.

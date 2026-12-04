@@ -34,7 +34,8 @@ use smithay_client_toolkit::{
         data_source::{CopyPasteSource, DataSourceHandler},
     },
     delegate_compositor, delegate_data_device, delegate_keyboard, delegate_layer, delegate_output,
-    delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -50,6 +51,10 @@ use smithay_client_toolkit::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
+        },
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
     shm::{Shm, ShmHandler},
@@ -69,7 +74,7 @@ use crate::{
     clipboard::Clipboard,
     gpu::Gpu,
     image_data,
-    interactive::{InputEvent, InteractiveScene, PointerKind},
+    interactive::{InputEvent, InputRole, InteractiveScene, PointerKind},
     render::{self, Renderer},
     wayland::Shutdown,
 };
@@ -84,6 +89,16 @@ const MAX_REPLY: usize = 1024 * 1024;
 const NOMINAL_SIZE: (u32, u32) = (1920, 1080);
 
 #[derive(Clone, Debug)]
+pub enum Presentation {
+    Overlay,
+    Window {
+        title: String,
+        size: (u32, u32),
+        min_size: (u32, u32),
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct StageOptions {
     pub channel_socket: PathBuf,
     pub control_socket: PathBuf,
@@ -91,6 +106,7 @@ pub struct StageOptions {
     pub monitor: Option<String>,
     pub start_visible: bool,
     pub exit_on_hide: bool,
+    pub presentation: Presentation,
 }
 
 fn runtime_directory() -> Result<PathBuf> {
@@ -714,6 +730,20 @@ pub fn translate(
     }
 }
 
+fn translate_for_role(
+    keysym: Keysym,
+    utf8: Option<&str>,
+    modifiers: &Modifiers,
+    repeat: bool,
+    role: InputRole,
+) -> KeyAction {
+    if role == InputRole::Button && keysym == Keysym::space {
+        KeyAction::Press("space".into())
+    } else {
+        translate(keysym, utf8, modifiers, repeat)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HeldKey {
     raw_code: u32,
@@ -771,9 +801,23 @@ impl Repeater {
     }
 }
 
+enum Surface {
+    Overlay(LayerSurface),
+    Window(Window),
+}
+
+impl WaylandSurface for Surface {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Overlay(layer) => layer.wl_surface(),
+            Self::Window(window) => window.wl_surface(),
+        }
+    }
+}
+
 struct Visible {
     surface: wgpu::Surface<'static>,
-    layer: LayerSurface,
+    role: Surface,
     config: wgpu::SurfaceConfiguration,
     configured: bool,
     logical: (u32, u32),
@@ -894,7 +938,9 @@ struct Stage {
     renderer: Renderer,
     template: wgpu::SurfaceConfiguration,
     compositor: CompositorState,
-    shell: LayerShell,
+    shell: Option<LayerShell>,
+    xdg_shell: Option<XdgShell>,
+    presentation: Presentation,
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
@@ -1003,6 +1049,9 @@ impl Stage {
     }
 
     fn nominal_size(&self) -> (u32, u32) {
+        if let Presentation::Window { size, .. } = self.presentation {
+            return size;
+        }
         let from_output = self
             .monitor
             .as_deref()
@@ -1213,27 +1262,53 @@ impl Stage {
         if self.visible.is_some() {
             return Ok(());
         }
+        ensure!(
+            matches!(self.presentation, Presentation::Overlay) || output.is_none(),
+            "Window placement belongs to the compositor"
+        );
         let name = output.or(self.monitor.as_deref());
         let target = name.map(|n| find_output(&self.outputs, n)).transpose()?;
         let surface = self.compositor.create_surface(&self.qh);
-        let layer = self.shell.create_layer_surface(
-            &self.qh,
-            surface,
-            Layer::Overlay,
-            Some("hearth-stage"),
-            target.as_ref(),
-        );
-        layer.set_size(0, 0);
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_margin(0, 0, 0, 0);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        layer.commit();
+        let role = match &self.presentation {
+            Presentation::Overlay => {
+                let layer = self
+                    .shell
+                    .as_ref()
+                    .context("Compositor has no layer-shell")?
+                    .create_layer_surface(
+                        &self.qh,
+                        surface,
+                        Layer::Overlay,
+                        Some("hearth-stage"),
+                        target.as_ref(),
+                    );
+                layer.set_size(0, 0);
+                layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+                layer.set_margin(0, 0, 0, 0);
+                layer.set_exclusive_zone(-1);
+                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                Surface::Overlay(layer)
+            }
+            Presentation::Window {
+                title, min_size, ..
+            } => {
+                let window = self
+                    .xdg_shell
+                    .as_ref()
+                    .context("Compositor has no xdg-shell")?
+                    .create_window(surface, WindowDecorations::RequestServer, &self.qh);
+                window.set_title(title);
+                window.set_app_id("io.github.nehrbash.hearth.panel");
+                window.set_min_size(Some(*min_size));
+                Surface::Window(window)
+            }
+        };
+        role.commit();
         let display = NonNull::new(self._connection.backend().display_ptr().cast())
             .context("Missing Wayland display")?;
-        let window = NonNull::new(layer.wl_surface().id().as_ptr().cast())
+        let window = NonNull::new(role.wl_surface().id().as_ptr().cast())
             .context("Missing Wayland surface")?;
-        // Visible drops this surface before its layer.
+        // The GPU surface must drop before its Wayland role.
         let surface = unsafe {
             self.instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -1245,7 +1320,7 @@ impl Stage {
         };
         self.visible = Some(Visible {
             surface,
-            layer,
+            role,
             config: self.template.clone(),
             configured: false,
             logical: self.last_logical.unwrap_or_else(|| self.nominal_size()),
@@ -1319,14 +1394,50 @@ impl Stage {
 
     fn apply_scale(&mut self) {
         self.interactive.set_scale(self.scale);
+        let limit = self.gpu.device.limits().max_texture_dimension_2d / self.scale;
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.logical.0 > limit || visible.logical.1 > limit)
+        {
+            self.record_error("Scaled surface dimensions exceed the GPU limit");
+            self.hide();
+            return;
+        }
         if let Some(visible) = &mut self.visible {
-            let _ = visible.layer.set_buffer_scale(self.scale);
+            let _ = visible.role.set_buffer_scale(self.scale);
             visible.config.width = visible.logical.0 * self.scale;
             visible.config.height = visible.logical.1 * self.scale;
             if visible.configured {
                 visible.surface.configure(&self.gpu.device, &visible.config);
             }
         }
+    }
+
+    fn configure_surface(&mut self, size: (u32, u32)) {
+        let Some(visible) = &mut self.visible else {
+            return;
+        };
+        if size.0 > 0 {
+            visible.logical.0 = size.0;
+        }
+        if size.1 > 0 {
+            visible.logical.1 = size.1;
+        }
+        let limit = self.gpu.device.limits().max_texture_dimension_2d / self.scale;
+        if visible.logical.0 > limit || visible.logical.1 > limit {
+            self.record_error("Compositor surface dimensions exceed the GPU limit");
+            self.hide();
+            return;
+        }
+        visible.config.width = visible.logical.0 * self.scale;
+        visible.config.height = visible.logical.1 * self.scale;
+        let _ = visible.role.set_buffer_scale(self.scale);
+        visible.surface.configure(&self.gpu.device, &visible.config);
+        visible.configured = true;
+        self.last_logical = Some(visible.logical);
+        self.send_viewport();
+        self.draw();
     }
 
     fn apply_channels(&mut self) -> Result<()> {
@@ -1411,9 +1522,9 @@ impl Stage {
         if animating && !self.frame_pending {
             self.frame_pending = true;
             visible
-                .layer
+                .role
                 .wl_surface()
-                .frame(&self.qh, visible.layer.wl_surface().clone());
+                .frame(&self.qh, visible.role.wl_surface().clone());
         }
         frame.present();
         self.frames += 1;
@@ -1436,6 +1547,7 @@ impl Stage {
         json!({
             "ok": true,
             "protocol": "hearth-stage/1",
+            "presentation": match self.presentation { Presentation::Overlay => "overlay", Presentation::Window {..} => "window" },
             "visible": self.is_visible(),
             "suspended": self.suspended.is_some(),
             "output": self.visible.as_ref().and_then(|v| v.output.clone()).or_else(|| self.monitor.clone()),
@@ -1586,16 +1698,27 @@ impl Stage {
             self.request_paste();
             return;
         }
-        match translate(event.keysym, event.utf8.as_deref(), &mods, repeat) {
+        match translate_for_role(
+            event.keysym,
+            event.utf8.as_deref(),
+            &mods,
+            repeat,
+            self.interactive.focused_role(),
+        ) {
             KeyAction::Ignore => {}
             KeyAction::Hide => self.hide(),
             KeyAction::Focus { reverse } => {
                 if repeat {
                     return;
                 }
+                if let Err(error) = self.advance() {
+                    self.record_error(format!("Focus clock failed: {error}"));
+                    return;
+                }
                 let events = self.interactive.focus_cycle(reverse);
                 self.refresh_focus_epoch();
                 self.relay(events, (0.0, 0.0));
+                self.draw();
             }
             action @ (KeyAction::Text(_) | KeyAction::Press(_)) => {
                 let Some(state) = self.channel_state.clone() else {
@@ -1716,7 +1839,7 @@ impl CompositorHandler for Stage {
         if self
             .visible
             .as_ref()
-            .is_some_and(|v| v.layer.wl_surface() == surface)
+            .is_some_and(|v| v.role.wl_surface() == surface)
             && let Ok(scale) = u32::try_from(factor)
             && scale >= 1
             && scale != self.scale
@@ -1761,37 +1884,62 @@ impl CompositorHandler for Stage {
 }
 
 impl LayerShellHandler for Stage {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        // Stay resident and hidden, e.g. when the output went away.
-        self.record_error("compositor closed the overlay surface");
-        self.hide();
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.role.wl_surface() == layer.wl_surface())
+        {
+            self.hide();
+        }
     }
     fn configure(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         config: LayerSurfaceConfigure,
         _: u32,
     ) {
-        let scale = self.scale;
-        let Some(visible) = &mut self.visible else {
-            return;
-        };
-        if config.new_size.0 > 0 {
-            visible.logical.0 = config.new_size.0;
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.role.wl_surface() == layer.wl_surface())
+        {
+            self.configure_surface(config.new_size);
         }
-        if config.new_size.1 > 0 {
-            visible.logical.1 = config.new_size.1;
+    }
+}
+
+impl WindowHandler for Stage {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.role.wl_surface() == window.wl_surface())
+        {
+            self.hide();
         }
-        visible.config.width = visible.logical.0 * scale;
-        visible.config.height = visible.logical.1 * scale;
-        let _ = visible.layer.set_buffer_scale(scale);
-        visible.surface.configure(&self.gpu.device, &visible.config);
-        visible.configured = true;
-        self.last_logical = Some(visible.logical);
-        self.send_viewport();
-        self.draw();
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &Window,
+        config: WindowConfigure,
+        _: u32,
+    ) {
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.role.wl_surface() == window.wl_surface())
+        {
+            self.configure_surface((
+                config.new_size.0.map_or(0, |v| v.get()),
+                config.new_size.1.map_or(0, |v| v.get()),
+            ));
+        }
     }
 }
 
@@ -1923,7 +2071,7 @@ impl PointerHandler for Stage {
             if !self
                 .visible
                 .as_ref()
-                .is_some_and(|v| &event.surface == v.layer.wl_surface())
+                .is_some_and(|v| &event.surface == v.role.wl_surface())
             {
                 continue;
             }
@@ -2206,6 +2354,8 @@ impl DataSourceHandler for Stage {
 delegate_compositor!(Stage);
 delegate_data_device!(Stage);
 delegate_layer!(Stage);
+delegate_xdg_shell!(Stage);
+delegate_xdg_window!(Stage);
 delegate_output!(Stage);
 delegate_registry!(Stage);
 delegate_seat!(Stage);
@@ -2228,7 +2378,31 @@ pub fn run(options: StageOptions) -> Result<()> {
     let (globals, mut events) = registry_queue_init(&conn)?;
     let qh = events.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
-    let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
+    let shell = LayerShell::bind(&globals, &qh).ok();
+    let xdg_shell = XdgShell::bind(&globals, &qh).ok();
+    match &options.presentation {
+        Presentation::Overlay => ensure!(shell.is_some(), "Compositor has no layer-shell"),
+        Presentation::Window {
+            size,
+            title,
+            min_size,
+        } => {
+            ensure!(xdg_shell.is_some(), "Compositor has no xdg-shell");
+            ensure!(
+                (1..=4096).contains(&size.0) && (1..=4096).contains(&size.1),
+                "Invalid window size"
+            );
+            ensure!(title.len() <= 256, "Window title exceeds 256 bytes");
+            ensure!(
+                min_size.0 > 0 && min_size.1 > 0 && min_size.0 <= size.0 && min_size.1 <= size.1,
+                "Window minimum size must fit its initial size"
+            );
+            ensure!(
+                options.monitor.is_none(),
+                "Window placement belongs to the compositor"
+            );
+        }
+    }
     let shm = Shm::bind(&globals, &qh)?;
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let instance = Gpu::instance();
@@ -2268,6 +2442,8 @@ pub fn run(options: StageOptions) -> Result<()> {
         template,
         compositor,
         shell,
+        xdg_shell,
+        presentation: options.presentation,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
@@ -2523,6 +2699,14 @@ mod tests {
             KeyAction::Press("a".into())
         );
         assert_eq!(translate(Keysym::a, None, &plain, false), KeyAction::Ignore);
+        assert_eq!(
+            translate_for_role(Keysym::space, Some(" "), &plain, false, InputRole::Button),
+            KeyAction::Press("space".into())
+        );
+        assert_eq!(
+            translate_for_role(Keysym::space, Some(" "), &plain, false, InputRole::Generic),
+            KeyAction::Text(" ".into())
+        );
     }
 
     #[test]

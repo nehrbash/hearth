@@ -1,13 +1,17 @@
 use crate::{
+    bar_status::{self, BarStatus},
     panel::{Panel, color},
     scene::{Bounds, ImageAsset, Node, Scene, rect},
     text::Label,
     workspaces::WorkspaceSnapshot,
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::OnceLock,
+};
 
-const CONTROL_AREA_HEIGHT: f32 = 284.0;
+const CONTROL_AREA_HEIGHT: f32 = 328.0;
 
 pub struct Clock {
     pub date: String,
@@ -37,6 +41,7 @@ pub struct WorkspacePanel {
     pub panel: Panel,
     pub slots: Vec<WorkspaceSlot>,
     pub controls: Vec<BarControl>,
+    pub tray_items: Vec<TrayItemControl>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,11 +56,88 @@ pub enum BarControlKind {
     Tray,
     Display,
     Capture,
+    Battery,
+    Tasks,
 }
 
 pub struct BarControl {
     pub kind: BarControlKind,
     pub bounds: Bounds,
+}
+
+pub struct TrayItemControl {
+    pub bounds: Bounds,
+    pub session: String,
+    pub service: String,
+    pub owner: String,
+    pub path: String,
+    pub item_is_menu: bool,
+}
+
+#[derive(Default)]
+pub struct TrayImageCache {
+    entries: HashMap<TrayIdentity, CachedTrayImage>,
+    bytes: usize,
+    clock: u64,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct TrayIdentity {
+    session: String,
+    service: String,
+    owner: String,
+    path: String,
+}
+
+struct CachedTrayImage {
+    image: ImageAsset,
+    last_used: u64,
+    bytes: usize,
+}
+
+impl TrayImageCache {
+    fn image(&mut self, identity: TrayIdentity, icon: &crate::tray::Icon) -> Result<ImageAsset> {
+        self.clock = self.clock.saturating_add(1);
+        if let Some(cached) = self.entries.get_mut(&identity)
+            && cached.image.width() == icon.width
+            && cached.image.height() == icon.height
+            && cached.image.rgba() == icon.rgba.as_slice()
+        {
+            cached.last_used = self.clock;
+            return Ok(cached.image.clone());
+        }
+
+        let image = ImageAsset::from_rgba(icon.width, icon.height, icon.rgba.clone())?;
+        let bytes = icon.rgba.len();
+        if bytes <= 1024 * 1024 {
+            if let Some(old) = self.entries.remove(&identity) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+            }
+            while self.entries.len() >= 64 || self.bytes.saturating_add(bytes) > 1024 * 1024 {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.last_used)
+                    .map(|(identity, _)| identity.clone())
+                else {
+                    break;
+                };
+                if let Some(old) = self.entries.remove(&oldest) {
+                    self.bytes = self.bytes.saturating_sub(old.bytes);
+                }
+            }
+            self.bytes += bytes;
+            self.entries.insert(
+                identity,
+                CachedTrayImage {
+                    image: image.clone(),
+                    last_used: self.clock,
+                    bytes,
+                },
+            );
+        }
+        Ok(image)
+    }
 }
 
 pub fn hit_test(slots: &[WorkspaceSlot], x: f32, y: f32) -> Option<i64> {
@@ -84,11 +166,13 @@ fn contains(bounds: Bounds, x: f32, y: f32) -> bool {
 pub fn build(
     snapshot: &WorkspaceSnapshot,
     monitor_name: &str,
-    width: u32,
-    height: u32,
+    size: (u32, u32),
     shown: u32,
     clock: &Clock,
+    status: &BarStatus,
+    tray_images: &mut TrayImageCache,
 ) -> Result<WorkspacePanel> {
+    let (width, height) = size;
     snapshot.validate()?;
     ensure!(
         (60..=512).contains(&width) && height >= 240 && (1..=32).contains(&shown),
@@ -318,7 +402,8 @@ pub fn build(
         });
         y += card_height + (if occupied == Some(true) { 25.0 } else { 12.0 }) * slot_scale;
     }
-    let controls = append_controls(&mut nodes, w, h, clock);
+    let tray_items = append_live_status(&mut nodes, status, w, tray_images)?;
+    let controls = append_controls(&mut nodes, w, h, clock, status);
     Ok(WorkspacePanel {
         panel: Panel {
             scene: Scene::new(nodes)?,
@@ -326,6 +411,7 @@ pub fn build(
         },
         slots,
         controls,
+        tray_items,
     })
 }
 
@@ -334,6 +420,8 @@ pub fn unavailable(
     height: u32,
     message: &str,
     clock: &Clock,
+    status: &BarStatus,
+    tray_images: &mut TrayImageCache,
 ) -> Result<WorkspacePanel> {
     let w = width as f32;
     let h = height as f32;
@@ -359,7 +447,8 @@ pub fn unavailable(
             .wrap(),
         ),
     ];
-    let controls = append_controls(&mut nodes, w, h, clock);
+    let tray_items = append_live_status(&mut nodes, status, w, tray_images)?;
+    let controls = append_controls(&mut nodes, w, h, clock, status);
     Ok(WorkspacePanel {
         panel: Panel {
             scene: Scene::new(nodes)?,
@@ -367,21 +456,136 @@ pub fn unavailable(
         },
         slots: Vec::new(),
         controls,
+        tray_items,
     })
 }
 
-fn append_controls(nodes: &mut Vec<Node>, w: f32, h: f32, clock: &Clock) -> Vec<BarControl> {
+fn append_controls(
+    nodes: &mut Vec<Node>,
+    w: f32,
+    h: f32,
+    clock: &Clock,
+    status: &BarStatus,
+) -> Vec<BarControl> {
+    let network = bar_status::available(&status.network)
+        .and_then(|state| {
+            state
+                .active_connections
+                .iter()
+                .find(|connection| connection.state == crate::network::ActiveState::Activated)
+        })
+        .map_or_else(
+            || {
+                unavailable_or(
+                    "Net",
+                    status.network.status == crate::services::Status::Unavailable,
+                )
+            },
+            |connection| compact(&connection.id, 10),
+        );
+    let audio = bar_status::available(&status.audio)
+        .and_then(|state| {
+            state.nodes.iter().find(|node| {
+                node.kind == crate::audio::Kind::Sink
+                    && node.ready
+                    && Some(node.name.as_str()) == state.defaults.sink.as_deref()
+            })
+        })
+        .map_or_else(
+            || {
+                unavailable_or(
+                    "Audio",
+                    status.audio.status == crate::services::Status::Unavailable,
+                )
+            },
+            |node| {
+                let volume = node
+                    .channel_volumes_linear
+                    .as_ref()
+                    .filter(|values| !values.is_empty())
+                    .map(|values| {
+                        (values.iter().map(|value| value.cbrt()).sum::<f32>() / values.len() as f32
+                            * 100.0)
+                            .round() as u32
+                    });
+                match (node.mute, volume) {
+                    (Some(true), _) => "Mute".into(),
+                    (_, Some(value)) => format!("{value}%"),
+                    _ => "Audio".into(),
+                }
+            },
+        );
+    let bluetooth = bar_status::available(&status.bluetooth)
+        .map(|state| {
+            format!(
+                "BT {}",
+                state
+                    .devices
+                    .iter()
+                    .filter(|device| device.connected)
+                    .count()
+            )
+        })
+        .unwrap_or_else(|| {
+            unavailable_or(
+                "BT",
+                status.bluetooth.status == crate::services::Status::Unavailable,
+            )
+        });
+    let battery = bar_status::available(&status.power).map_or_else(
+        || {
+            unavailable_or(
+                "Bat",
+                status.power.status == crate::services::Status::Unavailable,
+            )
+        },
+        |state| match &state.display {
+            crate::upower::DisplayState::Absent => "AC".into(),
+            crate::upower::DisplayState::Present {
+                charge: crate::upower::Charge::Percentage { value },
+                ..
+            } => format!("{}%", value.round() as u32),
+            crate::upower::DisplayState::Present {
+                charge: crate::upower::Charge::Coarse { level },
+                ..
+            } => format!("{level:?}"),
+            crate::upower::DisplayState::Present { .. } => "Battery ?".into(),
+        },
+    );
+    let tray = bar_status::available(&status.tray).map_or_else(
+        || {
+            unavailable_or(
+                "Tray",
+                status.tray.status == crate::services::Status::Unavailable,
+            )
+        },
+        |state| format!("Tray {}", state.items.len()),
+    );
+    let task_label = bar_status::available(&status.tasks).map_or_else(
+        || "Tasks ?".to_owned(),
+        |state| {
+            if state.pomodoro.enabled && (state.pomodoro.clocked_in || state.pomodoro.on_break) {
+                format_duration(std::time::Duration::from_secs(
+                    status.task_remaining_seconds,
+                ))
+            } else {
+                "Tasks".to_owned()
+            }
+        },
+    );
     let controls = [
-        (BarControlKind::Apps, "Apps"),
-        (BarControlKind::Windows, "Win"),
-        (BarControlKind::Network, "Net"),
-        (BarControlKind::Audio, "Audio"),
-        (BarControlKind::Media, "Media"),
-        (BarControlKind::Bluetooth, "BT"),
-        (BarControlKind::Notifications, "Notif"),
-        (BarControlKind::Tray, "Tray"),
-        (BarControlKind::Display, "Screen"),
-        (BarControlKind::Capture, "Capture"),
+        (BarControlKind::Apps, "Apps".to_string()),
+        (BarControlKind::Windows, "Win".to_string()),
+        (BarControlKind::Network, network),
+        (BarControlKind::Audio, audio),
+        (BarControlKind::Media, "Media".into()),
+        (BarControlKind::Bluetooth, bluetooth),
+        (BarControlKind::Notifications, "Notif".into()),
+        (BarControlKind::Tray, tray),
+        (BarControlKind::Display, "Screen".into()),
+        (BarControlKind::Capture, "Capture".into()),
+        (BarControlKind::Battery, battery),
+        (BarControlKind::Tasks, task_label),
     ]
     .into_iter()
     .enumerate()
@@ -402,17 +606,20 @@ fn append_controls(nodes: &mut Vec<Node>, w: f32, h: f32, clock: &Clock) -> Vec<
             1.0,
             [0.52, 0.42, 0.29, 0.55],
         ));
-        nodes.push(Node::Text(Label::new(
-            label,
-            [
-                bounds.x + 2.0,
-                bounds.y + 2.0,
-                bounds.width - 4.0,
-                bounds.height - 1.0,
-            ],
-            11.0,
-            [243, 231, 201, 255],
-        )));
+        nodes.push(Node::Text(
+            Label::new(
+                label,
+                [
+                    bounds.x + 2.0,
+                    bounds.y + 2.0,
+                    bounds.width - 4.0,
+                    bounds.height - 1.0,
+                ],
+                11.0,
+                [243, 231, 201, 255],
+            )
+            .ellipsis(),
+        ));
         BarControl { kind, bounds }
     })
     .collect::<Vec<_>>();
@@ -431,6 +638,88 @@ fn append_controls(nodes: &mut Vec<Node>, w: f32, h: f32, clock: &Clock) -> Vec<
         [243, 231, 201, 255],
     )));
     controls
+}
+
+fn append_live_status(
+    nodes: &mut Vec<Node>,
+    status: &BarStatus,
+    width: f32,
+    tray_images: &mut TrayImageCache,
+) -> Result<Vec<TrayItemControl>> {
+    let mut y = 88.0;
+    match bar_status::available(&status.active_window) {
+        Some(state) => {
+            nodes.push(Node::Text(
+                Label::new(
+                    compact(&state.title, 48),
+                    [2.0, y, width - 4.0, 13.0],
+                    8.0,
+                    [243, 231, 201, 255],
+                )
+                .ellipsis(),
+            ));
+            y += 14.0;
+        }
+        None if status.active_window.status == crate::services::Status::Unavailable => {
+            nodes.push(Node::Text(Label::new(
+                "Window ?",
+                [2.0, y, width - 4.0, 13.0],
+                8.0,
+                [217, 195, 145, 255],
+            )));
+            y += 14.0;
+        }
+        None => {}
+    }
+    let Some(tray) = bar_status::available(&status.tray) else {
+        return Ok(Vec::new());
+    };
+    let max_items = ((width - 4.0) / 16.0).floor().max(0.0) as usize;
+    let mut hits = Vec::new();
+    for (index, item) in tray.items.iter().take(max_items.min(8)).enumerate() {
+        let Some(icon) = item.icon.as_ref().or(item.attention_icon.as_ref()) else {
+            continue;
+        };
+        let bounds = Bounds::new(2.0 + index as f32 * 16.0, y, 14.0, 14.0);
+        let identity = TrayIdentity {
+            session: tray.session.clone(),
+            service: item.service.clone(),
+            owner: item.owner.clone(),
+            path: item.path.clone(),
+        };
+        nodes.push(Node::Image {
+            bounds,
+            image: tray_images.image(identity, icon)?,
+            source: Bounds::new(0.0, 0.0, icon.width as f32, icon.height as f32),
+            opacity: 1.0,
+        });
+        hits.push(TrayItemControl {
+            bounds,
+            session: tray.session.clone(),
+            service: item.service.clone(),
+            owner: item.owner.clone(),
+            path: item.path.clone(),
+            item_is_menu: item.item_is_menu,
+        });
+    }
+    Ok(hits)
+}
+
+fn compact(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn unavailable_or(label: &str, unavailable: bool) -> String {
+    if unavailable {
+        format!("{label} ?")
+    } else {
+        label.into()
+    }
+}
+
+fn format_duration(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
 fn slot_extent(snapshot: &WorkspaceSnapshot, id: i64) -> f32 {
@@ -518,7 +807,8 @@ fn image(asset: &ImageAsset, bounds: Bounds) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, contains, hit_test};
+    use super::{TrayIdentity, TrayImageCache, build, contains, hit_test};
+    use crate::bar_status::BarStatus;
     use crate::workspaces::{Monitor, Workspace, WorkspaceSnapshot};
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -562,17 +852,46 @@ mod tests {
     }
 
     #[test]
+    fn tray_image_cache_reuses_exact_pixels_and_replaces_changed_pixels() -> anyhow::Result<()> {
+        let mut cache = TrayImageCache::default();
+        let identity = TrayIdentity {
+            session: "session".into(),
+            service: ":1.20".into(),
+            owner: ":1.20".into(),
+            path: "/StatusNotifierItem".into(),
+        };
+        let icon = crate::tray::Icon {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        };
+        let first = cache.image(identity.clone(), &icon)?;
+        let unchanged = cache.image(identity.clone(), &icon)?;
+        assert_eq!(first, unchanged);
+
+        let changed_icon = crate::tray::Icon {
+            rgba: vec![40, 50, 60, 255],
+            ..icon
+        };
+        let changed = cache.image(identity, &changed_icon)?;
+        assert_ne!(first, changed);
+        assert_eq!(cache.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn fixed_slots_keep_excess_active_and_special_workspaces_visible() {
         let view = build(
             &snapshot(),
             "DP-1",
-            120,
-            1200,
+            (120, 1200),
             7,
             &super::Clock {
                 date: "Thu 3".into(),
                 time: "12:34".into(),
             },
+            &BarStatus::unavailable(),
+            &mut TrayImageCache::default(),
         )
         .expect("panel");
         assert_eq!(
@@ -598,13 +917,14 @@ mod tests {
             build(
                 &snapshot(),
                 "missing",
-                120,
-                1200,
+                (120, 1200),
                 7,
                 &super::Clock {
                     date: "Thu 3".into(),
                     time: "12:34".into()
-                }
+                },
+                &BarStatus::unavailable(),
+                &mut TrayImageCache::default(),
             )
             .is_err()
         );
@@ -612,13 +932,14 @@ mod tests {
             build(
                 &snapshot(),
                 "DP-1",
-                120,
-                240,
+                (120, 240),
                 7,
                 &super::Clock {
                     date: "Thu 3".into(),
                     time: "12:34".into()
-                }
+                },
+                &BarStatus::unavailable(),
+                &mut TrayImageCache::default(),
             )
             .is_err()
         );
@@ -627,13 +948,14 @@ mod tests {
         let view = build(
             &state,
             "DP-1",
-            120,
-            1200,
+            (120, 1200),
             7,
             &super::Clock {
                 date: "Thu 3".into(),
                 time: "12:34".into(),
             },
+            &BarStatus::unavailable(),
+            &mut TrayImageCache::default(),
         )
         .expect("unknown workspace");
         assert!(
@@ -648,13 +970,14 @@ mod tests {
         let view = build(
             &snapshot(),
             "DP-1",
-            120,
-            1200,
+            (120, 1200),
             7,
             &super::Clock {
                 date: "Thu 3".into(),
                 time: "12:34".into(),
             },
+            &BarStatus::unavailable(),
+            &mut TrayImageCache::default(),
         )
         .expect("panel");
         let first = &view.slots[0].bounds;
@@ -677,13 +1000,14 @@ mod tests {
         let view = build(
             &snapshot(),
             "DP-1",
-            120,
-            1200,
+            (120, 1200),
             7,
             &super::Clock {
                 date: "Thu 3".into(),
                 time: "12:34".into(),
             },
+            &BarStatus::unavailable(),
+            &mut TrayImageCache::default(),
         )
         .expect("panel");
         let audio = view
@@ -728,6 +1052,8 @@ mod tests {
                 date: "Thu 3".into(),
                 time: "12:34".into(),
             },
+            &BarStatus::unavailable(),
+            &mut TrayImageCache::default(),
         )
         .expect("status panel");
         assert!(view.slots.is_empty());
@@ -746,7 +1072,9 @@ mod tests {
                 super::BarControlKind::Notifications,
                 super::BarControlKind::Tray,
                 super::BarControlKind::Display,
-                super::BarControlKind::Capture
+                super::BarControlKind::Capture,
+                super::BarControlKind::Battery,
+                super::BarControlKind::Tasks,
             ]
         );
         assert_eq!(
@@ -761,13 +1089,14 @@ mod tests {
             let view = build(
                 &snapshot(),
                 "DP-1",
-                60,
-                height,
+                (60, height),
                 7,
                 &super::Clock {
                     date: "Thu 3".into(),
                     time: "12:34".into(),
                 },
+                &BarStatus::unavailable(),
+                &mut TrayImageCache::default(),
             )
             .expect("responsive bar");
             let controls_top = view.controls[0].bounds.y;
@@ -801,7 +1130,9 @@ mod tests {
                     super::BarControlKind::Notifications,
                     super::BarControlKind::Tray,
                     super::BarControlKind::Display,
-                    super::BarControlKind::Capture
+                    super::BarControlKind::Capture,
+                    super::BarControlKind::Battery,
+                    super::BarControlKind::Tasks,
                 ]
             );
             assert!(

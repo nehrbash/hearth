@@ -128,6 +128,7 @@ fn font_system(include_system_fonts: bool) -> FontSystem {
         include_bytes!("../assets/fonts/DejaVuSans.ttf").as_slice(),
         include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf").as_slice(),
         include_bytes!("../assets/fonts/DejaVuSerif.ttf").as_slice(),
+        include_bytes!("../assets/fonts/NotoColorEmoji.ttf").as_slice(),
     ] {
         database.load_font_data(bytes.to_vec());
     }

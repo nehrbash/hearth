@@ -46,7 +46,7 @@
     (when (zero? pid)
       (dup2 (fileno (open err (logior O_WRONLY O_CREAT O_TRUNC) #o600)) 2)
       (for-each (lambda (e) (setenv (car e) (cdr e))) env)
-      (execlp "guile" "guile" "-L" "scheme" "-c" "(use-modules (stage-ui)) (stage-main (cdr (command-line)))" socket "--inspect" "tests/stage-mock-inspect" "--bridge"
+      (execlp "guile" "guile" "--no-auto-compile" "-L" "scheme" "-c" "(use-modules (stage-ui)) (stage-main (cdr (command-line)))" socket "--inspect" "tests/stage-mock-inspect" "--bridge"
               "guile" "--no-auto-compile" "-L" "scheme" "tests/stage-mock-bridge.scm" "s1" mode))
     pid))
 (define pid (spawn-controller path error-path "fail-initial-snapshot" '()))

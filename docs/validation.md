@@ -1,5 +1,61 @@
 # Validation evidence
 
+## Native desktop integration
+
+The desktop integration gate covers ordinary service windows, shared native
+button focus, launcher icons and search ranking, the service stream supervisor,
+bar status and the Emacs task observer. Strict all-target Clippy passed. The
+Rust suite passed 377 tests, including utility cancellation, stale selections,
+emoji shaping and exact snapshots. The added retained-window lifecycle check
+also passed with all eleven native stage checks.
+
+Ten desktop panels presented and closed on the live compositor. Renderer loss
+ends their controllers; shutdown signals are recorded outside callback error
+handlers so cleanup cannot be swallowed as a backend failure. This check opened
+read-only views and performed no service actions. The ordinary-window fixture
+also preserved its scene across suspend/resume and closed cleanly.
+
+Dashboard workspace and task fixtures were inspected at 720×760, scale 1.
+Their shared synthetic envelopes are in `tests/dashboard-fixtures.scm`; generate
+nodes with `tests/dashboard_fixture.scm` and render with `hearth stage snapshot`.
+The task countdown follows the Emacs snapshot timestamp without changing its
+phase. These renders establish layout coverage, not complete Burl visual parity.
+
+All six review scopes ran. Verified findings addressed worker exit/result races,
+bounded shutdown, icon lookup work on the request path, native focus redraws,
+stale typing during cosmetic patches, tray image reuse and authoritative task
+state. The integration does not retire Quickshell; the remaining gate is in
+[desktop parity](desktop-parity.md).
+
+Scheme suites use a fresh `XDG_CACHE_HOME` and disable automatic compilation in
+fixture subprocesses. `--no-auto-compile` alone still permits old cached record
+accessors, and compilation inside a timed fixture obscures the behavior it tests.
+
+Clipboard and emoji fixtures were inspected at 720×760, scale 1; generate them
+with `tests/launcher_fixture.scm`. The synthetic clipboard view also presented
+and closed on the compositor. The clipboard backend was replaced with a fixture;
+no real clipboard contents or history were changed.
+
+The additional review pass found and fixed stale clipboard row identities,
+cross-provider failure handling, helper descendant cleanup, repeated JSON
+encoding, and permission controls whose keys survived a changed request.
+Conversation controls share one adapter and reject activations from a frame
+whose replacement is still awaiting acknowledgment. Text layout and process
+launching use Guile's native spawn API, including calls from worker threads.
+
+| Review scope | Verified findings | Coverage limit |
+| --- | ---: | --- |
+| Correctness | 7 | Real agent prompts and permissions were not exercised |
+| Security | 1 | Synthetic clipboard and conversation data only |
+| Architecture | 1 | Per-window resource lifetime needs native checks |
+| Simplification | 2 | No long-running performance benchmark |
+| Tests | 2 | Focused fixtures and cleanup assertions |
+| Design | 1 | Retained controller design requires lifecycle evidence |
+
+The design review rejected terminating a controlling chat on window close:
+Weft would abandon its controller and decline subsequent permissions. Window
+visibility must remain separate from draft and broker attachment lifetime.
+
 Latency targets and the final-state soak passed using `target/release/hearth`
 on the local NVIDIA GeForce RTX 3070 Ti/Vulkan renderer, on output DP-3 at 60 Hz.
 The widget and Weft push proofs used the debug binary. Measurements time receipt

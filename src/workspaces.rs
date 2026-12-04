@@ -37,6 +37,12 @@ pub struct WorkspaceSnapshot {
     pub workspaces: Vec<Workspace>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveClient {
+    pub title: String,
+    pub class: String,
+}
+
 impl WorkspaceSnapshot {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -187,6 +193,42 @@ impl Instance {
             "Monitor/workspace selection changed during inspection"
         );
         Ok(after)
+    }
+
+    pub fn active_client(&self) -> Result<Option<ActiveClient>> {
+        let bytes = request(&self.directory.join(".socket.sock"), b"j/activewindow")?;
+        decode_active_client(&bytes)
+    }
+}
+
+fn decode_active_client(bytes: &[u8]) -> Result<Option<ActiveClient>> {
+    ensure!(
+        bytes.len() <= MAX_BYTES,
+        "Active client reply exceeds 1 MiB"
+    );
+    #[derive(Deserialize)]
+    struct RawActiveClient {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        class: Option<String>,
+        #[serde(default, rename = "initialClass")]
+        initial_class: Option<String>,
+    }
+    let raw: RawActiveClient = serde_json::from_slice(bytes)?;
+    let class = raw.class.or(raw.initial_class).unwrap_or_default();
+    let title = raw.title.unwrap_or_else(|| class.clone());
+    ensure!(
+        title.len() <= 4096
+            && class.len() <= 4096
+            && !title.contains('\0')
+            && !class.contains('\0'),
+        "Active client text exceeds bounds"
+    );
+    if title.is_empty() && class.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(ActiveClient { title, class }))
     }
 }
 
@@ -682,6 +724,22 @@ mod tests {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     const MONITORS: &[u8] = br#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":12},"specialWorkspace":{"id":-98}}]"#;
     const WORKSPACES: &[u8] = br#"[{"id":12,"name":"writing","monitor":"DP-1","windows":2},{"id":-98,"name":"special:mini","monitor":"DP-1","windows":1}]"#;
+
+    #[test]
+    fn active_client_decoder_handles_empty_and_fallback_class() {
+        assert!(
+            decode_active_client(b"{}\n")
+                .expect("empty active client")
+                .is_none()
+        );
+        assert_eq!(
+            decode_active_client(br#"{"initialClass":"editor"}"#).expect("active client"),
+            Some(ActiveClient {
+                title: "editor".into(),
+                class: "editor".into(),
+            })
+        );
+    }
 
     #[test]
     fn discovers_current_display_and_rejects_ambiguous_or_stale_explicit_instances() {

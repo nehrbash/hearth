@@ -62,6 +62,17 @@ tests compare all four PNGs exactly.
 
 ## Interactive Scheme widget
 
+Use `hearth --window "Title" --size 744x784 --min-size 360x240 --ui-socket SOCKET
+--channel NAME --stage-control CONTROL_SOCKET` for a compositor-managed window. Window and
+fullscreen stage presentations share scene updates, native input, clipboard,
+frame inspection and suspension. The compositor owns window placement and
+resizing; Escape or a window-close request ends the window process. Service
+panels declare a 744×784 minimum to keep text and controls readable.
+
+`hearth panel NAME` opens a desktop service window. Application and window
+launchers use fullscreen overlays. Another panel invocation dismisses the
+current panel. The shared workspace stage has separate sockets and lifecycle.
+
 Run the renderer and the dedicated UI process in separate terminals:
 
 ```sh
@@ -111,7 +122,8 @@ guile -L scheme scheme/live.scm "$XDG_RUNTIME_DIR/hearth/ui.sock"
 ```
 
 The panel shows typed text, metric, table and wiring data. Text uses Glyphon and
-Cosmic Text, with bundled licensed DejaVu fonts for deterministic snapshots.
+Cosmic Text, with bundled licensed DejaVu and Noto Color Emoji fonts for
+consistent native measurement and deterministic snapshots.
 Long tables and excess zones have explicit preview limits. The socket wakes the
 Wayland loop only when data arrives; Scheme never runs in a frame callback.
 SIGINT/SIGTERM close the surface and remove the owned socket. Existing sockets
@@ -242,15 +254,20 @@ widgets; two PNGs verify a signal-driven update without manual invalidation.
 
 ## Workspace conversations
 
-Click an agent in the stage's participant list to open its existing conversation.
-History, tool activity, drafts and permission requests stay in a private native
-dialog. A busy conversation controlled elsewhere is read-only; an idle one can
-receive a prompt. The controlling dialog can cancel its turn and answer its
-permission requests.
+Click an agent in the stage's participant list to open its existing conversation
+in an independent native window. History, tool activity, drafts and permission
+requests stay private. A busy conversation controlled elsewhere is read-only;
+an idle one can receive a prompt. The controlling window can cancel its turn
+and answer its permission requests.
 
-Closing your running conversation hides it while it continues. **Open chat** or
-**Chat needs you** reopens it; clicking another participant opens that conversation
-without discarding the first. Idle and observing dialogs detach when closed.
+Close, Escape, and the compositor close button hide a conversation that has a
+draft, an outstanding request, or an owned running turn. Its controller keeps
+polling; clicking the participant or **Open chat** reopens the same conversation.
+**Chat needs you** identifies retained permission requests. Approvals require a
+fresh visible frame after reopening. Hidden idle windows without drafts detach
+and exit. Up to four visible or hidden windows are retained; opening another
+never evicts a draft or abandons a running turn. If the stage disconnects, a
+hidden retained window reappears so its conversation remains accessible.
 Connection loss preserves the draft and offers **Reconnect** for the same session.
 A prompt whose outcome is uncertain is restored for review and never resent
 automatically. **Discard draft** clears only the local composer.
@@ -264,7 +281,10 @@ acknowledges a public frame.
 `hearth panel apps` opens application search; `hearth panel windows` opens the
 window switcher. Type to filter, use the arrow keys to select, and press Enter
 to open the selection. The same panel host provides `audio`, `bluetooth`,
-`media`, `tray`, `notifications`, `network`, `display`, and `capture` views.
+`media`, `tray`, `notifications`, `network`, `display`, `capture`, `dashboard`
+and `cheatsheet` views. `hearth panel clipboard` filters clipboard history locally; `hearth panel
+emoji` searches the bundled catalog. Enter copies the selected entry. Clipboard
+deletion and clearing require confirmation.
 Escape closes the panel. Invoking another panel command while one is open dismisses it.
 
 The notification view connects to an existing Hearth notification server; it

@@ -9,13 +9,14 @@ fn workspace_bar_snapshot_preserves_named_and_special_slots() -> Result<()> {
     let view = workspace_panel::build(
         &state,
         "DP-1",
-        60,
-        1440,
+        (60, 1440),
         7,
         &workspace_panel::Clock {
             date: "Thu 3".into(),
             time: "12:34".into(),
         },
+        &hearth::bar_status::BarStatus::unavailable(),
+        &mut workspace_panel::TrayImageCache::default(),
     )?;
     assert_eq!(view.slots.len(), 9);
     assert!(view.slots.iter().any(|slot| slot.id == -98));

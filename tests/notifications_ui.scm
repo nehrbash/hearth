@@ -33,6 +33,10 @@
 (check (string-contains encoded "History (1)") "History count incorrect")
 (check (string-contains encoded "Active; popup hidden") "Hidden popup must remain distinguishable from history")
 (check (any (lambda (node) (equal? "image" (ui-field node "kind"))) (vector->list (nodes))) "RGBA notification image missing")
+(notifications-input! model
+  `((type . "input") (channel . "notifications") (epoch . 2) (seq . 1)
+    (event . "keypress") (name . "Return") (key . "active")) 2 1 1 send)
+(check (string-contains (scm->json-string (nodes)) "Active (3)") "Keyboard activation did not switch notification view")
 (define (input epoch seq)
   `((type . "input") (channel . "notifications") (epoch . ,epoch) (seq . ,seq) (event . "activate") (key . ,(resolved "1-action-0"))))
 (notifications-input! model (input 1 1) 2 1 1 send)
@@ -100,6 +104,10 @@
 (check (not (equal? old-global (resolved "clear-all"))) "Backend revision retained global mutation capture key")
 (define prior (length sent)) (notifications-activate! model old-key send)
 (check (= prior (length sent)) "Retired pressed command key executed against fresh state")
+(notifications-input! model
+  `((type . "input") (channel . "notifications") (epoch . 2) (seq . 1)
+    (event . "keypress") (name . "Return") (key . ,old-key)) 2 1 1 send)
+(check (= prior (length sent)) "Keyboard activation dispatched a retired notification command")
 (define before-restart (resolved "clear-all"))
 (feed `((type . "state") (snapshot . ,(change snapshot 'epoch "new-epoch"))))
 (check (not (equal? before-restart (resolved "clear-all"))) "Server restart retained global capture key")

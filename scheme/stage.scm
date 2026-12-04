@@ -9,6 +9,7 @@
   #:export (stage-protocol stage-kinds stage-kind-status stage-renderable-kinds
             stage-validate-snapshot make-stage stage-snapshot stage-generation stage-revision
             stage-connection stage-session stage-ui stage-ui-set! stage-bridge-state stage-notice stage-notice-set! stage-conversation stage-conversations stage-conversation-command!
+            stage-chat-windows stage-chat-windows-set! stage-chat-reapers stage-chat-reapers-set!
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
             stage-zone stage-driver-label stage-ports stage-kind-info
@@ -181,7 +182,7 @@
   s)
 
 (define-record-type <stage>
-  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight conversation)
+  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight conversation chat-windows chat-reapers)
   stage?
   (snapshot stage-snapshot set-stage-snapshot!)
   (connection stage-connection set-stage-connection!)
@@ -194,9 +195,11 @@
   (next-id stage-next-id set-stage-next-id!)
   (outbox stage-outbox set-stage-outbox!)
   (inflight stage-inflight set-stage-inflight!)
-  (conversation stage-conversations))
+  (conversation stage-conversations)
+  (chat-windows stage-chat-windows stage-chat-windows-set!)
+  (chat-reapers stage-chat-reapers stage-chat-reapers-set!))
 (define (stage-conversation st) (conversations-current (stage-conversations st)))
-(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f (make-conversations)))
+(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f (make-conversations) '() '()))
 (define (stage-ui-set! st ui) (set-stage-ui! st ui))
 (define (stage-notice-set! st text) (set-stage-notice! st text))
 (define (stage-set-viewport! st width height)
@@ -367,7 +370,9 @@
   (let ((old (stage-snapshot st)))
     (cond
       ((and old (equal? (f old "generation") (f snapshot "generation"))
-            (<= (f snapshot "revision") (f old "revision")))
+            (or (< (f snapshot "revision") (f old "revision"))
+                (and (= (f snapshot "revision") (f old "revision"))
+                     (not (eq? (stage-bridge-state st) 'awaiting-snapshot)))))
        #f)
       (else
        (let* ((same? (and old (equal? (f old "generation") (f snapshot "generation"))))
@@ -536,13 +541,13 @@
 
 (define (stage-spawn-bridge argv)
   (need (and (pair? argv) (every string? argv) (not (string-null? (car argv)))) "Bridge argv must be a nonempty string list")
-  (let ((pair (socketpair AF_UNIX SOCK_STREAM 0)))
-    (let ((pid (primitive-fork)))
-      (if (zero? pid)
-          (begin
-            (close-port (car pair))
-            (dup2 (fileno (cdr pair)) 0) (dup2 (fileno (cdr pair)) 1)
-            (catch #t (lambda () (apply execlp (car argv) argv))
-              (lambda _ (primitive-_exit 127))))
-          (begin (close-port (cdr pair)) (cons pid (car pair)))))))
-(define (primitive-_exit code) (primitive-exit code))
+  (let ((ports (socketpair AF_UNIX SOCK_STREAM 0)))
+    (catch #t
+      (lambda ()
+        (let ((pid (spawn (car argv) argv #:input (cdr ports) #:output (cdr ports))))
+          (close-port (cdr ports))
+          (cons pid (car ports))))
+      (lambda (key . args)
+        (for-each (lambda (port) (unless (port-closed? port) (close-port port)))
+                  (list (car ports) (cdr ports)))
+        (apply throw key args)))))

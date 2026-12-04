@@ -49,13 +49,14 @@ fn displayed_slot_bounds_capture_only_their_workspace_and_selected_output() {
     let view = workspace_panel::build(
         &state,
         "DP-1",
-        120,
-        1200,
+        (120, 1200),
         7,
         &workspace_panel::Clock {
             date: "Thu 3".into(),
             time: "12:34".into(),
         },
+        &hearth::bar_status::BarStatus::unavailable(),
+        &mut workspace_panel::TrayImageCache::default(),
     )
     .expect("panel");
     let slot = view
@@ -79,13 +80,14 @@ fn workspace_and_panel_controls_occupy_disjoint_targets() {
     let view = workspace_panel::build(
         &snapshot(),
         "DP-1",
-        60,
-        1440,
+        (60, 1440),
         7,
         &workspace_panel::Clock {
             date: "Thu 3".into(),
             time: "12:34".into(),
         },
+        &hearth::bar_status::BarStatus::unavailable(),
+        &mut workspace_panel::TrayImageCache::default(),
     )
     .expect("bar");
     let slot = &view.slots[0].bounds;
