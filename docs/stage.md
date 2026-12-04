@@ -50,7 +50,7 @@ Sent per zone after a scene change, presented receipt, visibility change or reco
 | `text` | wrapped string | |
 | `metric` | large number or string | |
 | `stats` | all labelled values, 4 per row, paged | |
-| `table` | header and rows; row click selects | `selection` out |
+| `table` | header and rows; row click selects; the highlighted row is the zone's `outputs.selection`, a local pick only bridging its unanswered request | `selection` out |
 | `form` | text, number, integer, choice, boolean fields; Return submits | `submit` out |
 | `controls` | all buttons, paged | `press` out |
 | `log`, `code` | last lines | |
@@ -83,6 +83,17 @@ Tables, form fields, choice lists, decision lists and effect payloads page throu
 A refused command keeps drafts and the open modal and shows the refusal until the next command is sent. A new generation keeps drafts only for zone ids that still exist.
 
 Colours are authored in sRGB and converted to the renderer's linear space when a node is emitted. Hover raises RGB and keeps alpha, and the scrim has no hover state.
+
+## Live panels
+
+A table that follows a saved value refreshes without a credentialed turn and keeps its selection:
+
+1. One credentialed call: `(saved-set! 'wx-table rows) (stage-follow! 'wx 'table 'wx-table)`.
+2. A host scheduler then updates it, with no credential and no agent turn: `weft workspace-eval "(saved-set! 'wx-table '((station temp) (north 4) (south 9)))"`.
+
+Each later change republishes the zone in the same evaluation under the binder's authority; an unchanged value does not. The sandbox has no clock-driven refresh, so the host's timer supplies time. A republish keeps the selection on the row with the same key (the `key` column of `{columns, rows, key}` data, else a unique first column) and re-delivers its row to routed inputs; a removed key clears them. `(stage-patch-rows! 'id #:upserts '(("north" 5)) #:deletes '("south"))` edits keyed rows in place.
+
+`(whoami)` tells a participant whether its connection is a verified participant and why not; refused stage writes carry the same reason.
 
 ## Routed inputs
 
