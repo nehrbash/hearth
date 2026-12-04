@@ -17,6 +17,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+// HEARTH_REQUIRE_DISPLAY makes a missing WAYLAND_DISPLAY fail instead of skip;
+// tests/nested-hyprland.sh sets both, so this guards manual runs and harness bugs.
+fn display_available() -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("HEARTH_REQUIRE_DISPLAY").is_none(),
+        "HEARTH_REQUIRE_DISPLAY is set but WAYLAND_DISPLAY is not"
+    );
+    false
+}
+
 fn form() -> Vec<Value> {
     vec![
         json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0.02,0.03,0.06,1]}),
@@ -37,7 +50,7 @@ fn private_frame_stays_private_until_a_public_scene_applies() -> Result<()> {
             }
         }
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !display_available() {
         eprintln!("private native stage test requires a Wayland display");
         return Ok(());
     }
@@ -221,7 +234,7 @@ fn retained_window_hides_and_reopens_on_the_same_connection() -> Result<()> {
 }
 
 fn ordinary_window_lifecycle(retain: bool) -> Result<()> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !display_available() {
         return Ok(());
     }
     struct Process(std::process::Child);

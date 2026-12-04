@@ -9,7 +9,8 @@ Rust suite passed 377 tests, including utility cancellation, stale selections,
 emoji shaping and exact snapshots. The added retained-window lifecycle check
 also passed with all eleven native stage checks.
 
-Ten desktop panels presented and closed on the live compositor. Renderer loss
+Ten desktop panels presented and closed on the owner's live compositor, as a
+manual check. Renderer loss
 ends their controllers; shutdown signals are recorded outside callback error
 handlers so cleanup cannot be swallowed as a backend failure. This check opened
 read-only views and performed no service actions. The ordinary-window fixture
@@ -256,3 +257,34 @@ sanitized Weft publication and clean controller/renderer/server teardown. The
 notification bus was private; no host notification ownership or compositor
 mutation occurred. The implementation review found no blocking issues.
 ADR-012 remains Proposed for owner review.
+
+
+## Real-window gate
+
+`tests/real-window.sh` runs the suites that open native windows
+(`stage_overlay`, `conversation_host`, `conversation_window_lifecycle`) inside a
+private nested Hyprland whose window is hidden from the owner's outputs. Any
+other command can run the same way:
+
+```sh
+tests/nested-hyprland.sh cargo test --release --test stage_overlay
+```
+
+The harness starts Home's `Hyprland` (Cellar builds lack the host GPU
+transformation) on the Wayland backend with a private `XDG_RUNTIME_DIR` under
+`/tmp`. Aquamarine has no headless primary backend, so a parent session is
+required. The parent window has class `aquamarine`; a parent window rule sends it
+to a special workspace without focus, and the harness also moves it there by PID
+(`HEARTH_NESTED_WORKSPACE`, default `special:hearth-tests`). It waits for the
+control and Wayland sockets and exports `WAYLAND_DISPLAY`,
+`HYPRLAND_INSTANCE_SIGNATURE` and `HEARTH_REQUIRE_DISPLAY=1` to the command
+only. `DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are unset. A trap kills the
+compositor's process group and removes the runtime directory on any exit.
+`HEARTH_REQUIRE_DISPLAY` makes the `stage_overlay` Rust tests fail instead of skip
+when `WAYLAND_DISPLAY` is missing; the Guile suites ignore it.
+`HEARTH_NESTED_KEEP_LOG=PATH` keeps the compositor log of a failed run.
+
+Not covered: the real compositor's multi-monitor layout, the owner's window
+rules and plugins, real focus and input devices, scanout and physical
+latency, and the NVIDIA direct-scanout path. Ten-panel presentation against
+the owner's live session remains a manual check.
