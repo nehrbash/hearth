@@ -8,16 +8,21 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Mutex, MutexGuard},
     sync::mpsc::{self, Receiver},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 
-struct Fixture(PathBuf);
+// Held for the fixture's lifetime: a fork in a parallel test inherits the fd writing a
+// fake executable, and exec of that file then fails with ETXTBSY.
+struct Fixture(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Fixture {
     fn new() -> Self {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -25,7 +30,7 @@ impl Fixture {
             std::process::id()
         ));
         fs::create_dir_all(&root).expect("create fixture");
-        Self(root)
+        Self(root, serial)
     }
 
     fn executable(&self, name: &str, body: &str) -> PathBuf {
