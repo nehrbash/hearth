@@ -26,7 +26,7 @@ use raw_window_handle::{
 };
 use serde_json::{Value, json};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     data_device_manager::{
         DataDeviceManagerState, WritePipe,
         data_device::{DataDevice, DataDeviceHandler},
@@ -615,6 +615,36 @@ pub enum KeyAction {
     Ignore,
 }
 
+/// Input rectangles (x, y, w, h) the stage data asks to keep interactive;
+/// `None` leaves the whole surface interactive.
+pub fn input_rects(data: Option<&Value>, logical: (u32, u32)) -> Option<Vec<[i32; 4]>> {
+    let list = data?.get("input_region")?.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let (lw, lh) = (f64::from(logical.0), f64::from(logical.1));
+    let mut out = Vec::new();
+    for rect in list.iter().take(INPUT_RECT_LIMIT) {
+        let Some(parts) = rect.as_array().filter(|p| p.len() == 4) else {
+            continue;
+        };
+        let nums: Vec<f64> = parts.iter().filter_map(Value::as_f64).collect();
+        if nums.len() != 4 || nums.iter().any(|n| !n.is_finite()) {
+            continue;
+        }
+        let x0 = nums[0].floor().clamp(0.0, lw);
+        let y0 = nums[1].floor().clamp(0.0, lh);
+        let x1 = (nums[0] + nums[2]).ceil().clamp(0.0, lw);
+        let y1 = (nums[1] + nums[3]).ceil().clamp(0.0, lh);
+        if x1 > x0 && y1 > y0 {
+            out.push([x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32]);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+const INPUT_RECT_LIMIT: usize = 256;
+
 fn is_paste_shortcut(keysym: Keysym, modifiers: &Modifiers) -> bool {
     modifiers.ctrl && !modifiers.alt && !modifiers.logo && matches!(keysym, Keysym::v | Keysym::V)
 }
@@ -822,6 +852,7 @@ struct Visible {
     configured: bool,
     logical: (u32, u32),
     output: Option<String>,
+    region: Option<Vec<[i32; 4]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -964,6 +995,7 @@ struct Stage {
     channel: String,
     monitor: Option<String>,
     channel_state: Option<Arc<ChannelSnapshot>>,
+    transparent: bool,
     interactive: InteractiveScene,
     presented: Option<Rendered>,
     frames: u64,
@@ -1286,7 +1318,7 @@ impl Stage {
                 layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
                 layer.set_margin(0, 0, 0, 0);
                 layer.set_exclusive_zone(-1);
-                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
                 Surface::Overlay(layer)
             }
             Presentation::Window {
@@ -1325,6 +1357,7 @@ impl Stage {
             configured: false,
             logical: self.last_logical.unwrap_or_else(|| self.nominal_size()),
             output: name.map(str::to_owned),
+            region: None,
         });
         Ok(())
     }
@@ -1437,6 +1470,7 @@ impl Stage {
         visible.configured = true;
         self.last_logical = Some(visible.logical);
         self.send_viewport();
+        self.apply_input_region();
         self.draw();
     }
 
@@ -1478,8 +1512,47 @@ impl Stage {
         if session_changed {
             self.send_viewport();
         }
+        self.apply_input_region();
         self.draw();
         Ok(())
+    }
+
+    fn apply_input_region(&mut self) {
+        if !self.transparent {
+            return;
+        }
+        let Some(visible) = self.visible.as_mut().filter(|v| v.configured) else {
+            return;
+        };
+        let Surface::Overlay(_) = &visible.role else {
+            return;
+        };
+        let rects = input_rects(
+            self.channel_state.as_ref().and_then(|s| s.data.as_ref()),
+            visible.logical,
+        );
+        if visible.region == rects {
+            return;
+        }
+        let wl = visible.role.wl_surface();
+        match &rects {
+            None => wl.set_input_region(None),
+            Some(list) => match Region::new(&self.compositor) {
+                Ok(region) => {
+                    for [x, y, w, h] in list {
+                        region.add(*x, *y, *w, *h);
+                    }
+                    wl.set_input_region(Some(region.wl_region()));
+                }
+                Err(error) => {
+                    self.record_error(format!("input region: {error}"));
+                    return;
+                }
+            },
+        }
+        if let Some(visible) = self.visible.as_mut() {
+            visible.region = rects;
+        }
     }
 
     fn advance(&mut self) -> Result<()> {
@@ -1517,7 +1590,17 @@ impl Stage {
             Err(error) => return Err(error.into()),
         };
         let view = frame.texture.create_view(&Default::default());
-        self.renderer.draw(&self.gpu, &view, &scene, size)?;
+        if self.transparent {
+            self.renderer.draw_with_clear(
+                &self.gpu,
+                &view,
+                &scene,
+                size,
+                wgpu::Color::TRANSPARENT,
+            )?;
+        } else {
+            self.renderer.draw(&self.gpu, &view, &scene, size)?;
+        }
         let animating = self.interactive.is_active();
         if animating && !self.frame_pending {
             self.frame_pending = true;
@@ -1698,6 +1781,14 @@ impl Stage {
             self.request_paste();
             return;
         }
+        if !repeat && mods.ctrl && event.keysym == Keysym::grave {
+            self.send_console_toggle();
+            return;
+        }
+        if event.keysym == Keysym::Escape && !repeat && self.console_open() {
+            self.send_key_press("Escape", &mods, repeat);
+            return;
+        }
         match translate_for_role(
             event.keysym,
             event.utf8.as_deref(),
@@ -1749,6 +1840,47 @@ impl Stage {
                     self.record_error(format!("{name} for {key} not delivered"));
                 }
             }
+        }
+    }
+
+    fn console_open(&self) -> bool {
+        self.channel_state
+            .as_ref()
+            .and_then(|s| s.data.as_ref())
+            .is_some_and(|d| d.get("console") == Some(&Value::Bool(true)))
+    }
+
+    fn send_console_toggle(&mut self) {
+        let Some(state) = self.channel_state.clone().filter(|s| s.connected) else {
+            return;
+        };
+        let extra = self.extra(&state, serde_json::Map::new());
+        if !self
+            .channel_listener
+            .send_input_event(&state, "console-handle", "activate", (0.0, 0.0), &extra)
+        {
+            self.record_error("console toggle not delivered");
+        }
+    }
+
+    fn send_key_press(&mut self, name: &str, mods: &Modifiers, repeat: bool) {
+        let Some(state) = self.channel_state.clone() else {
+            return;
+        };
+        let focused = self
+            .interactive
+            .focused()
+            .map_or_else(|| "console-handle".to_owned(), str::to_owned);
+        let mut object = serde_json::Map::new();
+        object.insert("name".into(), json!(name));
+        object.insert("modifiers".into(), json!(modifier_names(mods)));
+        object.insert("repeat".into(), json!(repeat));
+        let extra = self.extra(&state, object);
+        if !self
+            .channel_listener
+            .send_input_event(&state, &focused, "keypress", (0.0, 0.0), &extra)
+        {
+            self.record_error(format!("keypress {name} not delivered"));
         }
     }
 
@@ -2422,9 +2554,17 @@ pub fn run(options: StageOptions) -> Result<()> {
         &instance,
         Some(&probe_surface),
     ))?);
-    let template = probe_surface
+    let mut template = probe_surface
         .get_default_config(&gpu.adapter, NOMINAL_SIZE.0, NOMINAL_SIZE.1)
         .context("No supported surface configuration")?;
+    let transparent = matches!(options.presentation, Presentation::Overlay)
+        && probe_surface
+            .get_capabilities(&gpu.adapter)
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+    if transparent {
+        template.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    }
     drop(probe_surface);
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
@@ -2467,6 +2607,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         channel: options.channel,
         monitor: options.monitor,
         channel_state: None,
+        transparent,
         interactive,
         presented: None,
         frames: 0,
@@ -2645,6 +2786,30 @@ mod tests {
         );
         assert!(Command::parse(&json!({"command":"inspect","png":"/tmp/x.png"})).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn input_rects_absent_or_empty_is_whole_surface() {
+        assert_eq!(input_rects(None, (100, 100)), None);
+        assert_eq!(input_rects(Some(&json!({})), (100, 100)), None);
+        assert_eq!(
+            input_rects(Some(&json!({"input_region": []})), (100, 100)),
+            None
+        );
+    }
+
+    #[test]
+    fn input_rects_clamp_cap_and_reject_bad_values() {
+        let data = json!({"input_region": [[-10, -10, 30, 30], [90, 90, 50, 50], [0, 0, 0, 5], [0, 0, "x", 5], [1, 2, 3]]});
+        assert_eq!(
+            input_rects(Some(&data), (100, 100)),
+            Some(vec![[0, 0, 20, 20], [90, 90, 10, 10]])
+        );
+        let many: Vec<Value> = (0..300).map(|_| json!([0, 0, 1, 1])).collect();
+        let data = json!({"input_region": many});
+        assert_eq!(input_rects(Some(&data), (10, 10)).unwrap().len(), 256);
+        let all_bad = json!({"input_region": [[0, 0, 0, 0]]});
+        assert_eq!(input_rects(Some(&all_bad), (10, 10)), None);
     }
 
     #[test]
