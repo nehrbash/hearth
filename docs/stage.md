@@ -76,7 +76,7 @@ Approval is review-gated: the modal shows total lines and bytes, and "Approve ex
 
 ## Input
 
-Node keys are per-scene counters, except zone drag handles, which are keyed by zone index so a drag keeps its pointer capture; actions resolve through a table rebuilt with each scene. Text entry uses renderer `text` and `keypress` events on the focused field; `Escape` and `Tab` are handled by the renderer. While a modal is open, nothing behind it is focusable. On the arranging owner view, dragging a zone's header moves it and dragging its corner grip resizes it; the zone follows the pointer locally and one `layout` request is sent on release. Questions open only when the owner selects one under "Waiting for you".
+Node keys are per-scene counters, except zone drag handles, which are keyed by zone index so a drag keeps its pointer capture; actions resolve through a table rebuilt with each scene. Text entry uses renderer `text` and `keypress` events on the focused field; `Escape` and `Tab` are handled by the renderer. While a modal is open, nothing behind it is focusable. The Stage handle at the top left, Ctrl+` or Escape hides the console (header, sidebar and bay); zones and the handle then remain over the desktop and are the only input region. Modals take the whole surface again. On the arranging owner view, dragging a zone's header moves it and dragging its corner grip resizes it; the zone follows the pointer locally and one `layout` request is sent on release. Questions open only when the owner selects one under "Waiting for you".
 
 Tables, form fields, choice lists, decision lists and effect payloads page through one pager keyed by string (`effect:ID`, `detail:ID`, zone ids). Page position is per key and survives re-renders.
 

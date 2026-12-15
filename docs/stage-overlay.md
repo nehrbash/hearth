@@ -22,7 +22,15 @@ with exclusive keyboard interactivity on the `--monitor` output (or the
 compositor's choice) and answers after the first presented frame; `hide`
 destroys it. Scene, focus and producer connection persist across hide and show,
 and a producer connecting never maps the surface. Escape hides and is not
-forwarded. A closed surface (output removed) leaves the process hidden.
+forwarded, unless the channel `data` has `console: true`; then it goes to the
+focused node, or to `console-handle`. Ctrl+` activates `console-handle`. A closed
+surface (output removed) leaves the process hidden.
+
+When the compositor offers premultiplied alpha, the overlay clears to
+transparent. A non-empty `input_region` (`[[x, y, w, h], …]`, at most 256) in
+the channel `data` then limits input to those rectangles and makes keyboard
+interactivity on-demand, so clicks elsewhere reach the desktop. An absent or
+empty region restores the whole surface and exclusive keyboard focus.
 
 Before the first show, the reported size is the named output's logical size or
 1920x1080. Hiding keeps the last real size and scale.
