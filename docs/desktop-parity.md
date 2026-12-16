@@ -38,7 +38,7 @@ own acceptance work.
 | Dashboard | Battery, workspace, media, authoritative Emacs task cards and a System tab (CPU, memory, load, uptime from `/proc`) | Weather, artwork and explicit task actions |
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks and wallpaper selection |
-| Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test | Woodland visual parity, fingerprint, idle/lid triggers and physical checks at both output scales |
+| Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test; `hearth-idle` idle stages and lock-before-sleep | Woodland visual parity, fingerprint and physical checks at both output scales |
 | Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation | Native capture/clipboard action checks, share picker and recording |
 | Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet; reminders panel over the Emacs task observer; session panel with confirmed logout, suspend, reboot and power off | |
 
