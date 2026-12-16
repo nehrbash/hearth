@@ -32,7 +32,10 @@
                              (text-left 8) (text-width (- width text-left 8))
                              (text-height (- height 10)))
   (let ((button-color (theme-color style))
-        (label-color (theme-color (if enabled? 'text 'text-muted))))
+        (label-color (theme-color (case style
+                                    ((primary) 'on-primary)
+                                    ((danger) 'on-danger)
+                                    (else (if enabled? 'text 'text-muted))))))
     (list
       `((key . ,key) (kind . "group") (order . 3)
         (bounds . ,(vector 0 0 width height)) (offset . ,(vector x y))
