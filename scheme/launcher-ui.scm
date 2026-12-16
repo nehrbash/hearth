@@ -200,6 +200,7 @@
                              ((equal? kind "list_windows") "Loading windows…")
                              ((equal? kind "launch_app") "Opening application…")
                              ((equal? kind "focus_window") "Focusing window…")
+                             ((equal? kind "close_window") "Closing window…")
                              (else "Working…")))
     (set-error! model #f)
     (send (append `((request_id . ,id) (type . ,kind)) request))))
@@ -322,13 +323,28 @@
 
 (define (launcher-items model)
   (let* ((provider (provider-for (launcher-mode model)))
-         (items (provider-items model provider)))
-    (if (equal? (launcher-mode model) "clipboard")
-        (let ((query (launcher-query model)))
-          (filter (lambda (item)
-                    (string-contains (string-downcase (value item "preview" ""))
-                                     (string-downcase query))) items))
-        items)))
+         (items (provider-items model provider))
+         (query (string-downcase (launcher-query model))))
+    (define (matching text-of)
+      (filter (lambda (item) (string-contains (string-downcase (text-of item)) query)) items))
+    (cond
+      ((equal? (launcher-mode model) "clipboard")
+       (matching (lambda (item) (value item "preview" ""))))
+      ((equal? (launcher-mode model) "windows")
+       (matching (lambda (item) (string-append (value item "title" "") " "
+                                               (value item "class" "")))))
+      (else items))))
+
+(define (control-held? message)
+  (any (lambda (name) (and (string? name) (member (string-downcase name) '("control" "ctrl"))))
+       (modifier-list message)))
+
+(define (local-filter-status! model)
+  (let ((count (length (launcher-items model))))
+    (set-status! model
+      (if (equal? (launcher-mode model) "clipboard")
+          (format #f "~a matching clipboard entr~a" count (if (= count 1) "y" "ies"))
+          (format #f "~a matching window~a" count (if (= count 1) "" "s"))))))
 
 (define (item-identity model item)
   ((provider-identity (provider-for (launcher-mode model))) item))
@@ -432,13 +448,23 @@
                                (set-windows! model (result-list result "windows"))
                                (invalidate-items! model)
                                (set-truncated! model (field result "truncated"))
+                               ;; Windows arrive most recent first, so the
+                               ;; second is the one to switch back to.
                                (set-selected! model
-                                 (or (list-index (lambda (window) (field window "focused"))
-                                                 (launcher-windows model)) 0))
+                                 (if (> (length (launcher-windows model)) 1) 1 0))
                                (set-status! model (format #f "~a window~a~a"
                                                           (length (launcher-windows model))
                                                           (if (= (length (launcher-windows model)) 1) "" "s")
                                                           (if (truncated? model) " · some windows omitted" ""))))))
+                        ((equal? kind "close_window")
+                         (let ((address (field result "closed")))
+                           (set-windows! model (remove (lambda (window)
+                                                         (equal? (field window "address") address))
+                                                       (launcher-windows model)))
+                           (invalidate-items! model)
+                           (set-selected! model (max 0 (min (launcher-selected model)
+                                                            (- (length (launcher-items model)) 1))))
+                           (set-status! model "Window closed")))
                         ((or (equal? kind "launch_app") (equal? kind "focus_window"))
                          (set-status! model (if (equal? kind "launch_app")
                                                 "Application opened" "Window focused"))
@@ -518,23 +544,21 @@
 
 (define (launcher-input! model message send)
   (let ((event (field message "event")) (mode (launcher-mode model))
-        (previous-items (and (equal? (launcher-mode model) "clipboard")
+        (previous-items (and (member (launcher-mode model) '("clipboard" "windows"))
                              (launcher-items model))))
     (cond
       ((equal? event "text")
        (when (and (not (confirmation model))
-                  (member mode '("apps" "clipboard" "emoji"))
+                  (member mode '("apps" "windows" "clipboard" "emoji"))
                   (editor-input! (editor model) (value message "text" "") 4096))
          (set-pointer-layout! model #f)
          (set-selected! model 0)
          (set-error! model #f)
-         (if (equal? mode "clipboard")
+         (if (member mode '("clipboard" "windows"))
              (begin
                (unless (equal? previous-items (launcher-items model))
                  (invalidate-items! model))
-               (set-status! model
-                 (format #f "~a matching clipboard entr~a" (length (launcher-items model))
-                         (if (= (length (launcher-items model)) 1) "y" "ies"))))
+               (local-filter-status! model))
              (begin (set-deadline! model (+ (now-ms) 120))
                     (set-status! model "Waiting to search…")))))
       ((equal? event "keypress")
@@ -548,20 +572,25 @@
               (when (pair? items)
                 (begin-confirmation! model "clipboard-delete"
                                      (list-ref items (modulo (launcher-selected model) (length items)))))))
+           ((and (equal? mode "windows") (member name '("w" "W")) (control-held? message))
+            (let ((items (launcher-items model)))
+              (when (and (pair? items) (not (request-id model)))
+                (let ((window (list-ref items (modulo (launcher-selected model) (length items)))))
+                  (send-request! model send "close_window"
+                    `((instance . ,(field window "instance")) (address . ,(field window "address"))
+                      (pid . ,(field window "pid"))))))))
            ((member name '("Up" "ArrowUp")) (move-selection! model -1))
            ((member name '("Down" "ArrowDown")) (move-selection! model 1))
            ((equal? name "Return") (request-selection! model send))
-           ((and (member mode '("apps" "clipboard" "emoji"))
+           ((and (member mode '("apps" "windows" "clipboard" "emoji"))
                  (editor-key! (editor model) message))
             (set-pointer-layout! model #f)
             (set-selected! model 0)
-            (if (equal? mode "clipboard")
+            (if (member mode '("clipboard" "windows"))
                 (begin
                   (unless (equal? previous-items (launcher-items model))
                     (invalidate-items! model))
-                  (set-status! model
-                    (format #f "~a matching clipboard entr~a" (length (launcher-items model))
-                            (if (= (length (launcher-items model)) 1) "y" "ies"))))
+                  (local-filter-status! model))
                 (begin (set-deadline! model (+ (now-ms) 120))
                        (set-status! model "Waiting to search…")))))))
       ((equal? event "activate")
@@ -668,7 +697,9 @@
         ("mode-windows" "Windows" 1 "windows")
         ("mode-clipboard" "Clipboard" 2 "clipboard")
         ("mode-emoji" "Emoji" 3 "emoji")))
-    (when (or (provider-remote-search? provider) (equal? mode "clipboard"))
+    ;; Every mode needs the box: it holds keyboard focus, so without it the
+    ;; overlay drops every key but Escape.
+    (when (or (provider-remote-search? provider) (member mode '("clipboard" "windows")))
       (let* ((has-clear? (equal? mode "clipboard"))
              (search-width (if has-clear? (- pw 176) (- pw 48)))
              (text-width (max 1 (- search-width 24))))
@@ -777,7 +808,7 @@
         (label "utility-cancel-label" (+ bx 202) (+ by 100) 102 26 "Cancel" 14 text-color)))
     (label "footer" (+ x 24) (- (+ y ph) 32) (- pw 48) 22
            (cond ((equal? mode "apps") "↑ ↓ select · Enter open · Esc close")
-                 ((equal? mode "windows") "↑ ↓ select · Enter focus · Esc close")
+                 ((equal? mode "windows") "Type to filter · ↑ ↓ select · Enter focus · Ctrl+W close window · Esc close")
                  ((equal? mode "clipboard") "↑ ↓ select · Enter copy · Delete remove · Esc close")
                  (else "↑ ↓ select · Enter copy · Esc close")) 12 muted)
     (list->vector (reverse nodes))))

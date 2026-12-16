@@ -29,7 +29,7 @@ own acceptance work.
 | Controls | Burl Nocturne palette and frame, shared service buttons, native focus feedback and grapheme-aware editor | Physical keyboard and pointer checks at both output scales |
 | Windows | Shared renderer and controller transport for service panels, overlays and independent agent chat windows | Multi-window resource checks and responsive panel layout |
 | Bar | Hyprland workspaces, active window, clock, service status, tray icons with right-click dbusmenus, Emacs task countdown and [popouts](panels.md) beside the clicked control | Native visual comparison and status interaction checks |
-| Launcher | Weighted fuzzy search, private usage ranking, bounded lazy icons, GIO launch and guarded window focus | Additional scoped providers, configurable search preferences and physical selection checks |
+| Launcher | Weighted fuzzy search, private usage ranking, bounded lazy icons, GIO launch and guarded window focus; the windows mode is the window switcher (most recent first with the previous window selected, type to filter, Ctrl+W closes) | Additional scoped providers, configurable search preferences and physical selection checks |
 | Audio | PipeWire controls, Bluetooth connection workflow, pass-through volume OSD and bar popout | Popout layout sized for its content, keyboard operation |
 | Bluetooth | Discovery, pairing and device controls | Unified settings presentation and adapter lifecycle checks |
 | Media | Native MPRIS panel and guarded transport, seek and volume | Dashboard composition and artwork |
@@ -65,7 +65,7 @@ out. Rendering never advances a task phase or changes its preferences.
 
 The session panel offers lock, logout, suspend, reboot and power off through
 `hearth-desktop`, which maps each action name to a fixed command: `loginctl
-lock-session`, `hyprctl dispatch exit`, and `loginctl suspend`, `reboot` and
+lock-session`, Hyprland's exit dispatcher, and `loginctl suspend`, `reboot` and
 `poweroff` through elogind. Everything except lock requires
 an explicit Confirm step; Escape or Cancel abandons it.
 
