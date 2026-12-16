@@ -37,6 +37,7 @@ pub mod network;
 pub mod path;
 pub mod recording;
 pub mod share;
+pub mod wallpaper;
 pub mod weather;
 
 pub mod bluetooth;
