@@ -53,7 +53,9 @@
 
 (define adapter (make-desktop-service "dashboard" "/opt/hearth/bin"))
 (define workers (desktop-service-workers adapter))
-(check (= 4 (length workers)) "Dashboard adapter omitted a read-only worker")
+(check (= 5 (length workers)) "Dashboard adapter omitted a read-only worker")
+(check (equal? "/opt/hearth/bin/hearth-weather" (ui-field (list-ref workers 4) "program"))
+       "Weather worker executable path incorrect")
 (check (equal? #("upower") (ui-field (car workers) "arguments")) "UPower worker arguments wrong")
 (check (equal? #("mpris") (ui-field (cadr workers) "arguments")) "MPRIS worker arguments wrong")
 (check (equal? #("hyprland") (ui-field (caddr workers) "arguments")) "Hyprland worker arguments wrong")

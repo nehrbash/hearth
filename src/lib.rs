@@ -35,6 +35,7 @@ pub mod idle;
 pub mod mpris;
 pub mod network;
 pub mod path;
+pub mod weather;
 
 pub mod bluetooth;
 pub mod bluetooth_agent;

@@ -35,7 +35,7 @@ own acceptance work.
 | Media | Native MPRIS panel and guarded transport, seek and volume | Dashboard composition and artwork |
 | Notifications | Server, history, actions, images, fullscreen suppression and click-through popup toasts | Center, DND, explicit handover from the running server |
 | Tray | StatusNotifier and menu controllers | Bar integration and menus at each output scale |
-| Dashboard | Battery, workspace, media, authoritative Emacs task cards and a System tab (CPU, memory, load, uptime from `/proc`) | Weather, artwork and explicit task actions |
+| Dashboard | Battery, workspace, media, authoritative Emacs task cards, a System tab (CPU, memory, load, uptime from `/proc`) and an Open-Meteo Weather tab for a configured location | Artwork and explicit task actions |
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks and wallpaper selection |
 | Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test; `hearth-idle` idle stages and lock-before-sleep | Woodland visual parity, fingerprint and physical checks at both output scales |

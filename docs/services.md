@@ -166,6 +166,16 @@ the default sink's level and mute for 1.5 s on a stage overlay started with
 `input_region` `"none"`, so it takes neither pointer nor keyboard input.
 `tests/volume-osd.sh` checks it in a nested Hyprland.
 
+## Weather
+
+`hearth-weather` emits `weather` envelopes for the dashboard's Weather tab. It
+reads only `$XDG_CONFIG_HOME/hearth/weather.json`
+(`{"latitude": 51.5, "longitude": -0.12, "name": "Home", "unit": "celsius"}`;
+`unit` may be `fahrenheit`) and never geolocates. It fetches Open-Meteo with
+`curl` (`HEARTH_CURL` overrides the path) every 15 minutes, retries after two on
+failure, and repeats the last envelope every five seconds so the dashboard does
+not mark it stale. Without the file it reports the missing path as unavailable.
+
 ## SystemTray
 
 The [tray worker and Scheme controls](tray.md) cooperate with an existing
