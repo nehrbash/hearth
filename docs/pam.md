@@ -30,9 +30,8 @@ cancellation and deadlines without authenticating a real user or changing
 installation and activation remain with the owner.
 
 The UI supplies a paged on-screen keyboard for printable ASCII, bounded to 4096
-bytes. Physical keyboard capture, arbitrary Unicode entry and compositor
-session-lock integration are separate work. This panel cannot replace Burl's
-lock screen.
+bytes. This panel is not a lock screen; `hearth-lock` ([lock.md](lock.md)) uses
+the same supervisor with physical keyboard entry under `ext-session-lock-v1`.
 
 Run the renderer with `hearth --listen SOCKET --channel pam --size 720x760`, then
 the controller with `guile --no-auto-compile -L scheme scheme/pam-ui.scm SOCKET
