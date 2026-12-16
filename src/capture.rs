@@ -263,6 +263,8 @@ pub struct CaptureSnapshot {
     pub items: Vec<CaptureItem>,
     pub last_color: Option<String>,
     pub truncated: bool,
+    /// A `hearth-record` recording is running.
+    pub recording: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -359,6 +361,10 @@ impl<R: CommandRunner> CaptureAgent<R> {
             items,
             last_color: self.last_color.clone(),
             truncated,
+            recording: crate::recording::state_path()
+                .ok()
+                .and_then(|path| crate::recording::read_state(&path))
+                .is_some_and(|r| crate::recording::is_recorder(r.pid)),
         })
     }
 

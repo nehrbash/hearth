@@ -176,6 +176,23 @@ reads only `$XDG_CONFIG_HOME/hearth/weather.json`
 failure, and repeats the last envelope every five seconds so the dashboard does
 not mark it stale. Without the file it reports the missing path as unavailable.
 
+## Screen recording
+
+`hearth-record start [--select | --region WxH+X+Y] [--audio]` runs
+`gpu-screen-recorder` at 60 fps on the focused monitor, or on a `slurp`
+selection, and saves `~/Videos/Recordings/recording-YYYYmmdd-HHMMSS.mp4`.
+`--audio` adds the default output. `stop` sends SIGINT and waits for the file
+to finish; `status` prints the running recording as JSON. The state file is
+`$XDG_RUNTIME_DIR/hearth/recording.json` (`HEARTH_RECORD_STATE` overrides it),
+and `stop` signals the PID only while its command line is still the recorder.
+The recorder's stderr goes to `recording.log` beside it, and an early exit
+reports its error line. On Guix System the recorder needs
+`/run/current-system/profile/lib` for NVIDIA's `libcuda`; `hearth-record` adds
+it when `libcuda.so.1` is there.
+
+The capture panel's Record screen and Record region buttons call it with
+`--audio`, and switch to Stop recording while one runs.
+
 ## SystemTray
 
 The [tray worker and Scheme controls](tray.md) cooperate with an existing

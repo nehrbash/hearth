@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use hearth::{
-    capture::{CaptureAgent, CapturePaths, SystemCommandRunner},
+    capture::{CaptureAgent, CapturePaths, CaptureResult, SystemCommandRunner},
     services::ServiceEnvelope,
     stage_overlay,
 };
@@ -137,6 +137,52 @@ fn snapshot(agent: &mut CaptureAgent<SystemCommandRunner>, stop_fd: i32) -> Resu
     )
 }
 
+fn record_args(action: &str) -> Option<&'static [&'static str]> {
+    match action {
+        "record_screen" => Some(&["start", "--audio"]),
+        "record_region" => Some(&["start", "--select", "--audio"]),
+        "record_stop" => Some(&["stop"]),
+        _ => None,
+    }
+}
+
+/// Runs the sibling `hearth-record`; its last stdout line is the video path.
+fn record(args: &[&str]) -> Result<Option<CaptureResult>> {
+    let program = std::env::current_exe()?
+        .parent()
+        .context("Capture worker has no directory")?
+        .join("hearth-record");
+    let out = std::process::Command::new(program).args(args).output()?;
+    let text = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>()
+    };
+    let (status, message) = match (out.status.success(), args.first()) {
+        (true, Some(&"stop")) => (
+            "recording_saved",
+            format!("Recording saved to {}", text(&out.stdout)),
+        ),
+        (true, _) => ("recording", format!("Recording to {}", text(&out.stdout))),
+        (false, _) => (
+            "failed",
+            text(&out.stderr)
+                .trim_start_matches("hearth-record: ")
+                .to_owned(),
+        ),
+    };
+    Ok(Some(CaptureResult {
+        status: status.into(),
+        item: None,
+        color: None,
+        message: Some(message),
+    }))
+}
+
 fn request(
     agent: &mut CaptureAgent<SystemCommandRunner>,
     input: ActionInput,
@@ -163,7 +209,22 @@ fn request(
     )? {
         return Ok(());
     }
-    let action = if matches!(
+    let action = if let Some(args) = record_args(&input.action) {
+        // The panel stays hidden for a selection so it is never part of the target.
+        let run = || record(args);
+        if input.action == "record_region" {
+            match PanelLease::suspend() {
+                Err(_) => Err(anyhow::anyhow!("Could not suspend panel")),
+                Ok(mut panel) => {
+                    let result = run();
+                    let _ = panel.resume();
+                    result
+                }
+            }
+        } else {
+            run()
+        }
+    } else if matches!(
         input.action.as_str(),
         "capture_full" | "capture_region" | "pick_color"
     ) {

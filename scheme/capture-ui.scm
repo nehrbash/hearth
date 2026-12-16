@@ -125,6 +125,9 @@
     ((equal? key "capture-full") (send-action! model "capture_full" send))
     ((equal? key "capture-region") (send-action! model "capture_region" send))
     ((equal? key "pick-color") (send-action! model "pick_color" send))
+    ((equal? key "record-screen") (send-action! model "record_screen" send))
+    ((equal? key "record-region") (send-action! model "record_region" send))
+    ((equal? key "record-stop") (send-action! model "record_stop" send))
     ((equal? key "refresh") (set-status! model "History refreshes after each capture action"))
     ((item-id key "copy-")
      => (lambda (id) (send-action! model "copy_image" (lambda (request) (send (acons 'item_id id request))))))
@@ -181,14 +184,18 @@
     (let ((last-color (color-value (field snapshot "last_color"))))
       (when last-color (rect "capture-last-color" 510 116 28 26 last-color))
       (text "capture-last-color-label" 546 116 130 26 (or (field snapshot "last_color") "No color yet") 13 (theme-color 'text-muted)))
-    (text "capture-history-label" 44 164 632 26
+    (if (eq? #t (field snapshot "recording"))
+        (button "record-stop" "Stop recording" 44 156 300)
+        (begin (button "record-screen" "Record screen" 44 156 146)
+               (button "record-region" "Record region" 198 156 146)))
+    (text "capture-history-label" 44 208 632 26
           (format #f "Recent screenshots · ~a~a" (length history)
                   (if (field snapshot "truncated") "+" "")) 17 (theme-color 'text))
     (if (null? visible)
-        (text "capture-empty" 44 204 632 45 "No screenshots captured" 16 (theme-color 'text-muted))
+        (text "capture-empty" 44 248 632 45 "No screenshots captured" 16 (theme-color 'text-muted))
         (for-each
           (lambda (item index)
-            (let* ((id (field item "id")) (y (+ 202 (* index 58)))
+            (let* ((id (field item "id")) (y (+ 246 (* index 58)))
                    (saved? (field item "saved")))
               (text (string-append "capture-item-" id) 44 y 344 24
                     (string-append (field item "name") (if saved? " · saved" "")) 14 (theme-color 'text))
