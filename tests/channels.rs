@@ -348,14 +348,14 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         assert_eq!(client.reader.read_line(&mut String::new())?, 0);
     }
     let mut client = Client::raw(&path)?;
-    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path"]}))?;
+    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(7));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(8));
     assert!(
         reply["capabilities"]
             .as_array()
-            .is_some_and(|c| c.contains(&json!("path")))
+            .is_some_and(|c| c.contains(&json!("path")) && c.contains(&json!("layout")))
     );
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
     Ok(())
