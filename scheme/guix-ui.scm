@@ -9,7 +9,6 @@
 
 (define max-actions 8)
 (define max-log-lines 14)
-(define log-chars 100)
 
 (define (field value key) (and (list? value) (ui-field value key)))
 (define (items value) (cond ((vector? value) (vector->list value)) ((list? value) value) (else '())))
@@ -155,13 +154,13 @@
     (define (add node) (set! nodes (cons node nodes)))
     (define (label key x y w h text size color)
       (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
+             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
     (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
            (color . ,(theme-color 'background))))
     (add `((key . "guix-focus") (kind . "rect") (bounds . #(0 0 1 1))
            (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
     (label "guix-title" 24 18 480 38 "Guix" (assq-ref font-size 'extra-large) text-color)
-    (label "guix-status" 24 62 672 26 (clip (guix-ui-status model) 70)
+    (label "guix-status" 24 62 672 26 (guix-ui-status model)
            (assq-ref font-size 'larger) muted)
     (when (running model)
       (for-each add (scene-button-nodes "guix-cancel" 520 18 176 40 "Cancel" (not confirming)
@@ -172,7 +171,7 @@
           (add `((key . ,(string-append "guix-card-" id)) (kind . "rect")
                  (bounds . ,(vector 24 y 672 52))
                  (color . ,(theme-color (if (equal? id confirming) 'primary-soft 'surface)))))
-          (label (string-append "guix-name-" id) 40 (+ y 12) 480 26 (clip (cadr action) 40)
+          (label (string-append "guix-name-" id) 40 (+ y 12) 480 26 (cadr action)
                  (assq-ref font-size 'large) text-color)
           (for-each add (scene-button-nodes (string-append "guix-run-" id) 540 (+ y 6) 140 40
                                             (if (caddr action) "Choose…" "Run")
@@ -186,7 +185,7 @@
       (for-each
         (lambda (line index)
           (label (string-append "guix-log-" (number->string index)) 36 (+ top 8 (* index 18)) 648 18
-                 (clip line log-chars) (assq-ref font-size 'small) muted))
+                 line (assq-ref font-size 'small) muted))
         (log-lines model) (iota (length (log-lines model)))))
     (when confirming
       (let ((entry (find-action model confirming)))

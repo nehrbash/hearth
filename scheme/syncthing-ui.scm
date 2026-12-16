@@ -114,9 +114,6 @@
 
 (define (syncthing-ui-data model) '((surface . "syncthing")))
 
-(define (clip text limit)
-  (if (> (string-length text) limit) (string-append (substring text 0 (- limit 1)) "…") text))
-
 (define (join-parts parts) (string-join (filter string? parts) " · "))
 
 (define (plural count word) (format #f "~a ~a~a" count word (if (= count 1) "" "s")))
@@ -166,7 +163,7 @@
     (define (add node) (set! nodes (cons node nodes)))
     (define (label key x y w h text size color)
       (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
+             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
     (define (card key y h)
       (add `((key . ,key) (kind . "rect") (bounds . ,(vector 24 y 672 h))
              (color . ,(theme-color 'surface)))))
@@ -188,7 +185,7 @@
     (label "syncthing-status" 24 62 672 26 (header-status model) (assq-ref font-size 'larger) muted)
     (let ((problem (or (error-text model) (action-error model))))
       (when problem
-        (label "syncthing-error" 24 92 672 26 (clip problem 90) (assq-ref font-size 'normal)
+        (label "syncthing-error" 24 92 672 26 problem (assq-ref font-size 'normal)
                (theme-color 'danger))))
     (if (equal? (syncthing-ui-tab model) "folders")
         (let ((total (length (folders model))))
@@ -198,12 +195,12 @@
                      (suffix (number->string index)) (paused? (eq? (field folder "paused") #t)))
                 (card (string-append "syncthing-folder-card-" suffix) y 86)
                 (label (string-append "syncthing-folder-name-" suffix) 40 (+ y 10) 440 28
-                       (clip (or (text-field folder "name") (field folder "id")) 40)
+                       (or (text-field folder "name") (field folder "id"))
                        (assq-ref font-size 'large) text-color)
                 (label (string-append "syncthing-folder-state-" suffix) 40 (+ y 42) 440 20
                        (folder-detail folder) (assq-ref font-size 'normal) muted)
                 (label (string-append "syncthing-folder-path-" suffix) 40 (+ y 64) 440 18
-                       (clip (or (text-field folder "path") "") 64) (assq-ref font-size 'small) muted)
+                       (or (text-field folder "path") "") (assq-ref font-size 'small) muted)
                 (for-each add (scene-button-nodes (string-append "syncthing-scan-" suffix)
                                                   496 (+ y 25) 88 36 "Scan" (and (not blocked) (not paused?))
                                                   'surface-raised #:text-size (assq-ref font-size 'normal)))
@@ -220,7 +217,7 @@
                      (suffix (number->string index)))
                 (card (string-append "syncthing-device-card-" suffix) y 70)
                 (label (string-append "syncthing-device-name-" suffix) 40 (+ y 8) 440 26
-                       (clip (or (text-field device "name") (field device "id")) 40)
+                       (or (text-field device "name") (field device "id"))
                        (assq-ref font-size 'large) text-color)
                 (label (string-append "syncthing-device-state-" suffix) 40 (+ y 40) 440 20
                        (device-detail device (updated model)) (assq-ref font-size 'normal) muted)

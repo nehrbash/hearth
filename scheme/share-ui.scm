@@ -99,17 +99,12 @@
 (define (share-data model)
   `((sensitive . #t) (surface . "share")))
 
-(define (clip text limit)
-  (if (> (string-length text) limit)
-      (string-append (substring text 0 (- limit 1)) "…")
-      text))
-
 (define (share-nodes model)
   (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text)))
     (define (add node) (set! nodes (cons node nodes)))
     (define (label key x y w h text size color)
       (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
+             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
     (define (button key caption x y w style)
       (for-each add (scene-button-nodes key x y w 40 caption #t style
                                         #:text-size (assq-ref font-size 'larger))))
@@ -123,7 +118,7 @@
     (label "share-screens-heading" 24 100 300 24 "Screens" (assq-ref font-size 'large) text-color)
     (for-each
       (lambda (name index)
-        (button (format #f "share-screen-~a" index) (clip name 14)
+        (button (format #f "share-screen-~a" index) name
                 (+ 24 (* index 168)) 130 156 'primary-soft))
       (share-ui-screens model) (iota (length (share-ui-screens model))))
     (button "share-region" "Region…" 528 130 168 'surface)
@@ -137,9 +132,9 @@
               (add `((key . ,(string-append "share-card-" suffix)) (kind . "rect")
                      (bounds . ,(vector 24 y 672 52)) (color . ,(theme-color 'surface))))
               (label (string-append "share-class-" suffix) 40 (+ y 4) 480 22
-                     (clip (cadr window) 48) (assq-ref font-size 'large) text-color)
+                     (cadr window) (assq-ref font-size 'large) text-color)
               (label (string-append "share-name-" suffix) 40 (+ y 28) 480 20
-                     (clip (caddr window) 64) (assq-ref font-size 'normal) muted)
+                     (caddr window) (assq-ref font-size 'normal) muted)
               (button (string-append "share-window-" suffix) "Share" 560 (+ y 6) 120 'primary-soft)))
           (share-ui-windows model) (iota (length (share-ui-windows model)))))
     (button "share-cancel" "Cancel" 24 708 160 'surface)

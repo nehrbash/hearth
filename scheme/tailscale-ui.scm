@@ -144,26 +144,23 @@
 
 (define (tailscale-ui-data model) '((surface . "tailscale")))
 
-(define (clip text limit)
-  (if (> (string-length text) limit) (string-append (substring text 0 (- limit 1)) "…") text))
-
 (define (tailscale-ui-nodes model)
   (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
         (first (* (tailscale-ui-page model) page-size)))
     (define (add node) (set! nodes (cons node nodes)))
     (define (label key x y w h text size color)
       (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
+             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
     (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
            (color . ,(theme-color 'background))))
     (add `((key . "tailscale-focus") (kind . "rect") (bounds . #(0 0 1 1))
            (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
     (label "tailscale-title" 24 18 480 38 "Tailscale" (assq-ref font-size 'extra-large) text-color)
-    (label "tailscale-status" 24 62 480 26 (clip (tailscale-ui-status model) 60)
+    (label "tailscale-status" 24 62 480 26 (tailscale-ui-status model)
            (assq-ref font-size 'larger) muted)
     (let ((line (message-line model)))
       (when line
-        (label "tailscale-message" 24 92 672 26 (clip (car line) 90)
+        (label "tailscale-message" 24 92 672 26 (car line)
                (assq-ref font-size 'normal) (theme-color (cdr line)))))
     (for-each add (scene-button-nodes "tailscale-toggle" 520 18 176 40
                                       (if (running? model) "Disconnect" "Connect")
@@ -183,7 +180,7 @@
                      (bounds . ,(vector 24 y 672 56))
                      (color . ,(theme-color (if (peer-exit? peer) 'primary-soft 'surface)))))
               (label (string-append "tailscale-name-" suffix) 36 (+ y 5) 320 26
-                     (clip (peer-name peer) 28) (assq-ref font-size 'larger) text-color)
+                     (peer-name peer) (assq-ref font-size 'larger) text-color)
               (label (string-append "tailscale-detail-" suffix) 36 (+ y 31) 320 20
                      (string-join (filter (lambda (part) (not (string-null? part)))
                                           (list (peer-ip peer) (peer-connection peer)))

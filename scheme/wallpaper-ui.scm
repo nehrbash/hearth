@@ -102,16 +102,13 @@
 
 (define (wallpaper-ui-data model) '((surface . "wallpaper")))
 
-(define (clip text limit)
-  (if (> (string-length text) limit) (string-append (substring text 0 (- limit 1)) "…") text))
-
 (define (wallpaper-ui-nodes model)
   (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
         (first (* (wallpaper-ui-page model) wallpaper-page-size)))
     (define (add node) (set! nodes (cons node nodes)))
     (define (label key x y w h text size color)
       (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
+             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
     (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
            (color . ,(theme-color 'background))))
     (add `((key . "wallpaper-focus") (kind . "rect") (bounds . #(0 0 1 1))
@@ -136,7 +133,7 @@
                          "No preview" (assq-ref font-size 'normal) muted))
               (for-each add (scene-button-nodes (string-append "wallpaper-pick-" suffix)
                                                 (+ x 12) (+ y 132) 192 40
-                                                (clip (cadr entry) 20) (not (pending model))
+                                                (cadr entry) (not (pending model))
                                                 (if current? 'primary 'surface)
                                                 #:text-size (assq-ref font-size 'normal)))))))
       (iota wallpaper-page-size))

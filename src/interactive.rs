@@ -5,7 +5,8 @@ use crate::{
     scene::{
         Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
     },
-    text::Label,
+    scene_data::TextOverflow,
+    text::{Label, Overflow},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -401,6 +402,8 @@ struct Definition {
     text: String,
     #[serde(default = "font_size")]
     font_size: f32,
+    #[serde(default)]
+    overflow: TextOverflow,
     #[serde(default)]
     input: bool,
     #[serde(default)]
@@ -981,12 +984,20 @@ impl InteractiveScene {
                         bounds: Bounds::new(x, y, width, height),
                         color,
                     }),
-                    Kind::Text => output.push(Node::Text(Label::new(
-                        &definition.text,
-                        [x, y, width, height],
-                        definition.font_size * s,
-                        color.map(|v| (v * 255.0).round() as u8),
-                    ))),
+                    Kind::Text => {
+                        let mut label = Label::new(
+                            &definition.text,
+                            [x, y, width, height],
+                            definition.font_size * s,
+                            color.map(|v| (v * 255.0).round() as u8),
+                        );
+                        label.overflow = match definition.overflow {
+                            TextOverflow::Clip => Overflow::Clip,
+                            TextOverflow::Wrap => Overflow::Wrap,
+                            TextOverflow::Ellipsis => Overflow::Ellipsis,
+                        };
+                        output.push(Node::Text(label));
+                    }
                     Kind::Group => collect(scene, Some(&definition.key), offset, output)?,
                     Kind::Path => {
                         let shape = definition
@@ -1701,6 +1712,29 @@ mod tests {
         );
         scene.advance(Seconds::new(0.1)?);
         assert_eq!(first(&scene).bounds.y, 2.0);
+        Ok(())
+    }
+    #[test]
+    fn text_overflow_reaches_the_label() -> Result<()> {
+        let overflow_of = |value: Value| -> Result<Overflow> {
+            let mut scene = InteractiveScene::new();
+            let mut node = json!({"key":"t","kind":"text","bounds":[0,0,40,20],"text":"long"});
+            if !value.is_null() {
+                node["overflow"] = value;
+            }
+            scene.apply(&[node])?;
+            let ops = scene
+                .scene()?
+                .paint_ops(Bounds::new(0.0, 0.0, 100.0, 100.0));
+            match ops.as_slice() {
+                [crate::scene::PaintOp::Text(label)] => Ok(label.overflow),
+                other => anyhow::bail!("expected one text op, got {other:?}"),
+            }
+        };
+        assert_eq!(overflow_of(Value::Null)?, Overflow::Clip);
+        assert_eq!(overflow_of(json!("wrap"))?, Overflow::Wrap);
+        assert_eq!(overflow_of(json!("ellipsis"))?, Overflow::Ellipsis);
+        assert!(overflow_of(json!("fade")).is_err());
         Ok(())
     }
     #[test]

@@ -48,5 +48,5 @@
       `((key . ,(string-append key text-suffix)) (parent . ,key)
         (kind . "text") (order . 1)
         (bounds . ,(vector text-left text-top text-width text-height))
-        (text . ,label) (font_size . ,text-size) (color . ,label-color)
+        (text . ,label) (font_size . ,text-size) (color . ,label-color) (overflow . "ellipsis")
         (states . ((focus . ((color . ,(theme-color 'background))))))))))

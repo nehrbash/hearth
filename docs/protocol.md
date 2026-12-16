@@ -79,6 +79,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `offset` | Translation `[x,y]`, default `[0,0]` |
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
+| `overflow` | Text past `bounds`: `clip` (default), `wrap` at word or glyph boundaries, or `ellipsis` on one line at the shaped pixel width |
 | `input` | Enable hit testing, default false |
 | `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
