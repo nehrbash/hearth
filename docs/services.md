@@ -140,6 +140,15 @@ or invalid references fall back; remote URLs are never fetched. Inline RGBA
 keeps its existing 512×512 bound and is downsampled for the scene.
 Only the implemented `body` and `actions` capabilities are advertised.
 
+Popups render as toasts in a stage overlay on channel `notification-popups`:
+`hearth --stage --channel notification-popups --ui-socket UI --stage-control OVERLAY`,
+then `guile -L scheme scheme/notification-popups.scm UI CONTROL OVERLAY`. Up to four
+380×112 toasts stack at the top right; only their bounds take input, and the
+overlay is hidden while none show. A click invokes the `default` action or
+dismisses; × dismisses; up to two labelled actions get buttons. The channel is
+sensitive, so stage inspection refuses it. `tests/notification-popups.sh` runs the
+lifecycle in a nested Hyprland.
+
 Private-bus tests cover name refusal, replacement, stale actions, signals,
 expiry, persistence, slow subscribers, restart and shutdown. They never acquire
 the notification name on the user's session bus.
@@ -150,6 +159,12 @@ The [native audio worker and Scheme controls](audio.md) expose bounded device,
 node, volume, mute and default state. Weft observations use `hearth-pipewire`.
 Controls bind the current connection and node identity; tests use an isolated
 PipeWire daemon with synthetic input/output nodes.
+
+`hearth-audio --observe | guile -L scheme scheme/volume-osd.scm UI OVERLAY` flashes
+the default sink's level and mute for 1.5 s on a stage overlay started with
+`--channel volume-osd`. The first observation only primes it. The overlay sends
+`input_region` `"none"`, so it takes neither pointer nor keyboard input.
+`tests/volume-osd.sh` checks it in a nested Hyprland.
 
 ## SystemTray
 

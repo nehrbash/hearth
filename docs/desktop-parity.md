@@ -30,10 +30,10 @@ own acceptance work.
 | Windows | Shared renderer and controller transport for service panels, overlays and independent agent chat windows | Multi-window resource checks and responsive panel layout |
 | Bar | Hyprland workspaces, active window, clock, service status, tray icons and Emacs task countdown | Native visual comparison, selected-item tray menu popouts and status interaction checks |
 | Launcher | Weighted fuzzy search, private usage ranking, bounded lazy icons, GIO launch and guarded window focus | Additional scoped providers, configurable search preferences and physical selection checks |
-| Audio | PipeWire controls and Bluetooth connection workflow | Compact popout, volume OSD and keyboard operation |
+| Audio | PipeWire controls, Bluetooth connection workflow and pass-through volume OSD | Compact popout and keyboard operation |
 | Bluetooth | Discovery, pairing and device controls | Unified settings presentation and adapter lifecycle checks |
 | Media | Native MPRIS panel and guarded transport, seek and volume | Dashboard composition and artwork |
-| Notifications | Server, history, actions, images and fullscreen suppression | Popup lifecycle, center, DND, explicit handover from the running server |
+| Notifications | Server, history, actions, images, fullscreen suppression and click-through popup toasts | Center, DND, explicit handover from the running server |
 | Tray | StatusNotifier and menu controllers | Bar integration and menus at each output scale |
 | Dashboard | Battery, workspace, media and authoritative Emacs task cards | Weather, performance, artwork and explicit task actions |
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |

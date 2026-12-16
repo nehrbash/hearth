@@ -31,6 +31,9 @@ transparent. A non-empty `input_region` (`[[x, y, w, h], …]`, at most 256) in
 the channel `data` then limits input to those rectangles and makes keyboard
 interactivity on-demand, so clicks elsewhere reach the desktop. An absent or
 empty region restores the whole surface and exclusive keyboard focus.
+`"input_region": "none"` passes all input through and takes no keyboard. The
+keyboard mode is chosen before the surface's first commit, so showing a
+pass-through overlay never steals focus.
 
 Before the first show, the reported size is the named output's logical size or
 1920x1080. Hiding keeps the last real size and scale.
