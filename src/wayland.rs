@@ -1447,13 +1447,32 @@ impl PointerHandler for App {
                                 button: pressed_button,
                                 request,
                             } => {
-                                if button != pressed_button
-                                    || !self.tray_item_at(event.position).is_some_and(|item| {
+                                let has_menu = self
+                                    .tray_item_at(event.position)
+                                    .filter(|item| {
                                         item.service == request.service
                                             && item.owner == request.owner
                                             && item.path == request.path
                                     })
+                                    .map(|item| item.has_menu);
+                                let Some(has_menu) = has_menu else {
+                                    continue;
+                                };
+                                if button != pressed_button {
+                                    continue;
+                                }
+                                // Most items expect the host to draw their dbusmenu
+                                // rather than handle ContextMenu themselves.
+                                if has_menu
+                                    && matches!(
+                                        request.action,
+                                        crate::tray::Action::ContextMenu { .. }
+                                    )
                                 {
+                                    self.spawn_panel(
+                                        "tray",
+                                        Some(format!("{}\n{}", request.service, request.path)),
+                                    );
                                     continue;
                                 }
                                 if let Some(runtime) = &mut self.bar_runtime
@@ -1698,11 +1717,6 @@ impl App {
     }
 
     fn launch_panel(&mut self, kind: workspace_panel::BarControlKind) {
-        self.reap_panel_children();
-        if self.panel_children.len() >= MAX_PANEL_CHILDREN {
-            eprintln!("Panel launch limit reached");
-            return;
-        }
         let name = match kind {
             workspace_panel::BarControlKind::Apps => "apps",
             workspace_panel::BarControlKind::Windows => "windows",
@@ -1717,13 +1731,25 @@ impl App {
             workspace_panel::BarControlKind::Battery => "dashboard",
             workspace_panel::BarControlKind::Tasks => "dashboard",
         };
+        self.spawn_panel(name, None);
+    }
+
+    /// `tray_menu` is "SERVICE\nPATH" of an item whose menu the tray panel opens.
+    fn spawn_panel(&mut self, name: &str, tray_menu: Option<String>) {
+        self.reap_panel_children();
+        if self.panel_children.len() >= MAX_PANEL_CHILDREN {
+            eprintln!("Panel launch limit reached");
+            return;
+        }
         let result = std::env::current_exe()
             .map_err(anyhow::Error::from)
             .and_then(|executable| {
-                Command::new(executable)
-                    .args(["panel", name])
-                    .spawn()
-                    .map_err(anyhow::Error::from)
+                let mut command = Command::new(executable);
+                command.args(["panel", name]);
+                if let Some(menu) = &tray_menu {
+                    command.env("HEARTH_TRAY_MENU", menu);
+                }
+                command.spawn().map_err(anyhow::Error::from)
             });
         match result {
             Ok(child) => self.panel_children.push(child),

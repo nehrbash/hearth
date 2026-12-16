@@ -46,6 +46,10 @@ observation. The publisher strips icon bytes before saving `hearth-tray` and
 marks the state unavailable on EOF. The UI channel is sensitive, preventing a
 generic scene mirror from copying icons or unbounded menu content into Weft.
 
+In the workspace bar, a right click on an item that exports a dbusmenu opens
+the tray panel with that item's menu already open (`HEARTH_TRAY_MENU` carries
+`SERVICE\nPATH` to the panel); items without one get `ContextMenu`.
+
 Menus use both the application's layout revision and a local content epoch.
 The epoch also changes for property updates that leave the layout revision
 unchanged. Opening a menu calls `AboutToShow` and waits for refreshed state

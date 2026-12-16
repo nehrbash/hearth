@@ -155,12 +155,16 @@
                 (not (equal? status-before ((@@ (bluetooth-ui) status) model)))))))))
     ((tray)
      (let ((model (make-tray-ui)))
+       (let ((parts (string-split (or (getenv "HEARTH_TRAY_MENU") "") #\newline)))
+         (when (= 2 (length parts))
+           (tray-request-menu! model (car parts) (cadr parts))))
        (%make-desktop-service
         "desktop" model (list (worker bin-directory "tray" "hearth-tray" #()))
         tray-nodes tray-data
         (lambda (model worker-name message send!)
           (unless (equal? worker-name "tray") (error "Unknown tray worker" worker-name))
-          (tray-message! model (service-envelope message "tray")) #t)
+          (tray-message! model (service-envelope message "tray"))
+          (tray-open-requested! model (send-to send! "tray")) #t)
         (lambda (model key send!) (tray-activate! model key (send-to send! "tray")) #t)
         (lambda (model message channel epoch applied sequence send!)
           (and (equal? channel "desktop") (equal? (field message "channel") channel)

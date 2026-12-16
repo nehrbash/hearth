@@ -12,7 +12,8 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:export (make-tray-ui tray-message! tray-nodes tray-data tray-activate! tray-input!
-            tray-disconnected! tray-observation tray-publish! run-tray-ui))
+            tray-disconnected! tray-observation tray-publish! run-tray-ui
+            tray-request-menu! tray-open-requested!))
 
 (define (field value key) (and (list? value) (ui-field value key)))
 (define (require value message) (unless value (error message)))
@@ -73,13 +74,26 @@
   state)
 
 (define-record-type <tray-ui>
-  (%make-ui envelope pending serial view page selected parent menu-page status buttons menu-wait)
+  (%make-ui envelope pending serial view page selected parent menu-page status buttons menu-wait requested)
   tray-ui?
   (envelope envelope set-envelope!) (pending pending set-pending!) (serial serial set-serial!)
   (view view set-view!) (page page set-page!) (selected selected set-selected!)
   (parent parent set-parent!) (menu-page menu-page set-menu-page!)
-  (status status set-status!) (buttons buttons set-buttons!) (menu-wait menu-wait? set-menu-wait!))
-(define (make-tray-ui) (%make-ui #f #f 0 0 0 #f #f 0 "Waiting for status notifier host" '() #f))
+  (status status set-status!) (buttons buttons set-buttons!) (menu-wait menu-wait? set-menu-wait!)
+  (requested requested set-requested!))
+(define (make-tray-ui) (%make-ui #f #f 0 0 0 #f #f 0 "Waiting for status notifier host" '() #f #f))
+
+;; Opens SERVICE/PATH's menu once the item is first observed; the bar asks for
+;; this when the user right-clicks an item that exports a dbusmenu.
+(define (tray-request-menu! model service path) (set-requested! model (list service path)))
+(define (tray-open-requested! model send)
+  (let* ((target (requested model))
+         (item (and target (find (lambda (item) (equal? (list (field item "service") (field item "path")) target))
+                                 (items model))))
+         (root (and item (menu-root (field item "menu")))))
+    (when (and root (not (pending model)))
+      (set-requested! model #f)
+      (show-menu! model item (field root "id") send))))
 (define (items model)
   (let ((items (field (field (envelope model) "state") "items"))) (if (vector? items) (vector->list items) '())))
 (define (selected-item model) (find (lambda (item) (equal? (identity item) (selected model))) (items model)))

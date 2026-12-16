@@ -72,6 +72,8 @@ pub struct TrayItemControl {
     pub owner: String,
     pub path: String,
     pub item_is_menu: bool,
+    /// The item exports a dbusmenu that the host must draw.
+    pub has_menu: bool,
 }
 
 #[derive(Default)]
@@ -700,6 +702,7 @@ fn append_live_status(
             owner: item.owner.clone(),
             path: item.path.clone(),
             item_is_menu: item.item_is_menu,
+            has_menu: item.menu.is_some(),
         });
     }
     Ok(hits)

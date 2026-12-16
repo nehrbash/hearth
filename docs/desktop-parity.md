@@ -28,7 +28,7 @@ own acceptance work.
 | Workspace | Live participants, continuous private conversations, fixed composer, tail following, owner decisions | Verify typing and scrolling latency with long histories and slow helpers |
 | Controls | Burl Nocturne palette and frame, shared service buttons, native focus feedback and grapheme-aware editor | Physical keyboard and pointer checks at both output scales |
 | Windows | Shared renderer and controller transport for service panels, overlays and independent agent chat windows | Multi-window resource checks and responsive panel layout |
-| Bar | Hyprland workspaces, active window, clock, service status, tray icons and Emacs task countdown | Native visual comparison, selected-item tray menu popouts and status interaction checks |
+| Bar | Hyprland workspaces, active window, clock, service status, tray icons with right-click dbusmenus and Emacs task countdown | Native visual comparison, anchored menu popouts and status interaction checks |
 | Launcher | Weighted fuzzy search, private usage ranking, bounded lazy icons, GIO launch and guarded window focus | Additional scoped providers, configurable search preferences and physical selection checks |
 | Audio | PipeWire controls, Bluetooth connection workflow and pass-through volume OSD | Compact popout and keyboard operation |
 | Bluetooth | Discovery, pairing and device controls | Unified settings presentation and adapter lifecycle checks |
