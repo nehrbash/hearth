@@ -216,6 +216,44 @@ The panel controller creates the empty reply file named by `HEARTH_SHARE_REPLY`
 as it starts and replaces it with the choice; the picker reads it after the
 panel exits.
 
+## Tailscale
+
+`hearth panel tailscale` shows the backend state, this node's name, address
+and tailnet, health warnings and the peers (online first, eight per page).
+Connect/Disconnect runs `tailscale up --timeout=15s` or `tailscale down`; an
+exit-node button runs `tailscale set --exit-node=IP`, and only for a peer that
+advertises one. `hearth-tailscale` polls `tailscale status --json` every 15
+seconds and after each action (`HEARTH_TAILSCALE` overrides the program).
+
+## Syncthing
+
+`hearth panel syncthing` lists folders (state, progress, Scan, Pause/Resume)
+and remote devices (connection, last seen, completion, Pause/Resume) on two
+tabs. `hearth-syncthing` reads the API key and GUI address from
+`$XDG_STATE_HOME/syncthing/config.xml` (`HEARTH_SYNCTHING_CONFIG` overrides the
+file, `HEARTH_SYNCTHING_URL` the address) and talks plain HTTP to a loopback
+address only, so a GUI with TLS needs the URL override. It refreshes every 30
+seconds and after each action.
+
+## Guix maintenance
+
+`hearth panel guix` runs the actions in `$XDG_CONFIG_HOME/hearth/guix.json`,
+or, without that file, the `guix` object of Burl's `$BURL_DEFAULTS_FILE`:
+
+```json
+{"actions": [{"id": "home", "label": "Rebuild home",
+              "command": ["maak", "-C", "$DOTFILES_DIR", "update-home"],
+              "confirm": false, "guixSystemOnly": false}]}
+```
+
+Arguments expand a leading `~` and `$VAR`; no shell runs. `confirm` asks
+first, and `guixSystemOnly` actions appear only on Guix System. The panel
+names an action by id; `hearth-guix run ID` runs it detached, so it outlives
+the panel, writing `$XDG_STATE_HOME/hearth/guix/status.json` and `log`.
+Reopening the panel shows the running action, its phase and the log tail.
+Cancel sends SIGTERM to the action's process group. One action runs at a
+time. `tests/guix-panel.sh` runs a harmless action in a nested session.
+
 ## SystemTray
 
 The [tray worker and Scheme controls](tray.md) cooperate with an existing

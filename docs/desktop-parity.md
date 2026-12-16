@@ -39,6 +39,7 @@ own acceptance work.
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks |
 | Wallpaper | [`hearth-wallpaper`](wallpaper.md) paints the selection on every output and follows Burl's until set; `hearth panel wallpaper` picks from thumbnails | Video wallpapers |
+| Tailscale, Syncthing, Guix | [Panels](services.md#tailscale) for Tailscale status, connection and exit node; Syncthing folders and devices; and detached Guix maintenance actions from Burl's configuration | Bar status indicators and native interaction checks |
 | Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test; `hearth-idle` idle stages and lock-before-sleep | Woodland visual parity, fingerprint and physical checks at both output scales |
 | Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation, screen and region recording, screen-share picker | Native capture/clipboard action checks |
 | Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet; reminders panel over the Emacs task observer; session panel with confirmed logout, suspend, reboot and power off | |

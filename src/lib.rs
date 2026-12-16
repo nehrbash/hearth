@@ -31,12 +31,15 @@ pub mod services;
 pub mod tasks;
 pub mod upower;
 
+pub mod guix_actions;
 pub mod idle;
 pub mod mpris;
 pub mod network;
 pub mod path;
 pub mod recording;
 pub mod share;
+pub mod syncthing;
+pub mod tailscale;
 pub mod wallpaper;
 pub mod weather;
 

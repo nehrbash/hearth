@@ -598,7 +598,8 @@
            (run-launcher socket name bin-directory (lambda () stopped?)))
           ((member name '("audio" "bluetooth" "notifications" "tray" "media"
                           "network" "display" "capture" "dashboard" "cheatsheet"
-                          "reminders" "session" "share" "wallpaper"))
+                          "reminders" "session" "share" "wallpaper"
+                          "tailscale" "syncthing" "guix"))
            (run-service socket name bin-directory (lambda () stopped?)))
           (else (error "Unknown desktop panel" name))))
       (lambda (key . arguments)
