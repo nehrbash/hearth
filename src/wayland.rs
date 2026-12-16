@@ -1469,9 +1469,14 @@ impl PointerHandler for App {
                                         crate::tray::Action::ContextMenu { .. }
                                     )
                                 {
+                                    let anchor = self
+                                        .tray_item_at(event.position)
+                                        .map(|item| item.bounds.y + item.bounds.height / 2.0)
+                                        .and_then(|y| self.panel_anchor(y));
                                     self.spawn_panel(
                                         "tray",
                                         Some(format!("{}\n{}", request.service, request.path)),
+                                        anchor,
                                     );
                                     continue;
                                 }
@@ -1731,11 +1736,24 @@ impl App {
             workspace_panel::BarControlKind::Battery => "dashboard",
             workspace_panel::BarControlKind::Tasks => "dashboard",
         };
-        self.spawn_panel(name, None);
+        let anchor = self
+            .workspace_controls
+            .iter()
+            .find(|control| control.kind == kind)
+            .and_then(|control| self.panel_anchor(control.bounds.y + control.bounds.height / 2.0));
+        self.spawn_panel(name, None, anchor);
+    }
+
+    /// "OUTPUT BAR_WIDTH Y": the bar's output, its width, and the bar-local
+    /// height a popout centres on, for `hearth panel` to open beside the bar.
+    fn panel_anchor(&self, y: f32) -> Option<String> {
+        let output = self.layer_output.as_ref()?;
+        let name = self.outputs.info(output)?.name?;
+        Some(format!("{name} {} {}", self.config.width, y.round()))
     }
 
     /// `tray_menu` is "SERVICE\nPATH" of an item whose menu the tray panel opens.
-    fn spawn_panel(&mut self, name: &str, tray_menu: Option<String>) {
+    fn spawn_panel(&mut self, name: &str, tray_menu: Option<String>, anchor: Option<String>) {
         self.reap_panel_children();
         if self.panel_children.len() >= MAX_PANEL_CHILDREN {
             eprintln!("Panel launch limit reached");
@@ -1749,6 +1767,10 @@ impl App {
                 if let Some(menu) = &tray_menu {
                     command.env("HEARTH_TRAY_MENU", menu);
                 }
+                match &anchor {
+                    Some(anchor) => command.env("HEARTH_PANEL_ANCHOR", anchor),
+                    None => command.env_remove("HEARTH_PANEL_ANCHOR"),
+                };
                 command.spawn().map_err(anyhow::Error::from)
             });
         match result {

@@ -18,7 +18,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
-  #:export (run-desktop-ui fit-service-nodes))
+  #:export (run-desktop-ui fit-service-nodes panel-anchor))
 
 (define (field value key)
   (and (list? value) (or (assoc-ref value key) (assq-ref value (string->symbol key)))))
@@ -42,12 +42,31 @@
 (define (node-set node key value)
   (let ((name (string->symbol key)))
     (acons name value (filter (lambda (entry) (not (eq? (car entry) name))) node))))
-(define (fit-service-nodes nodes width height)
+;; HEARTH_PANEL_ANCHOR is "OUTPUT BAR_WIDTH Y" from the bar; the result is
+;; (BAR_WIDTH . Y) for a popout beside the right-edge bar, or #f.
+(define* (panel-anchor #:optional (value (getenv "HEARTH_PANEL_ANCHOR")))
+  (and (string? value)
+       (match (string-split value #\space)
+         ((_ bar y)
+          (let ((bar (string->number bar)) (y (string->number y)))
+            (and (real? bar) (real? y) (>= bar 0) (cons bar y))))
+         (_ #f))))
+(define popout-scale 0.75)
+(define popout-gap 8)
+(define* (fit-service-nodes nodes width height #:optional anchor)
   (let* ((inner-width (max 1 (- width 24)))
          (inner-height (max 1 (- height 24)))
-         (scale (min 1 (/ inner-width 720) (/ inner-height 760)))
-         (dx (/ (- width (* 720 scale)) 2))
-         (dy (/ (- height (* 760 scale)) 2)))
+         (fitted (min 1 (/ inner-width 720) (/ inner-height 760)))
+         (scale (if anchor (min popout-scale fitted) fitted))
+         (panel-width (* 720 scale))
+         (panel-height (* 760 scale))
+         (dx (if anchor
+                 (max popout-gap (- width (car anchor) popout-gap panel-width))
+                 (/ (- width panel-width) 2)))
+         (dy (if anchor
+                 (max popout-gap (min (- height panel-height popout-gap)
+                                      (- (cdr anchor) (/ panel-height 2))))
+                 (/ (- height panel-height) 2))))
     (define (scaled-offset offset)
       (and (vector? offset) (= (vector-length offset) 2)
            (vector (* scale (vector-ref offset 0)) (* scale (vector-ref offset 1)))))
@@ -60,15 +79,20 @@
                         (cdr state)))) states))
     (list->vector
       (append
-        (list `((key . "desktop-scrim") (kind . "rect")
-                (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim)))
+        (list (if anchor
+                  ;; Transparent and clickable, so a click beside the popout dismisses it.
+                  `((key . "desktop-dismiss") (kind . "rect") (input . #t)
+                    (bounds . ,(vector 0 0 width height)) (color . #(0 0 0 0)))
+                  `((key . "desktop-scrim") (kind . "rect")
+                    (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim))))
               `((key . "service-layout") (kind . "group")
-                (bounds . ,(vector 0 0 (* 720 scale) (* 760 scale)))
+                (bounds . ,(vector 0 0 panel-width panel-height))
                 (offset . ,(vector dx dy)) (order . 1))
               `((key . "service-panel") (parent . "service-layout") (kind . "rect")
-                (bounds . ,(vector 0 0 (* 720 scale) (* 760 scale))) (color . ,(theme-color 'surface))))
+                ,@(if anchor '((input . #t)) '())
+                (bounds . ,(vector 0 0 panel-width panel-height)) (color . ,(theme-color 'surface))))
         (map (lambda (node) (acons 'parent "service-layout" node))
-             (woodland-frame-nodes "service-frame" 0 0 (* 720 scale) (* 760 scale)))
+             (woodland-frame-nodes "service-frame" 0 0 panel-width panel-height))
         (map (lambda (node)
                    (let* ((background? (equal? (field node "key") "background"))
                           (parent (field node "parent"))
@@ -418,7 +442,8 @@
   (let* ((adapter (make-desktop-service name bin-directory))
          (worker-data (call-with-values (lambda () (start-service-workers adapter)) list))
          (workers (car worker-data)) (specs (cadr worker-data)) (connection #f) (connected? #f) (keys '())
-         (width 720) (height 760) (viewport-known? #f) (dirty? #t) (button-keys '()))
+         (width 720) (height 760) (viewport-known? #f) (dirty? #t) (button-keys '())
+         (anchor (panel-anchor)) (dismissed? #f))
     (define (remember-buttons! nodes)
       (set! button-keys
         (filter-map (lambda (node)
@@ -434,7 +459,7 @@
             (when viewport-known?
               (cheatsheet-viewport! (desktop-service-model adapter) width height))
             (service-nodes adapter))
-          (fit-service-nodes (service-nodes adapter) width height)))
+          (fit-service-nodes (service-nodes adapter) width height anchor)))
     (define (safe-callback thunk)
       (catch #t thunk
         (lambda (key . arguments)
@@ -485,7 +510,7 @@
           (when (safe-callback
                  (lambda () ((desktop-service-tick! adapter) (desktop-service-model adapter) (now-ms))))
             (set! dirty? #t))
-          (when (panel-closed? name (desktop-service-model adapter))
+          (when (or dismissed? (panel-closed? name (desktop-service-model adapter)))
             (throw 'panel-closed 0))
           (catch #t
             (lambda ()
@@ -511,14 +536,21 @@
                             (= (field message "seq") (ui-seq connection)))
                        (when (safe-callback
                               (lambda ()
-                                (if (or (equal? (field message "event") "activate")
-                                        (and (control-key-activate? message)
-                                             (member (field message "key") button-keys)))
-                                    ((desktop-service-activate! adapter) (desktop-service-model adapter)
-                                     (field message "key") send!)
-                                    ((desktop-service-input! adapter) (desktop-service-model adapter) message
-                                     "desktop" (ui-epoch connection) (ui-applied-seq connection)
-                                     (ui-seq connection) send!))))
+                                (cond
+                                  ((equal? (field message "key") "service-panel") #f)
+                                  ((equal? (field message "key") "desktop-dismiss")
+                                   (when (equal? (field message "event") "activate")
+                                     (set! dismissed? #t))
+                                   #f)
+                                  ((or (equal? (field message "event") "activate")
+                                       (and (control-key-activate? message)
+                                            (member (field message "key") button-keys)))
+                                   ((desktop-service-activate! adapter) (desktop-service-model adapter)
+                                    (field message "key") send!))
+                                  (else
+                                   ((desktop-service-input! adapter) (desktop-service-model adapter) message
+                                    "desktop" (ui-epoch connection) (ui-applied-seq connection)
+                                    (ui-seq connection) send!)))))
                          (set! dirty? #t))))
                     (drain))))
               (when (and dirty? (= (ui-applied-seq connection) (ui-seq connection)))

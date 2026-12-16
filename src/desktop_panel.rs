@@ -10,6 +10,37 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{stage_overlay, wayland::Shutdown, window_host};
 
+/// Panels the bar opens as popouts beside the clicked control.
+const POPOUT_PANELS: [&str; 9] = [
+    "audio",
+    "bluetooth",
+    "notifications",
+    "tray",
+    "media",
+    "network",
+    "display",
+    "capture",
+    "dashboard",
+];
+
+/// The output a popout opens on, from the bar's `HEARTH_PANEL_ANCHOR`
+/// ("OUTPUT BAR_WIDTH Y"); `None` opens an ordinary window.
+pub fn popout_output(name: &str, anchor: Option<&str>) -> Option<String> {
+    if !POPOUT_PANELS.contains(&name) {
+        return None;
+    }
+    let fields: Vec<&str> = anchor?.split(' ').collect();
+    let [output, width, y] = fields.as_slice() else {
+        return None;
+    };
+    let valid_output = !output.is_empty()
+        && output
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (valid_output && width.parse::<u32>().is_ok() && y.parse::<f64>().is_ok_and(f64::is_finite))
+        .then(|| (*output).to_string())
+}
+
 /// Opens one transient desktop panel; another invocation dismisses the active panel.
 pub fn run(name: &str) -> Result<()> {
     ensure!(
@@ -67,8 +98,19 @@ pub fn run(name: &str) -> Result<()> {
         .context("Cannot locate Hearth binaries")?;
     let socket = directory.join("ui.sock");
     let shutdown = Shutdown::new()?;
+    let anchor = std::env::var("HEARTH_PANEL_ANCHOR").ok();
+    let popout = popout_output(name, anchor.as_deref());
     let mut renderer_command = Command::new(bin.join("hearth"));
-    if matches!(name, "apps" | "windows" | "clipboard" | "emoji") {
+    if let Some(output) = &popout {
+        renderer_command
+            .args([
+                "--stage",
+                "--stage-visible",
+                "--stage-exit-on-hide",
+                "--monitor",
+            ])
+            .arg(output);
+    } else if matches!(name, "apps" | "windows" | "clipboard" | "emoji") {
         renderer_command.args(["--stage", "--stage-visible", "--stage-exit-on-hide"]);
     } else {
         let (size, minimum) = if name == "cheatsheet" {
@@ -91,8 +133,12 @@ pub fn run(name: &str) -> Result<()> {
         Duration::from_secs(18),
         "Cannot start panel renderer",
     )?;
+    let mut controller_command = Command::new("guile");
+    if popout.is_none() {
+        controller_command.env_remove("HEARTH_PANEL_ANCHOR");
+    }
     let controller = window_host::Process::spawn(
-        Command::new("guile")
+        controller_command
             .args(["--no-auto-compile", "-L"])
             .arg(&modules)
             .arg(modules.join("desktop-ui.scm"))
@@ -105,4 +151,22 @@ pub fn run(name: &str) -> Result<()> {
         "Cannot start panel controller",
     )?;
     window_host::supervise(vec![renderer, controller], &shutdown, "Panel")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bar_panels_with_a_valid_anchor_pop_out() {
+        assert_eq!(
+            popout_output("audio", Some("DP-1 64 412")).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(popout_output("audio", None), None);
+        assert_eq!(popout_output("cheatsheet", Some("DP-1 64 412")), None);
+        assert_eq!(popout_output("audio", Some("DP-1 64")), None);
+        assert_eq!(popout_output("audio", Some("bad/name 64 412")), None);
+        assert_eq!(popout_output("audio", Some("DP-1 64 NaN")), None);
+    }
 }
