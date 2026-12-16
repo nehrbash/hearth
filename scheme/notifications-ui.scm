@@ -11,7 +11,8 @@
   #:use-module (srfi srfi-13)
   #:export (make-notifications-ui notifications-message! notifications-nodes notifications-data
             notifications-activate! notifications-input! notifications-disconnected!
-            notifications-observation notifications-publish! notification-reader run-notifications-ui))
+            notifications-observation notifications-publish! notification-reader run-notifications-ui
+            notifications-snapshot notifications-open-control))
 
 (define (field value key) (and (list? value) (ui-field value key)))
 (define (require value message) (unless value (error message)))
@@ -78,6 +79,7 @@
   (status status set-status!) (buttons buttons set-buttons!)
   (view-version view-version set-view-version!))
 (define (make-notifications-ui) (%make-model #f #f #f 0 "active" 0 '() "Waiting for notification server" '() 0))
+(define (notifications-snapshot model) (and (connected? model) (snapshot model)))
 (define (notifications-data model) `((sensitive . #t) (service . "notifications") (connected . ,(connected? model))))
 (define (notifications-disconnected! model)
   (set-connected! model #f) (set-pending! model #f)
@@ -291,6 +293,7 @@
                  (bytevector-copy! pending 0 next 0 (bytevector-length pending))
                  (bytevector-copy! bytes 0 next (bytevector-length pending) count) (set! pending next)))
              (read-next))))))))
+(define (notifications-open-control path) (open-control path))
 (define (open-control path)
   (let ((socket (socket AF_UNIX SOCK_STREAM 0)))
     (catch #t
