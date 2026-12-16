@@ -21,7 +21,7 @@ use smithay_client_toolkit::{
     },
 };
 use std::{
-    io,
+    io::{self, BufRead, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -32,7 +32,7 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 
-const USAGE: &str = "hearth-wallpaper [run] | set IMAGE | get";
+const USAGE: &str = "hearth-wallpaper [run] | set IMAGE | get | serve";
 /// How often the selection file is re-read.
 const POLL_MS: i32 = 1000;
 
@@ -328,6 +328,87 @@ fn run(selection_file: &Path) -> Result<()> {
     }
 }
 
+fn emit(value: &serde_json::Value) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn listing(file: &Path, count: usize, truncated: bool, status: &str) -> serde_json::Value {
+    let current = wallpaper::current_selection(file).map(|path| path.display().to_string());
+    serde_json::json!({"type": "listing", "current": current, "count": count,
+                       "truncated": truncated, "status": status})
+}
+
+/// The picker's worker: one `entry` line per image with its thumbnail, then a
+/// `listing`; each `{"type":"set","index":N}` request on stdin selects a
+/// listed image and answers with a new `listing`.
+fn serve(file: &Path) -> Result<()> {
+    let directory = wallpaper::wallpaper_directory()?;
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .context("Neither XDG_CACHE_HOME nor HOME is set")?
+        .join("hearth/wallpaper-thumbs");
+    let (images, truncated) = wallpaper::list_images(&directory);
+    let (width, height) = wallpaper::THUMB_SIZE;
+    for (index, image) in images.iter().enumerate() {
+        let thumb = wallpaper::thumbnail(image, &cache)
+            .map(|png| {
+                serde_json::json!({"width": width, "height": height,
+                                   "png": hearth::image_data::base64_encode(&png)})
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let name = image
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        emit(&serde_json::json!({"type": "entry", "index": index,
+                                 "path": image.display().to_string(), "name": name,
+                                 "thumb": thumb}))?;
+    }
+    let status = if images.is_empty() {
+        format!("No images in {}", directory.display())
+    } else {
+        "ready".to_string()
+    };
+    emit(&listing(file, images.len(), truncated, &status))?;
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                emit(&listing(
+                    file,
+                    images.len(),
+                    truncated,
+                    &format!("Bad request: {error}"),
+                ))?;
+                continue;
+            }
+        };
+        let image = (request["type"] == "set")
+            .then(|| request["index"].as_u64())
+            .flatten()
+            .and_then(|index| images.get(usize::try_from(index).ok()?));
+        let status = match image {
+            Some(image) => match wallpaper::write_selection(file, image) {
+                Ok(()) => "applied".to_string(),
+                Err(error) => format!("Failed: {error:#}"),
+            },
+            None => "Unknown wallpaper".to_string(),
+        };
+        emit(&listing(file, images.len(), truncated, &status))?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = wallpaper::selection_file().and_then(|file| {
@@ -339,6 +420,7 @@ fn main() -> ExitCode {
         {
             [] | ["run"] => run(&file),
             ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
+            ["serve"] => serve(&file),
             ["get"] => {
                 match wallpaper::current_selection(&file) {
                     Some(path) => println!("{}", path.display()),

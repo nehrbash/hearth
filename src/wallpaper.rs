@@ -130,6 +130,90 @@ pub fn render(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
+pub const THUMB_SIZE: (u32, u32) = (192, 108);
+/// Images the picker lists, in name order.
+pub const MAX_LISTED: usize = 48;
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "svg", "bmp", "gif", "avif"];
+
+/// The directory the picker lists: `HEARTH_WALLPAPER_DIR`, else
+/// `$XDG_DATA_HOME/wallpaper`.
+pub fn wallpaper_directory() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("HEARTH_WALLPAPER_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|data| data.join("wallpaper"))
+        .context("Neither XDG_DATA_HOME nor HOME is set")
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+        })
+}
+
+/// Images directly in `directory`, sorted, and whether more than
+/// [`MAX_LISTED`] were found.
+pub fn list_images(directory: &Path) -> (Vec<PathBuf>, bool) {
+    let mut images: Vec<PathBuf> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| is_image(path) && path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    images.sort();
+    let truncated = images.len() > MAX_LISTED;
+    images.truncate(MAX_LISTED);
+    (images, truncated)
+}
+
+fn thumb_cache_file(cache: &Path, image: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let modified = fs::metadata(image).ok()?.modified().ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (image, modified, THUMB_SIZE).hash(&mut hasher);
+    Some(cache.join(format!("{:016x}.png", hasher.finish())))
+}
+
+/// A cover-fit PNG thumbnail of `image`, cached in `cache` until the image
+/// changes.
+pub fn thumbnail(image: &Path, cache: &Path) -> Result<Vec<u8>> {
+    let cached = thumb_cache_file(cache, image);
+    if let Some(bytes) = cached.as_deref().and_then(|file| fs::read(file).ok()) {
+        return Ok(bytes);
+    }
+    let (width, height) = THUMB_SIZE;
+    let size = format!("{width}x{height}");
+    let program = std::env::var_os("HEARTH_CONVERT").unwrap_or_else(|| "convert".into());
+    let output = Command::new(program)
+        .arg(format!("{}[0]", image.display()))
+        .args(["-auto-orient", "-thumbnail"])
+        .arg(format!("{size}^"))
+        .args(["-gravity", "center", "-extent"])
+        .arg(&size)
+        .args(["-colors", "256", "png8:-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("Cannot run ImageMagick convert")?;
+    ensure!(
+        output.status.success() && !output.stdout.is_empty(),
+        "Cannot thumbnail {}",
+        image.display()
+    );
+    if let Some(file) = cached {
+        let _ = fs::create_dir_all(cache).and_then(|()| fs::write(file, &output.stdout));
+    }
+    Ok(output.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +246,25 @@ mod tests {
         rgba_to_bgra(&mut pixels);
         assert_eq!(pixels, vec![3, 2, 1, 0xff, 7, 6, 5, 0xff]);
         assert_eq!(fill(2, 1).len(), 8);
+    }
+
+    #[test]
+    fn lists_images_only_in_name_order() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("hearth-wallpaper-list-{}", std::process::id()));
+        fs::create_dir_all(directory.join("sub.png"))?;
+        for name in ["b.JPG", "a.png", "notes.txt", "c.svg"] {
+            fs::write(directory.join(name), b"x")?;
+        }
+        let (images, truncated) = list_images(&directory);
+        let names: Vec<_> = images
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str())
+            .collect();
+        assert_eq!(names, ["a.png", "b.JPG", "c.svg"]);
+        assert!(!truncated);
+        fs::remove_dir_all(&directory)?;
+        Ok(())
     }
 
     #[test]

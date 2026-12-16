@@ -38,7 +38,7 @@ own acceptance work.
 | Dashboard | Battery, workspace, media, authoritative Emacs task cards, a System tab (CPU, memory, load, uptime from `/proc`) and an Open-Meteo Weather tab for a configured location | Artwork and explicit task actions |
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks |
-| Wallpaper | [`hearth-wallpaper`](wallpaper.md) paints the selection on every output and follows Burl's until set | Picker panel, video wallpapers |
+| Wallpaper | [`hearth-wallpaper`](wallpaper.md) paints the selection on every output and follows Burl's until set; `hearth panel wallpaper` picks from thumbnails | Video wallpapers |
 | Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test; `hearth-idle` idle stages and lock-before-sleep | Woodland visual parity, fingerprint and physical checks at both output scales |
 | Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation, screen and region recording, screen-share picker | Native capture/clipboard action checks |
 | Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet; reminders panel over the Emacs task observer; session panel with confirmed logout, suspend, reboot and power off | |

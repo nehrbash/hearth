@@ -20,5 +20,19 @@ ImageMagick's `convert` (`HEARTH_CONVERT` overrides it) decodes and scales the
 first frame, so any format it reads works, including SVG. An unreadable image
 or no selection paints the Nocturne background colour and logs the error.
 
+## Picker
+
+`hearth panel wallpaper` shows the images in `$XDG_DATA_HOME/wallpaper`
+(`HEARTH_WALLPAPER_DIR` overrides it) as a paged 3×3 grid of thumbnails, with
+the current selection highlighted. Clicking a thumbnail, or Tab then Return,
+records it; the painter follows within a second. Left/Right and Page Up/Down
+turn pages. Only the first 48 images in name order are listed.
+
+`hearth-wallpaper serve` backs the panel. It writes one JSON line per image
+with a PNG thumbnail, then a listing line, and applies `{"type":"set","index":N}`
+requests from stdin. Thumbnails are cached in
+`$XDG_CACHE_HOME/hearth/wallpaper-thumbs`, keyed by path, size and mtime.
+
 `tests/nested-hyprland.sh tests/wallpaper-session.sh target/release` paints and
-switches a wallpaper in a private nested session.
+switches a wallpaper in a private nested session; `tests/wallpaper-panel.sh`
+picks one from the panel.

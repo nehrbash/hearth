@@ -95,7 +95,7 @@ fn main() -> Result<()> {
         raw.next();
         let name = raw
             .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|share|clipboard|emoji")?;
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|clipboard|emoji")?;
         anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
         return hearth::desktop_panel::run(&name);
     }

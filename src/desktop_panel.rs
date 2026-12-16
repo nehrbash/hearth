@@ -61,10 +61,11 @@ pub fn run(name: &str) -> Result<()> {
                 | "reminders"
                 | "session"
                 | "share"
+                | "wallpaper"
                 | "clipboard"
                 | "emoji"
         ),
-        "Unknown panel; choose apps, windows, audio, bluetooth, notifications, tray, media, network, display, capture, dashboard, cheatsheet, reminders, session, share, clipboard or emoji"
+        "Unknown panel; choose apps, windows, audio, bluetooth, notifications, tray, media, network, display, capture, dashboard, cheatsheet, reminders, session, share, wallpaper, clipboard or emoji"
     );
     let runtime =
         PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?);
