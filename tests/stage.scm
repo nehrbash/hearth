@@ -249,6 +249,17 @@
 (let ((st (ready #f)))
   (check (not (any (lambda (a) (eq? 'zone-drag (cadr a))) (cadr (stage-scene st)))) "a viewer cannot drag zones"))
 
+;; Unplaced zones avoid placed ones and each other.
+(let* ((first-id (ui-field (vector-ref (ui-field (fixture) "zones") 0) "id"))
+       (st (let ((s (make-stage)))
+             (handshake! s #t (put (fixture) "layout" (vector `((zone . ,first-id) (x . 600) (y . 100) (width . 400) (height . 200)))))
+             s))
+       (cards (map (lambda (s) (vector->list (ui-field s "bounds"))) (caddr (stage-scene st))))
+       (overlap? (lambda (a b) (and (< (car a) (+ (car b) (caddr b))) (< (car b) (+ (car a) (caddr a)))
+                                    (< (cadr a) (+ (cadr b) (cadddr b))) (< (cadr b) (+ (cadr a) (cadddr a)))))))
+  (check (every (lambda (a) (every (lambda (b) (or (eq? a b) (not (overlap? a b)))) cards)) cards)
+         "auto-placed zones never overlap"))
+
 ;;; console and input region
 (let* ((st (ready #t)) (data (lambda () (stage-scene st) ((@@ (stage-ui) stage-data) st))))
   (check (equal? #() (ui-field (data) "input_region")) "the open console takes the whole surface")
