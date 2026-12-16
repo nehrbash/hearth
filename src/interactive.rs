@@ -851,7 +851,6 @@ impl InteractiveScene {
                     let d = &node.definition;
                     layout::Item {
                         parent: d.parent.as_deref().and_then(|p| index_of.get(p).copied()),
-                        order: d.order,
                         group: d.kind == Kind::Group,
                         bounds: d.bounds,
                         style: d.layout.as_ref(),

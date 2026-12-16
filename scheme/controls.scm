@@ -1,7 +1,9 @@
 (define-module (controls)
   #:use-module (theme)
+  #:use-module (srfi srfi-1)
   #:export (control-button! control-gap control-padding control-font
-            scene-button-nodes control-key-activate?))
+            scene-button-nodes control-key-activate?
+            layout-row layout-column layout-text layout-fill layout-button))
 
 (define (control-key-activate? message)
   (define (field name)
@@ -50,3 +52,51 @@
         (bounds . ,(vector text-left text-top text-width text-height))
         (text . ,label) (font_size . ,text-size) (color . ,label-color) (overflow . "ellipsis")
         (states . ((focus . ((color . ,(theme-color 'background))))))))))
+
+;; Layout combinators return node lists whose first node is the subtree root; a
+;; container adopts every child root, so subtrees nest without naming parents.
+(define (adopt key children)
+  (append-map (lambda (nodes)
+                (map (lambda (node) (if (assq 'parent node) node (acons 'parent key node)))
+                     nodes))
+              (filter pair? children)))
+
+(define (layout-container key direction style children)
+  (cons `((key . ,key) (kind . "group") (layout . ((direction . ,direction) ,@style)))
+        (adopt key children)))
+
+(define (layout-row key style . children) (layout-container key "row" style children))
+(define (layout-column key style . children) (layout-container key "column" style children))
+
+(define* (layout-text key text #:key (size (control-font 'normal)) (color (theme-color 'text))
+                      (overflow "ellipsis") (style '()) (order 1))
+  (list `((key . ,key) (kind . "text") (order . ,order) (text . ,text) (font_size . ,size)
+          (color . ,color) (overflow . ,overflow) (layout . ,style))))
+
+;; Fills its container: the background of a laid-out group.
+(define* (layout-fill key color #:key (input? #f) (order -1) (states '()))
+  (list `((key . ,key) (kind . "rect") (order . ,order) (color . ,color)
+          ,@(if input? '((input . #t)) '())
+          ,@(if (null? states) '() `((states . ,states)))
+          (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0))))))
+
+;; Same keys and states as scene-button-nodes, sized by its label instead of coordinates.
+(define* (layout-button key label enabled? style
+                        #:key (text-size (control-font 'normal)) (layout '()))
+  (let ((label-color (theme-color (case style
+                                    ((primary) 'on-primary)
+                                    ((danger) 'on-danger)
+                                    (else (if enabled? 'text 'text-muted))))))
+    (append
+      (list `((key . ,key) (kind . "group") (order . 3)
+              (input . ,enabled?) (input_role . "button") (transitions . ((offset . 80)))
+              (states . ((hover . ((offset . #(0 -1)))) (pressed . ((offset . #(0 1))))))
+              (layout . ((direction . "row") (align . "center") (justify . "center")
+                         (padding . #(8 16 8 16)) (shrink . 0) ,@layout))))
+      (adopt key
+        (list (layout-fill (string-append key "-bg") (theme-color style)
+                           #:states `((focus . ((color . ,(theme-color 'accent))))))
+              (list `((key . ,(string-append key "-text")) (kind . "text") (order . 1)
+                      (text . ,label) (font_size . ,text-size) (color . ,label-color)
+                      (overflow . "ellipsis") (layout . ())
+                      (states . ((focus . ((color . ,(theme-color 'background)))))))))))))

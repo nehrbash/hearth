@@ -101,7 +101,8 @@ fills, and zero sizes that axis to its content. Text leaves are measured with th
 shaping that draws them, honouring `overflow`; ellipsized text may shrink below
 its content width. An absolute child with all four insets at 0 fills its
 container, which is how a laid-out group gets a background. Layout runs when a patch commits, never per
-frame; an invalid style rejects the patch. `offset` and state offsets apply after
+frame; an invalid style rejects the patch. Items flow in array order;
+`order` changes painting only. `offset` and state offsets apply after
 layout and never move siblings.
 
 | Field | Meaning and default |

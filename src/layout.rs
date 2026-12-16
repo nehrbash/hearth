@@ -159,6 +159,31 @@ pub struct Style {
     pub top: Option<f32>,
     pub right: Option<f32>,
     pub bottom: Option<f32>,
+    pub anchor: Option<Anchor>,
+}
+
+/// Places a layout root by its resolved size: the root's point at fraction `align` of
+/// its size lands on `point`, then the root is moved inside `within` as far as it fits.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    pub point: [f32; 2],
+    #[serde(default)]
+    pub align: [f32; 2],
+    pub within: [f32; 4],
+}
+
+impl Anchor {
+    fn place(self, size: [f32; 2]) -> [f32; 2] {
+        let axis = |i: usize| {
+            let start = self.within[i];
+            let end = start + self.within[i + 2] - size[i];
+            (self.point[i] - self.align[i] * size[i])
+                .min(end)
+                .max(start)
+        };
+        [axis(0), axis(1)]
+    }
 }
 
 impl Style {
@@ -195,6 +220,18 @@ impl Style {
                 .all(inset),
             "Layout insets must be finite pixels"
         );
+        ensure!(
+            self.anchor.is_none_or(|a| {
+                a.point
+                    .iter()
+                    .chain(&a.within)
+                    .all(|v| v.is_finite() && v.abs() <= LIMIT)
+                    && a.align.iter().all(|v| (0.0..=1.0).contains(v))
+                    && a.within[2] >= 0.0
+                    && a.within[3] >= 0.0
+            }),
+            "Layout anchor needs finite point and area and alignment fractions 0..1"
+        );
         Ok(())
     }
 }
@@ -206,11 +243,11 @@ pub struct Text<'a> {
     pub overflow: Overflow,
 }
 
-/// One retained node as layout sees it, in paint order.
+/// One retained node as layout sees it. Siblings flow in slice order; `order` stays a
+/// paint concern, so a label painted above its background still follows it in flow.
 #[derive(Clone, Copy, Debug)]
 pub struct Item<'a> {
     pub parent: Option<usize>,
-    pub order: i32,
     pub group: bool,
     pub bounds: [f32; 4],
     pub style: Option<&'a Style>,
@@ -234,9 +271,6 @@ pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
         if let Some(parent) = item.parent.filter(|p| laid_out(Some(*p))) {
             children.entry(parent).or_default().push(index);
         }
-    }
-    for list in children.values_mut() {
-        list.sort_by_key(|index| items[*index].order);
     }
     let mut tree: TaffyTree<Text> = TaffyTree::new();
     let mut ids: HashMap<usize, NodeId> = HashMap::new();
@@ -278,12 +312,18 @@ pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
                         let Some(text) = context else {
                             return Size::ZERO;
                         };
-                        let width = known.width.or(match available.width {
+                        let room = match available.width {
                             AvailableSpace::Definite(v) => Some(v),
                             AvailableSpace::MinContent => Some(0.0),
                             AvailableSpace::MaxContent => None,
-                        });
-                        let [w, h] = measure(text.text, text.font_size, text.overflow, width);
+                        };
+                        let width = known.width.or(room);
+                        let [mut w, h] = measure(text.text, text.font_size, text.overflow, width);
+                        // An ellipsis line fits any width, so it never forces its
+                        // ancestors wider than the space they were offered.
+                        if text.overflow == Overflow::Ellipsis {
+                            w = room.map_or(w, |room| w.min(room));
+                        }
                         Size {
                             width: known.width.unwrap_or(w),
                             height: known.height.unwrap_or(h),
@@ -294,6 +334,10 @@ pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
         )
         .context("Layout failed")?;
         let size = tree.layout(root).context("Layout result missing")?.size;
+        let [x, y] = item
+            .style
+            .and_then(|s| s.anchor)
+            .map_or([x, y], |anchor| anchor.place([size.width, size.height]));
         resolved[index] = Some([x, y, size.width, size.height]);
         let mut pending: Vec<usize> = children.get(&index).cloned().unwrap_or_default();
         while let Some(child) = pending.pop() {
@@ -450,7 +494,6 @@ mod tests {
     fn item(parent: Option<usize>, style: Option<&Style>) -> Item<'_> {
         Item {
             parent,
-            order: 0,
             group: false,
             bounds: [0.0; 4],
             style,
@@ -595,6 +638,18 @@ mod tests {
         ];
         let out = resolve(&items)?;
         assert_eq!(out[1], Some([9.0, 6.0, 10.0, 12.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_root_lands_by_its_size_and_stays_inside() -> Result<()> {
+        let root = style(serde_json::json!({"width": 100, "height": 20,
+            "anchor": {"point": [500, 10], "align": [1, 0.5], "within": [8, 8, 484, 300]}}));
+        let items = [Item {
+            group: true,
+            ..item(None, Some(&root))
+        }];
+        assert_eq!(resolve(&items)?[0], Some([392.0, 8.0, 100.0, 20.0]));
         Ok(())
     }
 

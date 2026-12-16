@@ -145,66 +145,61 @@
 (define (tailscale-ui-data model) '((surface . "tailscale")))
 
 (define (tailscale-ui-nodes model)
-  (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
-        (first (* (tailscale-ui-page model) page-size)))
-    (define (add node) (set! nodes (cons node nodes)))
-    (define (label key x y w h text size color)
-      (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
-    (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
-           (color . ,(theme-color 'background))))
-    (add `((key . "tailscale-focus") (kind . "rect") (bounds . #(0 0 1 1))
-           (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
-    (label "tailscale-title" 24 18 480 38 "Tailscale" (assq-ref font-size 'extra-large) text-color)
-    (label "tailscale-status" 24 62 480 26 (tailscale-ui-status model)
-           (assq-ref font-size 'larger) muted)
-    (let ((line (message-line model)))
-      (when line
-        (label "tailscale-message" 24 92 672 26 (car line)
-               (assq-ref font-size 'normal) (theme-color (cdr line)))))
-    (for-each add (scene-button-nodes "tailscale-toggle" 520 18 176 40
-                                      (if (running? model) "Disconnect" "Connect")
-                                      (actionable? model) 'primary
-                                      #:text-size (assq-ref font-size 'larger)))
-    (when (exit-active? model)
-      (for-each add (scene-button-nodes "tailscale-exit-clear" 520 64 176 40 "Stop exit node"
-                                        (actionable? model) 'surface
-                                        #:text-size (assq-ref font-size 'normal))))
-    (for-each
-      (lambda (slot)
-        (let ((index (+ first slot)))
-          (when (< index (length (peers model)))
-            (let* ((peer (list-ref (peers model) index)) (y (+ 132 (* slot 64)))
-                   (suffix (number->string index)))
-              (add `((key . ,(string-append "tailscale-card-" suffix)) (kind . "rect")
-                     (bounds . ,(vector 24 y 672 56))
-                     (color . ,(theme-color (if (peer-exit? peer) 'primary-soft 'surface)))))
-              (label (string-append "tailscale-name-" suffix) 36 (+ y 5) 320 26
-                     (peer-name peer) (assq-ref font-size 'larger) text-color)
-              (label (string-append "tailscale-detail-" suffix) 36 (+ y 31) 320 20
-                     (string-join (filter (lambda (part) (not (string-null? part)))
-                                          (list (peer-ip peer) (peer-connection peer)))
-                                  " · ")
-                     (assq-ref font-size 'normal) muted)
-              (label (string-append "tailscale-tag-" suffix) 380 (+ y 16) 90 24
-                     (if (peer-online? peer) "Online" "Offline") (assq-ref font-size 'normal)
-                     (if (peer-online? peer) text-color muted))
-              (when (peer-offered? peer)
-                (for-each add (scene-button-nodes (string-append "tailscale-exit-" suffix)
-                                                  540 (+ y 8) 144 40 "Exit node"
-                                                  (actionable? model)
-                                                  (if (peer-exit? peer) 'primary 'surface)
-                                                  #:text-size (assq-ref font-size 'normal)))))))
-        )
-      (iota page-size))
-    (when (> (pages model) 1)
-      (for-each add (scene-button-nodes "tailscale-previous" 24 704 140 40 "Previous"
-                                        (> (tailscale-ui-page model) 0) 'surface
-                                        #:text-size (assq-ref font-size 'larger)))
-      (label "tailscale-page" 180 712 200 24
-             (format #f "Page ~a of ~a" (+ 1 (tailscale-ui-page model)) (pages model))
-             (assq-ref font-size 'normal) muted)
-      (for-each add (scene-button-nodes "tailscale-next" 556 704 140 40 "Next"
-                                        (< (tailscale-ui-page model) (- (pages model) 1)) 'surface
-                                        #:text-size (assq-ref font-size 'larger))))
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (page (tailscale-ui-page model))
+         (line (message-line model))
+         (shown (filter (lambda (index) (< index (length (peers model))))
+                        (map (lambda (slot) (+ (* page page-size) slot)) (iota page-size))))
+         (card
+           (lambda (index)
+             (let ((peer (list-ref (peers model) index)) (suffix (number->string index)))
+               (layout-row (string-append "tailscale-card-" suffix)
+                           '((align . "center") (gap . 12) (padding . #(8 12 8 12)))
+                 (layout-fill (string-append "tailscale-card-" suffix "-bg")
+                              (theme-color (if (peer-exit? peer) 'primary-soft 'surface-raised)))
+                 (layout-column (string-append "tailscale-peer-" suffix) '((grow . 1) (gap . 2))
+                   (layout-text (string-append "tailscale-name-" suffix) (peer-name peer)
+                                #:size (size 'larger))
+                   (layout-text (string-append "tailscale-detail-" suffix)
+                                (string-join (filter (lambda (part) (not (string-null? part)))
+                                                     (list (peer-ip peer) (peer-connection peer)))
+                                             " · ")
+                                #:color muted))
+                 (layout-text (string-append "tailscale-tag-" suffix)
+                              (if (peer-online? peer) "Online" "Offline") #:overflow "clip"
+                              #:color (if (peer-online? peer) (theme-color 'text) muted))
+                 (and (peer-offered? peer)
+                      (layout-button (string-append "tailscale-exit-" suffix) "Exit node"
+                                     (actionable? model)
+                                     (if (peer-exit? peer) 'primary 'surface)))))))
+         (nodes
+           (reverse
+             (cons
+               `((key . "tailscale-focus") (parent . "tailscale-panel") (kind . "rect")
+                 (bounds . #(0 0 1 1)) (color . ,(theme-color 'surface)) (input . #t)
+                 (autofocus . #t))
+               (layout-column "tailscale-panel" '((width . 480) (padding . 20) (gap . 12))
+                 (layout-row "tailscale-header" '((align . "center") (gap . 12))
+                   (layout-column "tailscale-heading" '((grow . 1) (gap . 4))
+                     (layout-text "tailscale-title" "Tailscale" #:size (size 'extra-large))
+                     (layout-text "tailscale-status" (tailscale-ui-status model)
+                                  #:size (size 'larger) #:color muted))
+                   (layout-button "tailscale-toggle" (if (running? model) "Disconnect" "Connect")
+                                  (actionable? model) 'primary #:text-size (size 'larger)))
+                 (and line
+                      (layout-text "tailscale-message" (car line) #:overflow "wrap"
+                                   #:color (theme-color (cdr line))))
+                 (and (exit-active? model)
+                      (layout-button "tailscale-exit-clear" "Stop exit node" (actionable? model)
+                                     'surface-raised #:layout '((self . "end"))))
+                 (apply layout-column "tailscale-peers" '((gap . 8)) (map card shown))
+                 (and (> (pages model) 1)
+                      (layout-row "tailscale-pager" '((align . "center") (gap . 12))
+                        (layout-button "tailscale-previous" "Previous" (> page 0) 'surface-raised)
+                        (layout-text "tailscale-page"
+                                     (format #f "Page ~a of ~a" (+ 1 page) (pages model))
+                                     #:color muted #:style '((grow . 1)))
+                        (layout-button "tailscale-next" "Next" (< page (- (pages model) 1))
+                                       'surface-raised))))))))
     (list->vector (reverse nodes))))

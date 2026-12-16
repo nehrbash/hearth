@@ -53,7 +53,48 @@
          (_ #f))))
 (define popout-scale 0.75)
 (define popout-gap 8)
+(define (backdrop width height anchor)
+  (if anchor
+      ;; Transparent and clickable, so a click beside the popout dismisses it.
+      `((key . "desktop-dismiss") (kind . "rect") (input . #t)
+        (bounds . ,(vector 0 0 width height)) (color . #(0 0 0 0)))
+      `((key . "desktop-scrim") (kind . "rect")
+        (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim)))))
+(define (layout-root nodes)
+  (find (lambda (node)
+          (and (field node "layout")
+               (let ((parent (field node "parent"))) (or (not parent) (eq? parent 'null)))))
+        (vector->list nodes)))
+;; A panel that lays itself out keeps its own size; the renderer places it beside the
+;; bar control (or centred) once that size is known, so it is never scaled.
+(define (place-laid-out-nodes nodes root width height anchor)
+  (let* ((gap (if anchor popout-gap 12))
+         (placement
+           `((point . ,(if anchor
+                           (vector (- width (car anchor) popout-gap) (cdr anchor))
+                           (vector (/ width 2) (/ height 2))))
+             (align . ,(if anchor #(1 0.5) #(0.5 0.5)))
+             (within . ,(vector gap gap (max 0 (- width (* 2 gap)))
+                                (max 0 (- height (* 2 gap)))))))
+         (style (node-set (node-set (field root "layout") "anchor" placement)
+                          "max_height" (max 0 (- height (* 2 gap))))))
+    (list->vector
+      (append
+        (list (backdrop width height anchor))
+        (map (lambda (node)
+               (if (eq? node root) (node-set (node-set node "layout" style) "order" 1) node))
+             (vector->list nodes))
+        (list `((key . "service-panel") (parent . ,(field root "key")) (kind . "rect")
+                (order . -100) ,@(if anchor '((input . #t)) '())
+                (color . ,(theme-color 'surface))
+                (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0)
+                           (bottom . 0)))))))))
 (define* (fit-service-nodes nodes width height #:optional anchor)
+  (let ((root (layout-root nodes)))
+    (if root
+        (place-laid-out-nodes nodes root width height anchor)
+        (fit-scene-nodes nodes width height anchor))))
+(define* (fit-scene-nodes nodes width height #:optional anchor)
   (let* ((inner-width (max 1 (- width 24)))
          (inner-height (max 1 (- height 24)))
          (fitted (min 1 (/ inner-width 720) (/ inner-height 760)))
@@ -79,12 +120,7 @@
                         (cdr state)))) states))
     (list->vector
       (append
-        (list (if anchor
-                  ;; Transparent and clickable, so a click beside the popout dismisses it.
-                  `((key . "desktop-dismiss") (kind . "rect") (input . #t)
-                    (bounds . ,(vector 0 0 width height)) (color . #(0 0 0 0)))
-                  `((key . "desktop-scrim") (kind . "rect")
-                    (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim))))
+        (list (backdrop width height anchor)
               `((key . "service-layout") (kind . "group")
                 (bounds . ,(vector 0 0 panel-width panel-height))
                 (offset . ,(vector dx dy)) (order . 1))
