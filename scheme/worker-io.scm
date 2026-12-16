@@ -23,12 +23,14 @@
           (loop (if written? (+ offset 1) offset)))))))
 
 (define (pipe-reader port)
-  (let ((pending (make-bytevector 0)))
+  ;; scanned: bytes of pending already known to hold no newline.
+  (let ((pending (make-bytevector 0)) (scanned 0))
     (lambda ()
      (let read-next ()
-      (let ((newline (let loop ((i 0))
+      (let ((newline (let loop ((i scanned))
                        (and (< i (bytevector-length pending))
                             (if (= (bytevector-u8-ref pending i) 10) i (loop (+ i 1)))))))
+        (set! scanned (if newline 0 (bytevector-length pending)))
         (if newline
             (let ((line (make-bytevector newline)) (rest (make-bytevector (- (bytevector-length pending) newline 1))))
               (bytevector-copy! pending 0 line 0 newline)

@@ -131,8 +131,11 @@
                             (if (vector? value) (vector->list value) (or value '())))))
           (call-with-values (lambda () (apply (@@ (ice-9 popen) open-process) OPEN_BOTH program arguments))
             (lambda (input output pid)
+              ;; An unbuffered port reads one byte per call, which makes a
+              ;; thumbnail-sized line take minutes; select counts buffered input.
+              (setvbuf input 'block 65536)
+              (setvbuf output 'none)
               (for-each (lambda (port)
-                          (setvbuf port 'none)
                           (fcntl port F_SETFL (logior O_NONBLOCK (fcntl port F_GETFL))))
                         (list input output))
               (values input output pid (pipe-reader input) 'process)))))))
@@ -498,7 +501,7 @@
                                     (when (safe-callback
                                            (lambda () (service-message! adapter name message send!)))
                                       (set! dirty? #t))) messages))
-                      (worker-unavailable! name worker))))
+                      (worker-unavailable! name worker)))))
             workers)
           (let ((queue (assoc-ref workers 'results)))
             (when (and queue (pair? (vector-ref queue 0)))
@@ -571,7 +574,7 @@
                                                   (worker-input (cdr entry)))) workers)
                                (if (and connection (ui-port connection)) (list (ui-port connection)) '()))))
             (select ports '() '() 0 20000))
-          (loop))))
+          (loop)))
       (lambda ()
         (when connection (ui-close! connection))
         (let ((pids (with-mutex (assoc-ref workers 'result-lock)
