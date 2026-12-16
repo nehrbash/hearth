@@ -88,6 +88,35 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `states` | Name-to-style map; styles may override `color` and `offset` |
 | `transition_ms` | Default transition duration, 150 ms |
 | `transitions` | Optional per-property durations: `color` and `offset` |
+| `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
+
+### Layout
+
+A node with `layout` is placed by the renderer instead of by its `bounds`. A group
+with `layout` is a flex container; its children with `layout` flow inside it, and
+a child without one stays at its own `bounds`, measured from the container's
+padding corner. A laid-out node whose parent has no `layout` is a layout root: it
+sits at its `bounds` origin, a positive `bounds` width or height is the space it
+fills, and zero sizes that axis to its content. Text leaves are measured with the
+shaping that draws them, honouring `overflow`; ellipsized text may shrink below
+its content width. An absolute child with all four insets at 0 fills its
+container, which is how a laid-out group gets a background. Layout runs when a patch commits, never per
+frame; an invalid style rejects the patch. `offset` and state offsets apply after
+layout and never move siblings.
+
+| Field | Meaning and default |
+| --- | --- |
+| `direction` | `column` (default) or `row` |
+| `wrap` | Wrap items onto further lines, default false |
+| `gap` | Pixels between items, default 0 |
+| `padding` | Pixels on every edge, or `[top,right,bottom,left]`, default 0 |
+| `align` | Cross-axis placement of items: `start`, `center`, `end`, `stretch` (default) |
+| `self` | This item's own `align`, overriding its container's |
+| `justify` | Main-axis distribution: `start` (default), `center`, `end`, `between`, `around` |
+| `grow`, `shrink`, `basis` | Flex factors and basis; defaults 0, 1 and `auto` |
+| `width`, `height` | Pixels, `"auto"` (default) or `"N%"` of the container |
+| `min_width`, `min_height`, `max_width`, `max_height` | Limits in the same units |
+| `position` | `flow` (default) or `absolute`, placed by `left`, `top`, `right`, `bottom` |
 
 Rust applies base properties, then the selected state, then `focus`, local `hover` and
 `pressed` overrides. Transitions use Rust's frame clock and continue while the

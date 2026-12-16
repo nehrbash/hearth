@@ -213,6 +213,62 @@ fn shape_ellipsis(font_system: &mut FontSystem, label: &Label) -> Buffer {
     best
 }
 
+type MeasureKey = (String, u32, bool, Option<u32>);
+
+/// Measuring at commit time must not reload fonts; the cache spares re-shaping when layout
+/// asks for the same leaf under the same width several times in one pass.
+type Measurer = (FontSystem, std::collections::HashMap<MeasureKey, [f32; 2]>);
+static MEASURER: std::sync::LazyLock<std::sync::Mutex<Measurer>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new((font_system(false), Default::default())));
+
+/// `[width, height]` of `text` as an unclipped `Label` would draw it, in `font_size` units.
+/// `Wrap` breaks lines at `width`; other overflows measure their first line, unbroken.
+pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32>) -> [f32; 2] {
+    let line = (font_size * 1.35).ceil();
+    let wrap = overflow == Overflow::Wrap;
+    let text = if wrap {
+        text
+    } else {
+        text.split(['\r', '\n']).next().unwrap_or_default()
+    };
+    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+        return [0.0, line.max(0.0)];
+    }
+    let width = width.filter(|w| wrap && w.is_finite()).map(|w| w.max(1.0));
+    let key = (
+        text.to_owned(),
+        font_size.to_bits(),
+        wrap,
+        width.map(f32::to_bits),
+    );
+    let Ok(mut guard) = MEASURER.lock() else {
+        return [0.0, line];
+    };
+    let (fonts, cache) = &mut *guard;
+    if let Some(size) = cache.get(&key) {
+        return *size;
+    }
+    let mut label = Label::new(
+        text,
+        [0.0, 0.0, width.unwrap_or(1e6), 1e6],
+        font_size,
+        [0; 4],
+    );
+    if width.is_some() {
+        label.overflow = Overflow::Wrap;
+    }
+    let buffer = shape_with_height(fonts, &label, None);
+    let (widest, lines) = buffer
+        .layout_runs()
+        .fold((0.0_f32, 0_u32), |(w, n), run| (w.max(run.line_w), n + 1));
+    let size = [widest.ceil(), line * lines.max(1) as f32];
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(key, size);
+    size
+}
+
 fn fits_width(buffer: &Buffer, width: f32) -> bool {
     buffer
         .layout_runs()

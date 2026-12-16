@@ -1,6 +1,6 @@
 use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
-    image_data,
+    image_data, layout,
     path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
     scene::{
         Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
@@ -405,6 +405,8 @@ struct Definition {
     #[serde(default)]
     overflow: TextOverflow,
     #[serde(default)]
+    layout: Option<layout::Style>,
+    #[serde(default)]
     input: bool,
     #[serde(default)]
     input_role: InputRole,
@@ -593,6 +595,11 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
             "Invalid node geometry"
         );
         ensure!(valid_color(&node.color), "Invalid node color");
+        if let Some(style) = &node.layout {
+            style
+                .validate()
+                .map_err(|error| anyhow::anyhow!("node {}: {error:#}", node.key))?;
+        }
         ensure!(
             node.text.len() <= 4096
                 && node.font_size.is_finite()
@@ -710,6 +717,13 @@ impl Retained {
         self.color.is_active() || self.x.is_active() || self.y.is_active()
     }
 }
+fn text_overflow(overflow: TextOverflow) -> Overflow {
+    match overflow {
+        TextOverflow::Clip => Overflow::Clip,
+        TextOverflow::Wrap => Overflow::Wrap,
+        TextOverflow::Ellipsis => Overflow::Ellipsis,
+    }
+}
 fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4], [f32; 2]) {
     let mut color = node.color;
     let mut offset = node.offset;
@@ -748,6 +762,8 @@ pub struct InputEvent {
 #[derive(Default)]
 pub struct InteractiveScene {
     nodes: Vec<Retained>,
+    /// Layout-resolved bounds per node, parallel to `nodes`; `None` keeps the node's own.
+    resolved: Vec<Option<[f32; 4]>>,
     tree: HashMap<String, Vec<usize>>,
     hover: Option<String>,
     pressed: Option<String>,
@@ -823,6 +839,33 @@ impl InteractiveScene {
         for children in tree.values_mut() {
             children.sort_by_key(|index| retained[*index].definition.order);
         }
+        let resolved = {
+            let index_of: HashMap<&str, usize> = retained
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.definition.key.as_str(), index))
+                .collect();
+            let items: Vec<layout::Item> = retained
+                .iter()
+                .map(|node| {
+                    let d = &node.definition;
+                    layout::Item {
+                        parent: d.parent.as_deref().and_then(|p| index_of.get(p).copied()),
+                        order: d.order,
+                        group: d.kind == Kind::Group,
+                        bounds: d.bounds,
+                        style: d.layout.as_ref(),
+                        text: (d.kind == Kind::Text).then(|| layout::Text {
+                            text: &d.text,
+                            font_size: d.font_size,
+                            overflow: text_overflow(d.overflow),
+                        }),
+                    }
+                })
+                .collect();
+            layout::resolve(&items)?
+        };
+        changed |= resolved != self.resolved;
         let autofocus = retained
             .iter()
             .find(|node| {
@@ -834,6 +877,7 @@ impl InteractiveScene {
             .map(|node| node.definition.key.clone());
         self.tree = tree;
         self.nodes = retained;
+        self.resolved = resolved;
         self.hover = hover;
         self.pressed = pressed;
         self.focus = self.focus.take().filter(|key| {
@@ -956,6 +1000,22 @@ impl InteractiveScene {
             .get(parent.unwrap_or_default())
             .map_or(&[], Vec::as_slice)
     }
+    /// Bounds a node is drawn and hit-tested at, before its ancestors' offsets.
+    fn geometry(&self, index: usize) -> [f32; 4] {
+        self.resolved
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or(self.nodes[index].definition.bounds)
+    }
+    /// Where a group's children are measured from: its resolved corner when laid out.
+    fn origin(&self, index: usize) -> [f32; 2] {
+        self.resolved
+            .get(index)
+            .copied()
+            .flatten()
+            .map_or([0.0; 2], |[x, y, _, _]| [x, y])
+    }
     pub fn scene(&self) -> Result<Scene> {
         fn collect(
             scene: &InteractiveScene,
@@ -970,7 +1030,7 @@ impl InteractiveScene {
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
                 ];
-                let [x, y, width, height] = definition.bounds;
+                let [x, y, width, height] = scene.geometry(index);
                 let color = node.color.value().0.map(|v| v as f32);
                 let s = scene.scale();
                 let (x, y, width, height) = (
@@ -991,14 +1051,18 @@ impl InteractiveScene {
                             definition.font_size * s,
                             color.map(|v| (v * 255.0).round() as u8),
                         );
-                        label.overflow = match definition.overflow {
-                            TextOverflow::Clip => Overflow::Clip,
-                            TextOverflow::Wrap => Overflow::Wrap,
-                            TextOverflow::Ellipsis => Overflow::Ellipsis,
-                        };
+                        label.overflow = text_overflow(definition.overflow);
                         output.push(Node::Text(label));
                     }
-                    Kind::Group => collect(scene, Some(&definition.key), offset, output)?,
+                    Kind::Group => {
+                        let [ox, oy] = scene.origin(index);
+                        collect(
+                            scene,
+                            Some(&definition.key),
+                            [offset[0] + ox, offset[1] + oy],
+                            output,
+                        )?
+                    }
                     Kind::Path => {
                         let shape = definition
                             .path
@@ -1056,7 +1120,7 @@ impl InteractiveScene {
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
                 ];
-                let [x, y, w, h] = d.bounds;
+                let [x, y, w, h] = scene.geometry(index);
                 if d.input
                     && point[0] >= offset[0] + x
                     && point[0] < offset[0] + x + w
@@ -1066,7 +1130,14 @@ impl InteractiveScene {
                     *hit = Some(d.key.clone());
                 }
                 if d.kind == Kind::Group {
-                    visit(scene, Some(&d.key), offset, point, hit);
+                    let [ox, oy] = scene.origin(index);
+                    visit(
+                        scene,
+                        Some(&d.key),
+                        [offset[0] + ox, offset[1] + oy],
+                        point,
+                        hit,
+                    );
                 }
             }
         }
@@ -1712,6 +1783,30 @@ mod tests {
         );
         scene.advance(Seconds::new(0.1)?);
         assert_eq!(first(&scene).bounds.y, 2.0);
+        Ok(())
+    }
+    #[test]
+    fn laid_out_nodes_draw_and_hit_test_at_resolved_bounds() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"panel","kind":"group","bounds":[100,50,200,0],
+                   "layout":{"padding":10,"gap":4}}),
+            json!({"key":"a","kind":"rect","parent":"panel","layout":{"height":20}}),
+            json!({"key":"b","kind":"rect","parent":"panel","input":true,"layout":{"height":30}}),
+        ])?;
+        let quads = scene.scene()?.quads(Bounds::new(0.0, 0.0, 1000.0, 1000.0));
+        let at = |q: &crate::scene::Quad| [q.bounds.x, q.bounds.y, q.bounds.width, q.bounds.height];
+        assert_eq!(at(&quads[0]), [110.0, 60.0, 180.0, 20.0]);
+        assert_eq!(at(&quads[1]), [110.0, 84.0, 180.0, 30.0]);
+        assert_eq!(scene.input_at(115.0, 90.0).as_deref(), Some("b"));
+        assert_eq!(scene.input_at(115.0, 70.0), None);
+        let bad = json!({"key":"x","kind":"rect","layout":{"gap":-3}});
+        assert!(scene.apply(&[bad]).is_err());
+        assert_eq!(
+            scene.input_at(115.0, 90.0).as_deref(),
+            Some("b"),
+            "rejected patch keeps the tree"
+        );
         Ok(())
     }
     #[test]

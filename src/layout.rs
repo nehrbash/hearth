@@ -1,0 +1,696 @@
+//! Resolves producer-declared flex layout into node bounds. Taffy stays private to this
+//! module so the wire format never depends on it.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Deserializer, de};
+use taffy::{
+    AlignContent, AlignItems, AvailableSpace, Dimension, Display, FlexDirection, FlexWrap,
+    LengthPercentage, LengthPercentageAuto, NodeId, Position, Rect, Size, TaffyTree,
+};
+
+use crate::text::{Overflow, measure};
+
+const LIMIT: f32 = 1_000_000.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Length {
+    #[default]
+    Auto,
+    Px(f32),
+    Percent(f32),
+}
+
+impl<'de> Deserialize<'de> for Length {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(f32),
+            Text(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Number(value) => Ok(Self::Px(value)),
+            Raw::Text(text) if text == "auto" => Ok(Self::Auto),
+            Raw::Text(text) => text
+                .strip_suffix('%')
+                .and_then(|n| n.parse::<f32>().ok())
+                .map(Self::Percent)
+                .ok_or_else(|| de::Error::custom("length must be a number, \"auto\" or \"N%\"")),
+        }
+    }
+}
+
+impl Length {
+    fn valid(self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Px(v) => v.is_finite() && (0.0..=LIMIT).contains(&v),
+            Self::Percent(v) => v.is_finite() && (0.0..=1000.0).contains(&v),
+        }
+    }
+    fn dimension(self) -> Dimension {
+        match self {
+            Self::Auto => Dimension::auto(),
+            Self::Px(v) => Dimension::length(v),
+            Self::Percent(v) => Dimension::percent(v / 100.0),
+        }
+    }
+    fn limit(self) -> LengthPercentageAuto {
+        match self {
+            Self::Auto => LengthPercentageAuto::auto(),
+            Self::Px(v) => LengthPercentageAuto::length(v),
+            Self::Percent(v) => LengthPercentageAuto::percent(v / 100.0),
+        }
+    }
+}
+
+/// Padding as one value for every edge or `[top, right, bottom, left]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edges([f32; 4]);
+
+impl<'de> Deserialize<'de> for Edges {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            All(f32),
+            Each([f32; 4]),
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::All(v) => Self([v; 4]),
+            Raw::Each(edges) => Self(edges),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Row,
+    #[default]
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+impl Align {
+    fn items(self) -> AlignItems {
+        match self {
+            Self::Start => AlignItems::START,
+            Self::Center => AlignItems::CENTER,
+            Self::End => AlignItems::END,
+            Self::Stretch => AlignItems::STRETCH,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    Between,
+    Around,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    #[default]
+    Flow,
+    Absolute,
+}
+
+/// A node's `layout` field. A group with one is a flex container; any node with one is a
+/// flex item of a laid-out parent, or the root of a laid-out subtree.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Style {
+    pub direction: Direction,
+    pub wrap: bool,
+    pub gap: f32,
+    pub padding: Edges,
+    pub align: Option<Align>,
+    #[serde(rename = "self")]
+    pub align_self: Option<Align>,
+    pub justify: Justify,
+    pub grow: f32,
+    pub shrink: Option<f32>,
+    pub basis: Length,
+    pub width: Length,
+    pub height: Length,
+    pub min_width: Option<Length>,
+    pub min_height: Option<Length>,
+    pub max_width: Option<Length>,
+    pub max_height: Option<Length>,
+    pub position: Placement,
+    pub left: Option<f32>,
+    pub top: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
+}
+
+impl Style {
+    pub fn validate(&self) -> Result<()> {
+        let amount = |v: f32| v.is_finite() && (0.0..=LIMIT).contains(&v);
+        let inset = |v: Option<f32>| v.is_none_or(|v| v.is_finite() && v.abs() <= LIMIT);
+        ensure!(
+            amount(self.gap) && self.padding.0.iter().all(|v| amount(*v)),
+            "Layout gap and padding must be finite, nonnegative pixels"
+        );
+        ensure!(
+            amount(self.grow) && self.shrink.is_none_or(amount),
+            "Layout grow and shrink must be finite and nonnegative"
+        );
+        ensure!(
+            [self.basis, self.width, self.height]
+                .into_iter()
+                .chain(
+                    [
+                        self.min_width,
+                        self.min_height,
+                        self.max_width,
+                        self.max_height
+                    ]
+                    .into_iter()
+                    .flatten()
+                )
+                .all(Length::valid),
+            "Layout lengths must be auto, 0..1000000 pixels or 0..1000%"
+        );
+        ensure!(
+            [self.left, self.top, self.right, self.bottom]
+                .into_iter()
+                .all(inset),
+            "Layout insets must be finite pixels"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Text<'a> {
+    pub text: &'a str,
+    pub font_size: f32,
+    pub overflow: Overflow,
+}
+
+/// One retained node as layout sees it, in paint order.
+#[derive(Clone, Copy, Debug)]
+pub struct Item<'a> {
+    pub parent: Option<usize>,
+    pub order: i32,
+    pub group: bool,
+    pub bounds: [f32; 4],
+    pub style: Option<&'a Style>,
+    pub text: Option<Text<'a>>,
+}
+
+/// Resolved `[x, y, width, height]` per item, relative to the parent group's origin;
+/// `None` keeps the item's own bounds.
+///
+/// A layout root sits at its bounds' origin; a positive bounds width or height is the
+/// space it fills, zero sizes that axis to content. A child without a style inside a
+/// laid-out group keeps its bounds, measured from the group's padding corner.
+pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
+    let mut resolved = vec![None; items.len()];
+    if items.iter().all(|item| item.style.is_none()) {
+        return Ok(resolved);
+    }
+    let laid_out = |index: Option<usize>| index.is_some_and(|i| items[i].style.is_some());
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(parent) = item.parent.filter(|p| laid_out(Some(*p))) {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|index| items[*index].order);
+    }
+    let mut tree: TaffyTree<Text> = TaffyTree::new();
+    let mut ids: HashMap<usize, NodeId> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.style.is_none() || laid_out(item.parent) {
+            continue;
+        }
+        let root = build(&mut tree, &mut ids, items, &children, index, None)?;
+        let [x, y, width, height] = item.bounds;
+        // An auto-sized root fills the space its bounds give it rather than shrinking to content.
+        let mut fill = tree.style(root)?.clone();
+        let declared = item.style.map(|s| (s.width, s.height)).unwrap_or_default();
+        if width > 0.0 && declared.0 == Length::Auto {
+            fill.size.width = Dimension::length(width);
+        }
+        if height > 0.0 && declared.1 == Length::Auto {
+            fill.size.height = Dimension::length(height);
+        }
+        tree.set_style(root, fill)?;
+        let space = |v: f32| {
+            if v > 0.0 {
+                AvailableSpace::Definite(v)
+            } else {
+                AvailableSpace::MaxContent
+            }
+        };
+        tree.compute_layout_with_measure(
+            root,
+            Size {
+                width: space(width),
+                height: space(height),
+            },
+            |input, _, context, style| {
+                taffy::compute_leaf_layout(
+                    input,
+                    style,
+                    |_, _| 0.0,
+                    |known, available| {
+                        let Some(text) = context else {
+                            return Size::ZERO;
+                        };
+                        let width = known.width.or(match available.width {
+                            AvailableSpace::Definite(v) => Some(v),
+                            AvailableSpace::MinContent => Some(0.0),
+                            AvailableSpace::MaxContent => None,
+                        });
+                        let [w, h] = measure(text.text, text.font_size, text.overflow, width);
+                        Size {
+                            width: known.width.unwrap_or(w),
+                            height: known.height.unwrap_or(h),
+                        }
+                    },
+                )
+            },
+        )
+        .context("Layout failed")?;
+        let size = tree.layout(root).context("Layout result missing")?.size;
+        resolved[index] = Some([x, y, size.width, size.height]);
+        let mut pending: Vec<usize> = children.get(&index).cloned().unwrap_or_default();
+        while let Some(child) = pending.pop() {
+            let layout = tree.layout(ids[&child]).context("Layout result missing")?;
+            resolved[child] = Some([
+                layout.location.x,
+                layout.location.y,
+                layout.size.width,
+                layout.size.height,
+            ]);
+            pending.extend(children.get(&child).into_iter().flatten());
+        }
+    }
+    Ok(resolved)
+}
+
+fn build<'a>(
+    tree: &mut TaffyTree<Text<'a>>,
+    ids: &mut HashMap<usize, NodeId>,
+    items: &[Item<'a>],
+    children: &HashMap<usize, Vec<usize>>,
+    index: usize,
+    parent_padding: Option<[f32; 4]>,
+) -> Result<NodeId> {
+    let item = items[index];
+    let style = item.style.map_or_else(
+        || {
+            // An unstyled child stays where its bounds put it inside the content box.
+            let [top, _, _, left] = parent_padding.unwrap_or_default();
+            let [x, y, width, height] = item.bounds;
+            taffy::Style {
+                position: Position::Absolute,
+                inset: Rect {
+                    left: LengthPercentageAuto::length(left + x),
+                    top: LengthPercentageAuto::length(top + y),
+                    right: LengthPercentageAuto::auto(),
+                    bottom: LengthPercentageAuto::auto(),
+                },
+                size: Size {
+                    width: Dimension::length(width),
+                    height: Dimension::length(height),
+                },
+                ..Default::default()
+            }
+        },
+        |style| taffy_style(style, item),
+    );
+    let id = if item.group && item.style.is_some() {
+        let padding = item.style.map(|s| s.padding.0);
+        let mut nodes = Vec::new();
+        for child in children.get(&index).into_iter().flatten() {
+            nodes.push(build(tree, ids, items, children, *child, padding)?);
+        }
+        tree.new_with_children(style, &nodes)?
+    } else if let Some(text) = item.text.filter(|_| item.style.is_some()) {
+        tree.new_leaf_with_context(style, text)?
+    } else {
+        tree.new_leaf(style)?
+    };
+    ids.insert(index, id);
+    Ok(id)
+}
+
+fn taffy_style(style: &Style, item: Item) -> taffy::Style {
+    let px = LengthPercentage::length;
+    let [top, right, bottom, left] = style.padding.0;
+    let inset =
+        |v: Option<f32>| v.map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length);
+    // Ellipsized text may shrink below its content; clipped text keeps its width so short
+    // labels beside it are never cut.
+    let shrinkable_text = item
+        .text
+        .is_some_and(|text| text.overflow == Overflow::Ellipsis);
+    let min_width = style
+        .min_width
+        .map(Length::limit)
+        .unwrap_or(if shrinkable_text {
+            LengthPercentageAuto::length(0.0)
+        } else {
+            LengthPercentageAuto::auto()
+        });
+    taffy::Style {
+        display: Display::Flex,
+        flex_direction: match style.direction {
+            Direction::Row => FlexDirection::Row,
+            Direction::Column => FlexDirection::Column,
+        },
+        flex_wrap: if style.wrap {
+            FlexWrap::Wrap
+        } else {
+            FlexWrap::NoWrap
+        },
+        gap: Size {
+            width: px(style.gap),
+            height: px(style.gap),
+        },
+        padding: Rect {
+            left: px(left),
+            right: px(right),
+            top: px(top),
+            bottom: px(bottom),
+        },
+        align_items: style.align.map_or(AlignItems::STRETCH, Align::items),
+        align_self: style.align_self.map(Align::items),
+        justify_content: match style.justify {
+            Justify::Start => AlignContent::START,
+            Justify::Center => AlignContent::CENTER,
+            Justify::End => AlignContent::END,
+            Justify::Between => AlignContent::SPACE_BETWEEN,
+            Justify::Around => AlignContent::SPACE_AROUND,
+        },
+        flex_grow: style.grow,
+        flex_shrink: style.shrink.unwrap_or(1.0),
+        flex_basis: style.basis.dimension(),
+        size: Size {
+            width: style.width.dimension(),
+            height: style.height.dimension(),
+        },
+        min_size: Size {
+            width: min_width,
+            height: style
+                .min_height
+                .map_or(LengthPercentageAuto::auto(), Length::limit),
+        },
+        max_size: Size {
+            width: style
+                .max_width
+                .map_or(LengthPercentageAuto::auto(), Length::limit),
+            height: style
+                .max_height
+                .map_or(LengthPercentageAuto::auto(), Length::limit),
+        },
+        position: match style.position {
+            Placement::Flow => Position::Relative,
+            Placement::Absolute => Position::Absolute,
+        },
+        inset: Rect {
+            left: inset(style.left),
+            top: inset(style.top),
+            right: inset(style.right),
+            bottom: inset(style.bottom),
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(json: serde_json::Value) -> Style {
+        serde_json::from_value(json).expect("valid style")
+    }
+    fn item(parent: Option<usize>, style: Option<&Style>) -> Item<'_> {
+        Item {
+            parent,
+            order: 0,
+            group: false,
+            bounds: [0.0; 4],
+            style,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn column_stacks_children_with_gap_and_padding() -> Result<()> {
+        let root = style(serde_json::json!({"gap": 8, "padding": 10}));
+        let child = style(serde_json::json!({"height": 20}));
+        let items = [
+            Item {
+                group: true,
+                bounds: [5.0, 7.0, 200.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            item(Some(0), Some(&child)),
+            item(Some(0), Some(&child)),
+        ];
+        let out = resolve(&items)?;
+        assert_eq!(out[0], Some([5.0, 7.0, 200.0, 68.0]));
+        assert_eq!(out[1], Some([10.0, 10.0, 180.0, 20.0]));
+        assert_eq!(out[2], Some([10.0, 38.0, 180.0, 20.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn row_grows_and_centres() -> Result<()> {
+        let root = style(serde_json::json!({"direction": "row", "align": "center"}));
+        let fixed = style(serde_json::json!({"width": 40, "height": 10}));
+        let grow = style(serde_json::json!({"grow": 1, "height": 30}));
+        let items = [
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 100.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            item(Some(0), Some(&fixed)),
+            item(Some(0), Some(&grow)),
+        ];
+        let out = resolve(&items)?;
+        assert_eq!(out[1], Some([0.0, 10.0, 40.0, 10.0]));
+        assert_eq!(out[2], Some([40.0, 0.0, 60.0, 30.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn content_sized_root_follows_measured_text() -> Result<()> {
+        let root = style(serde_json::json!({}));
+        let leaf = style(serde_json::json!({}));
+        let short = Text {
+            text: "Hi",
+            font_size: 16.0,
+            overflow: Overflow::Clip,
+        };
+        let long = Text {
+            text: "Hello there, world",
+            ..short
+        };
+        let size = |text| -> Result<[f32; 4]> {
+            let items = [
+                Item {
+                    group: true,
+                    ..item(None, Some(&root))
+                },
+                Item {
+                    text: Some(text),
+                    ..item(Some(0), Some(&leaf))
+                },
+            ];
+            resolve(&items)?[0].context("root resolved")
+        };
+        let (a, b) = (size(short)?, size(long)?);
+        assert!(a[2] > 0.0 && b[2] > a[2], "width follows text: {a:?} {b:?}");
+        assert_eq!(a[3], (16.0_f32 * 1.35).ceil());
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_text_grows_taller_in_a_narrow_column() -> Result<()> {
+        let root = style(serde_json::json!({}));
+        let leaf = style(serde_json::json!({}));
+        let text = Text {
+            text: "several words that cannot fit on one narrow line",
+            font_size: 16.0,
+            overflow: Overflow::Wrap,
+        };
+        let items = [
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 80.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            Item {
+                text: Some(text),
+                ..item(Some(0), Some(&leaf))
+            },
+        ];
+        let out = resolve(&items)?;
+        let height = out[1].context("text resolved")?[3];
+        assert!(height >= 3.0 * (16.0_f32 * 1.35).ceil(), "height {height}");
+        Ok(())
+    }
+
+    #[test]
+    fn ellipsized_text_shrinks_to_its_column() -> Result<()> {
+        let root = style(serde_json::json!({"direction": "row"}));
+        let leaf = style(serde_json::json!({}));
+        let items = [
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 60.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            Item {
+                text: Some(Text {
+                    text: "a-very-long-hostname-that-overflows",
+                    font_size: 16.0,
+                    overflow: Overflow::Ellipsis,
+                }),
+                ..item(Some(0), Some(&leaf))
+            },
+        ];
+        assert_eq!(resolve(&items)?[1].map(|b| b[2]), Some(60.0));
+        Ok(())
+    }
+
+    #[test]
+    fn unstyled_child_keeps_bounds_inside_the_content_box() -> Result<()> {
+        let root = style(serde_json::json!({"padding": [4, 0, 0, 6], "height": 50}));
+        let items = [
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 100.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            Item {
+                bounds: [3.0, 2.0, 10.0, 12.0],
+                ..item(Some(0), None)
+            },
+        ];
+        let out = resolve(&items)?;
+        assert_eq!(out[1], Some([9.0, 6.0, 10.0, 12.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn scenes_without_layout_resolve_nothing() -> Result<()> {
+        assert_eq!(resolve(&[item(None, None)])?, vec![None]);
+        Ok(())
+    }
+
+    #[test]
+    fn styles_reject_bad_values() {
+        for bad in [
+            serde_json::json!({"gap": -1}),
+            serde_json::json!({"width": "wide"}),
+            serde_json::json!({"grow": 1e9}),
+            serde_json::json!({"padding": [1, 2]}),
+            serde_json::json!({"colour": 1}),
+        ] {
+            let parsed: Result<Style, _> = serde_json::from_value(bad.clone());
+            assert!(
+                parsed.map_or(true, |style| style.validate().is_err()),
+                "accepted {bad}"
+            );
+        }
+        assert!(
+            style(serde_json::json!({"width": "50%", "max_width": 300}))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    /// Timing evidence for ADR-014: `cargo test --release --lib layout::tests::timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn timing() -> Result<()> {
+        let root = style(serde_json::json!({"gap": 4, "padding": 12}));
+        let row = style(serde_json::json!({"direction": "row", "gap": 8, "align": "center"}));
+        let grow = style(serde_json::json!({"grow": 1}));
+        let fixed = style(serde_json::json!({"width": 24, "height": 24}));
+        let mut names: Vec<String> = (0..125)
+            .map(|i| format!("peer number {i} on the tailnet"))
+            .collect();
+        fn scene<'a>(styles: [&'a Style; 4], names: &'a [String]) -> Vec<Item<'a>> {
+            let [root, row, grow, fixed] = styles;
+            let mut items = vec![Item {
+                group: true,
+                bounds: [0.0, 0.0, 720.0, 0.0],
+                ..item(None, Some(root))
+            }];
+            for name in names {
+                let parent = items.len();
+                items.push(Item {
+                    group: true,
+                    ..item(Some(0), Some(row))
+                });
+                items.push(item(Some(parent), Some(fixed)));
+                for overflow in [Overflow::Ellipsis, Overflow::Clip] {
+                    items.push(Item {
+                        text: Some(Text {
+                            text: name,
+                            font_size: 16.0,
+                            overflow,
+                        }),
+                        ..item(Some(parent), Some(grow))
+                    });
+                }
+            }
+            items
+        }
+        let styles = [&root, &row, &grow, &fixed];
+        let p99 = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() * 99 / 100]
+        };
+        let cold = std::time::Instant::now();
+        resolve(&scene(styles, &names))?;
+        let cold = cold.elapsed().as_secs_f64() * 1000.0;
+        let mut full = Vec::new();
+        let mut one_leaf = Vec::new();
+        for i in 0..200 {
+            let items = scene(styles, &names);
+            let start = std::time::Instant::now();
+            resolve(&items)?;
+            full.push(start.elapsed().as_secs_f64() * 1000.0);
+            names[0] = format!("changed {i}");
+            let items = scene(styles, &names);
+            let start = std::time::Instant::now();
+            resolve(&items)?;
+            one_leaf.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "nodes {} cold {cold:.3} ms; warm full p99 {:.3} ms; one changed leaf p99 {:.3} ms",
+            scene(styles, &names).len(),
+            p99(full),
+            p99(one_leaf)
+        );
+        Ok(())
+    }
+}

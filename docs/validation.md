@@ -160,6 +160,17 @@ stayed connected, and the smaller sequence-3 update restored available state.
 Renderer EOF and mirror shutdown marked the saved state unavailable while
 preserving the last observation timestamp. The publication budget is 120 KiB.
 
+## Layout timing
+
+`cargo test --release --lib layout::tests::timing -- --ignored --nocapture` lays
+out a 501-node panel: 125 rows, each a row group with a fixed square and two
+measured text leaves. On the Ryzen 7 7700X host (release build; layout is CPU-only), 200
+samples gave cold 5.0 ms including font loading, warm full layout p99 0.61 ms,
+and one changed leaf p99 0.65 ms. The full-layout budget of 2 ms passes. The
+one-leaf budget of 0.5 ms does not: each commit rebuilds the Taffy tree, so only
+text measurement is cached. A persistent tree that marks changed nodes dirty is
+the incremental-update work that follows.
+
 ## Automated checks
 
 The recorded final check run passed strict Clippy, 220 Rust tests including GPU
