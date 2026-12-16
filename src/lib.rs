@@ -36,6 +36,7 @@ pub mod mpris;
 pub mod network;
 pub mod path;
 pub mod recording;
+pub mod share;
 pub mod weather;
 
 pub mod bluetooth;

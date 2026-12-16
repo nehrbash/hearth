@@ -39,7 +39,7 @@ own acceptance work.
 | Network | Native NetworkManager inventory, paged access points, security-bound connection requests and bar status | Enterprise authentication and saved-profile editing |
 | Display | Lossless declared settings, guarded preview/keep/revert, session recovery and asynchronous brightness inventory | Native mutation checks and wallpaper selection |
 | Lock | `hearth-lock`: ext-session-lock on every output, PAM supervisor unlock, nested-compositor unlock test; `hearth-idle` idle stages and lock-before-sleep | Woodland visual parity, fingerprint and physical checks at both output scales |
-| Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation, screen and region recording | Native capture/clipboard action checks, share picker |
+| Capture | Screenshot/area/color workers, panel suspension, private history and save/delete confirmation, screen and region recording, screen-share picker | Native capture/clipboard action checks |
 | Utilities | Clipboard history and emoji reuse launcher editing and selection; catalog glyphs use bundled font fallback; read-only keybind cheatsheet; reminders panel over the Emacs task observer; session panel with confirmed logout, suspend, reboot and power off | |
 
 Implementation is grouped into input/responsiveness, reusable controls,

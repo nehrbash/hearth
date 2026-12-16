@@ -5,6 +5,7 @@
   #:use-module (cheatsheet-ui)
   #:use-module (reminders-ui)
   #:use-module (session-ui)
+  #:use-module (share-ui)
   #:use-module (controls)
   #:use-module (worker-io)
   #:use-module (theme)
@@ -36,6 +37,7 @@
   (cond ((equal? name "cheatsheet") (cheatsheet-closed? model))
         ((equal? name "reminders") (reminders-closed? model))
         ((equal? name "session") (session-closed? model))
+        ((equal? name "share") (share-closed? model))
         (else #f)))
 (define (node-set node key value)
   (let ((name (string->symbol key)))
@@ -561,7 +563,7 @@
            (run-launcher socket name bin-directory (lambda () stopped?)))
           ((member name '("audio" "bluetooth" "notifications" "tray" "media"
                           "network" "display" "capture" "dashboard" "cheatsheet"
-                          "reminders" "session"))
+                          "reminders" "session" "share"))
            (run-service socket name bin-directory (lambda () stopped?)))
           (else (error "Unknown desktop panel" name))))
       (lambda (key . arguments)

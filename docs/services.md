@@ -193,6 +193,29 @@ it when `libcuda.so.1` is there.
 The capture panel's Record screen and Record region buttons call it with
 `--audio`, and switch to Stop recording while one runs.
 
+## Screen sharing
+
+`hearth-share-picker` is an xdg-desktop-portal-hyprland picker:
+
+```
+screencopy {
+    custom_picker_binary = hearth-share-picker
+}
+```
+
+It opens the `share` panel with the outputs from `hyprctl -j monitors` and up
+to eight windows from `XDPH_WINDOW_SHARING_LIST`, then prints XDPH's
+`[SELECTION]/screen:NAME`, `window:HANDLE` or `region:NAME@X,Y,W,H` reply, with
+the `r` flag when XDPH passed `--allow-token`. Region runs `slurp` after the
+panel closes and converts its global coordinates to the output's. Escape,
+closing the window, or five minutes without an answer prints nothing, which
+XDPH treats as a cancel. If the panel cannot start, the picker runs the stock
+`hyprland-share-picker` with the same arguments.
+
+The panel controller creates the empty reply file named by `HEARTH_SHARE_REPLY`
+as it starts and replaces it with the choice; the picker reads it after the
+panel exits.
+
 ## SystemTray
 
 The [tray worker and Scheme controls](tray.md) cooperate with an existing
