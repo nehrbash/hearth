@@ -4,6 +4,7 @@
   #:use-module (json)
   #:use-module (theme)
   #:use-module (notifications-ui)
+  #:use-module (stage-control)
   #:use-module (ice-9 match)
   #:use-module (ice-9 rdelim)
   #:use-module (srfi srfi-1)
@@ -76,18 +77,6 @@
   `((request_id . ,serial) (epoch . ,(field snapshot "epoch"))
     (revision . ,(field snapshot "revision")) (command . ,command)))
 
-(define (overlay! control-path command)
-  (catch #t
-    (lambda ()
-      (let ((port (socket AF_UNIX SOCK_STREAM 0)))
-        (connect port AF_UNIX control-path)
-        (ui-write-json! port `((command . ,command)))
-        (read-line port)
-        (close-port port)))
-    (lambda (key . args)
-      (when (memq key '(quit interrupt)) (apply throw key args))
-      (format (current-error-port) "notification-popups: overlay ~a failed (~a)~%" command key))))
-
 (define (run-notification-popups renderer server overlay-control)
   (let ((model (make-notifications-ui)) (server-port #f) (read-message #f) (connection #f)
         (keys '()) (actions '()) (width 1920) (shown? #f) (serial 0) (dirty? #t))
@@ -97,8 +86,8 @@
     (define (sync-visibility!)
       (let ((want? (pair? (popups (snapshot)))))
         (unless (eq? want? shown?)
-          (overlay! overlay-control (if want? "show" "hide"))
-          (set! shown? want?))))
+          (when (stage-overlay-command! overlay-control (if want? "show" "hide"))
+            (set! shown? want?)))))
     (let loop ()
       (catch #t
         (lambda ()

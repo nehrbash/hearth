@@ -616,9 +616,14 @@ pub enum KeyAction {
 }
 
 /// Input rectangles (x, y, w, h) the stage data asks to keep interactive;
-/// `None` leaves the whole surface interactive.
+/// `None` leaves the whole surface interactive and `"none"` makes it fully
+/// pass-through.
 pub fn input_rects(data: Option<&Value>, logical: (u32, u32)) -> Option<Vec<[i32; 4]>> {
-    let list = data?.get("input_region")?.as_array()?;
+    let region = data?.get("input_region")?;
+    if region.as_str() == Some("none") {
+        return Some(Vec::new());
+    }
+    let list = region.as_array()?;
     if list.is_empty() {
         return None;
     }
@@ -641,6 +646,14 @@ pub fn input_rects(data: Option<&Value>, logical: (u32, u32)) -> Option<Vec<[i32
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn keyboard_for(rects: Option<&Vec<[i32; 4]>>) -> KeyboardInteractivity {
+    match rects {
+        None => KeyboardInteractivity::Exclusive,
+        Some(list) if list.is_empty() => KeyboardInteractivity::None,
+        Some(_) => KeyboardInteractivity::OnDemand,
+    }
 }
 
 const INPUT_RECT_LIMIT: usize = 256;
@@ -1318,7 +1331,16 @@ impl Stage {
                 layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
                 layer.set_margin(0, 0, 0, 0);
                 layer.set_exclusive_zone(-1);
-                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                // Decided before the first commit so a pass-through overlay never grabs the keyboard.
+                let requested = input_rects(
+                    self.channel_state.as_ref().and_then(|s| s.data.as_ref()),
+                    (u32::MAX, u32::MAX),
+                );
+                layer.set_keyboard_interactivity(if self.transparent {
+                    keyboard_for(requested.as_ref())
+                } else {
+                    KeyboardInteractivity::Exclusive
+                });
                 Surface::Overlay(layer)
             }
             Presentation::Window {
@@ -1535,11 +1557,7 @@ impl Stage {
             return;
         }
         // A pass-through overlay must not hold the keyboard while the pointer works the desktop.
-        layer.set_keyboard_interactivity(if rects.is_some() {
-            KeyboardInteractivity::OnDemand
-        } else {
-            KeyboardInteractivity::Exclusive
-        });
+        layer.set_keyboard_interactivity(keyboard_for(rects.as_ref()));
         let wl = visible.role.wl_surface();
         match &rects {
             None => wl.set_input_region(None),
@@ -2822,6 +2840,18 @@ mod tests {
         );
         let all_bad = json!({"input_region": [[0, 0, 0, 0]]});
         assert_eq!(input_rects(Some(&all_bad), (10, 10)), None);
+    }
+
+    #[test]
+    fn input_region_none_passes_through_without_keyboard() {
+        let rects = input_rects(Some(&json!({"input_region": "none"})), (10, 10));
+        assert_eq!(rects, Some(Vec::new()));
+        assert_eq!(keyboard_for(rects.as_ref()), KeyboardInteractivity::None);
+        assert_eq!(keyboard_for(None), KeyboardInteractivity::Exclusive);
+        assert_eq!(
+            keyboard_for(Some(&vec![[0, 0, 1, 1]])),
+            KeyboardInteractivity::OnDemand
+        );
     }
 
     #[test]
