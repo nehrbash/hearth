@@ -23,7 +23,6 @@ const TASK_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // elogind provides power actions on Guix; there is no systemctl or logout executable.
 const SESSION_ACTIONS: &[(&str, &[&str])] = &[
     ("lock", &["loginctl", "lock-session"]),
-    ("logout", &["hyprctl", "dispatch", "exit"]),
     ("suspend", &["loginctl", "suspend"]),
     ("reboot", &["loginctl", "reboot"]),
     ("poweroff", &["loginctl", "poweroff"]),
@@ -84,6 +83,12 @@ enum Request {
         action: String,
     },
     FocusWindow {
+        request_id: String,
+        instance: String,
+        address: String,
+        pid: u32,
+    },
+    CloseWindow {
         request_id: String,
         instance: String,
         address: String,
@@ -280,6 +285,15 @@ fn handle(request: Request, catalog: &AppCatalog) -> Result<Value> {
             desktop_apps::focus_window(&instance, &address, pid)?;
             Ok(serde_json::json!({"focused": address, "pid": pid}))
         }
+        Request::CloseWindow {
+            instance,
+            address,
+            pid,
+            ..
+        } => {
+            desktop_apps::close_window(&instance, &address, pid)?;
+            Ok(serde_json::json!({"closed": address, "pid": pid}))
+        }
     }
 }
 
@@ -294,7 +308,8 @@ fn request_id(request: &Request) -> String {
         | Request::ListKeybinds { request_id }
         | Request::SessionAction { request_id, .. }
         | Request::TaskAction { request_id, .. }
-        | Request::FocusWindow { request_id, .. } => request_id,
+        | Request::FocusWindow { request_id, .. }
+        | Request::CloseWindow { request_id, .. } => request_id,
     };
     if !value.is_empty()
         && value.len() <= 128
@@ -309,6 +324,13 @@ fn request_id(request: &Request) -> String {
 }
 
 fn run_session_action(action: &str) -> Result<Value> {
+    if action == "logout" {
+        hearth::hypr_dispatch::run(
+            &desktop_apps::current_instance()?,
+            &[hearth::hypr_dispatch::Dispatch::Exit],
+        )?;
+        return Ok(serde_json::json!({"action": action}));
+    }
     let (_, argv) = SESSION_ACTIONS
         .iter()
         .find(|(name, _)| *name == action)
@@ -440,6 +462,16 @@ fn bounded_error(error: &str) -> String {
 }
 
 fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, address] = arguments.as_slice()
+        && flag == "--focus-window"
+    {
+        if let Err(error) = desktop_apps::focus_window_when_free(address) {
+            eprintln!("hearth-desktop: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run() {
         eprintln!("hearth-desktop: {error:#}");
         std::process::exit(1);

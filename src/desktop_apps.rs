@@ -1,11 +1,15 @@
 use anyhow::{Context, Result, ensure};
+use hearth::hypr_dispatch::Dispatch;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
     env, fs,
     hash::{Hash, Hasher},
     io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -531,12 +535,17 @@ pub fn windows() -> Result<WindowResult> {
     struct RawWorkspace {
         name: String,
     }
-    let raw: Vec<RawWindow> = serde_json::from_slice(&output)?;
+    let mut raw: Vec<RawWindow> = serde_json::from_slice(&output)?;
     ensure!(raw.len() <= 512, "Window inventory exceeds limit");
-    let focused = raw
-        .iter()
-        .min_by_key(|window| window.focus_history_id)
-        .map(|w| w.address.clone());
+    // Most recently focused first; Hyprland reports never-focused windows as -1.
+    raw.sort_by_key(|window| {
+        if window.focus_history_id < 0 {
+            i64::MAX
+        } else {
+            window.focus_history_id
+        }
+    });
+    let focused = raw.first().map(|w| w.address.clone());
     let mut windows = Vec::new();
     for window in raw {
         let address = normalize_address(&window.address)?;
@@ -678,6 +687,41 @@ fn normalize_app_class(value: &str) -> String {
 }
 
 pub fn focus_window(instance: &str, address: &str, pid: u32) -> Result<()> {
+    let (_, address) = live_window(instance, address, pid)?;
+    // The launcher closes after this reply; the helper focuses once it has.
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .args(["--focus-window", &address])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; the helper must outlive the panel.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+pub fn focus_window_when_free(address: &str) -> Result<()> {
+    let address = normalize_address(address)?;
+    hearth::hypr_dispatch::focus_when_free(&current_instance()?, &address, Duration::from_secs(2))
+}
+
+pub fn close_window(instance: &str, address: &str, pid: u32) -> Result<()> {
+    let (current, address) = live_window(instance, address, pid)?;
+    hearth::hypr_dispatch::run(&current, &[Dispatch::CloseWindow(address)])
+}
+
+fn live_window(
+    instance: &str,
+    address: &str,
+    pid: u32,
+) -> Result<(hearth::workspaces::Instance, String)> {
     ensure!(pid != 0, "Invalid window process ID");
     ensure!(instance.len() <= 256, "Invalid compositor instance");
     let current = current_instance()?;
@@ -698,24 +742,10 @@ pub fn focus_window(instance: &str, address: &str, pid: u32) -> Result<()> {
         }),
         "Window is no longer available"
     );
-    let dispatch = format!("address:{address}");
-    let args = [
-        "-i",
-        &current.signature,
-        "dispatch",
-        "focuswindow",
-        &dispatch,
-    ];
-    let result = run_bounded("hyprctl", &args, Duration::from_millis(800), 64 * 1024)?;
-    let result = String::from_utf8_lossy(&result);
-    ensure!(
-        result.trim().is_empty() || result.trim().eq_ignore_ascii_case("ok"),
-        "Compositor rejected window focus"
-    );
-    Ok(())
+    Ok((current, address))
 }
 
-fn current_instance() -> Result<hearth::workspaces::Instance> {
+pub fn current_instance() -> Result<hearth::workspaces::Instance> {
     let runtime = env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is missing")?;
     let display = env::var("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is missing")?;
     let instances = run_bounded(

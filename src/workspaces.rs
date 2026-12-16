@@ -1,3 +1,4 @@
+use crate::hypr_dispatch::Dispatch;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -265,7 +266,7 @@ impl WorkspaceAction {
         self.workspace_id
     }
 
-    fn command(&self, current: &WorkspaceSnapshot) -> Result<Vec<u8>> {
+    fn command(&self, current: &WorkspaceSnapshot) -> Result<Vec<Dispatch>> {
         current.validate()?;
         ensure!(
             current.instance == self.observed.instance,
@@ -313,8 +314,7 @@ impl WorkspaceAction {
                     .any(|monitor| monitor.name == target_monitor),
             "Workspace output is unavailable"
         );
-        let mut command = format!("[[BATCH]]dispatch focusmonitor {target_monitor};");
-        if self.workspace_id < 0 {
+        let target = if self.workspace_id < 0 {
             let workspace = current
                 .workspaces
                 .iter()
@@ -325,11 +325,11 @@ impl WorkspaceAction {
                 .strip_prefix("special:")
                 .context("Invalid special workspace name")?;
             ensure!(valid_dispatch_name(name), "Invalid special workspace name");
-            command.push_str(&format!("dispatch togglespecialworkspace {name}"));
+            Dispatch::ToggleSpecial(name.into())
         } else {
-            command.push_str(&format!("dispatch workspace {}", self.workspace_id));
-        }
-        Ok(command.into_bytes())
+            Dispatch::Workspace(self.workspace_id)
+        };
+        Ok(vec![Dispatch::FocusMonitor(target_monitor.into()), target])
     }
 }
 
@@ -353,23 +353,10 @@ impl WorkspaceActions {
             .name("hearth-workspace-action".into())
             .spawn(move || {
                 while let Ok(action) = receiver.recv() {
-                    let result =
-                        instance
-                            .snapshot()
-                            .and_then(|snapshot| action.command(&snapshot))
-                            .and_then(|command| {
-                                request(&instance.directory.join(".socket.sock"), &command)
-                                    .and_then(|reply| {
-                                        let reply = std::str::from_utf8(&reply)?;
-                                        ensure!(
-                                            reply.lines().all(|line| line.trim().is_empty()
-                                                || line.trim() == "ok")
-                                                && reply.contains("ok"),
-                                            "Compositor rejected workspace action: {reply}"
-                                        );
-                                        Ok(())
-                                    })
-                            });
+                    let result = instance
+                        .snapshot()
+                        .and_then(|snapshot| action.command(&snapshot))
+                        .and_then(|dispatches| crate::hypr_dispatch::run(&instance, &dispatches));
                     if let Err(error) = result {
                         eprintln!("Workspace action cancelled or failed: {error}");
                     }
@@ -789,7 +776,10 @@ mod tests {
         let action = WorkspaceAction::capture(&observed, "DP-1", 12).expect("action");
         assert_eq!(
             action.command(&observed).expect("command"),
-            b"[[BATCH]]dispatch focusmonitor DP-1;dispatch workspace 12"
+            [
+                Dispatch::FocusMonitor("DP-1".into()),
+                Dispatch::Workspace(12)
+            ]
         );
         let mut observed_with_remote = observed.clone();
         observed_with_remote.monitors.push(Monitor {
@@ -810,7 +800,10 @@ mod tests {
             moved_action
                 .command(&observed_with_remote)
                 .expect("move command"),
-            b"[[BATCH]]dispatch focusmonitor DP-2;dispatch workspace 4"
+            [
+                Dispatch::FocusMonitor("DP-2".into()),
+                Dispatch::Workspace(4)
+            ]
         );
         let moved = WorkspaceSnapshot::from_hyprland(
             "current",
@@ -843,7 +836,10 @@ mod tests {
         let action = WorkspaceAction::capture(&observed, "DP-1", -98).expect("action");
         assert_eq!(
             action.command(&observed).expect("command"),
-            b"[[BATCH]]dispatch focusmonitor DP-1;dispatch togglespecialworkspace mini"
+            [
+                Dispatch::FocusMonitor("DP-1".into()),
+                Dispatch::ToggleSpecial("mini".into())
+            ]
         );
         let unsafe_snapshot = WorkspaceSnapshot {
             workspaces: vec![

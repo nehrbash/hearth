@@ -32,6 +32,7 @@ pub mod tasks;
 pub mod upower;
 
 pub mod guix_actions;
+pub mod hypr_dispatch;
 pub mod idle;
 pub mod mpris;
 pub mod network;
