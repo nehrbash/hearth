@@ -118,6 +118,7 @@ layout and never move siblings.
 | `width`, `height` | Pixels, `"auto"` (default) or `"N%"` of the container |
 | `min_width`, `min_height`, `max_width`, `max_height` | Limits in the same units |
 | `position` | `flow` (default) or `absolute`, placed by `left`, `top`, `right`, `bottom` |
+| `anchor` | Roots only: `{"point":[x,y],"align":[fx,fy],"within":[x,y,w,h]}` puts the root's point at fractions `align` of its resolved size on `point`, then moves it inside `within` |
 
 Rust applies base properties, then the selected state, then `focus`, local `hover` and
 `pressed` overrides. Transitions use Rust's frame clock and continue while the
