@@ -54,6 +54,16 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     if (strcmp(mode, "switch-user") == 0) return pam_set_item(pamh, PAM_USER, "unrelated-fixture-user");
     const struct pam_conv *conversation = NULL;
     if (pam_get_item(pamh, PAM_CONV, (const void **)&conversation) != PAM_SUCCESS || !conversation) return PAM_SYSTEM_ERR;
+    if (strcmp(mode, "password") == 0) {
+        const struct pam_message ask = { PAM_PROMPT_ECHO_OFF, "Password:" };
+        const struct pam_message *ask_pointer = &ask;
+        struct pam_response *reply = NULL;
+        int status = conversation->conv(1, &ask_pointer, &reply, conversation->appdata_ptr);
+        int right = status == PAM_SUCCESS && reply && reply[0].resp
+            && strcmp(reply[0].resp, "hearth-test-secret") == 0;
+        release(reply, 1);
+        return status != PAM_SUCCESS ? status : right ? PAM_SUCCESS : PAM_AUTH_ERR;
+    }
     const struct pam_message messages[] = {
         { PAM_TEXT_INFO, "Private fixture information" },
         { PAM_ERROR_MSG, "Private fixture warning" },
