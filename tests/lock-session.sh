@@ -12,7 +12,8 @@ gcc -Wall -Wextra -Werror -shared -fPIC "$(dirname "$0")/../fixtures/pam-test.c"
 printf 'auth required %s mode=password\naccount required %s mode=password\n' \
   "$dir/pam_fixture.so" "$dir/pam_fixture.so" >"$dir/hearth-private"
 
-"$lock" --service hearth-private --config-dir "$dir" 2>"$out/lock.log" &
+"$lock" --service hearth-private --config-dir "$dir" \
+  ${HEARTH_LOCK_WALLPAPER:+--wallpaper "$HEARTH_LOCK_WALLPAPER"} 2>"$out/lock.log" &
 pid=$!
 sleep 2
 kill -0 "$pid" || { cat "$out/lock.log"; echo "FAIL: locker exited at start"; exit 1; }

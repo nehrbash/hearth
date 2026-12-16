@@ -8,7 +8,8 @@ use hearth::{
     interactive::InteractiveScene,
     pam::{self, Policy, Supervisor},
     render::Renderer,
-    session_lock::{Key, LockModel, Phase},
+    session_lock::{Backdrop, Face, Key, LockModel, Phase, load_backdrop},
+    text,
 };
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -29,7 +30,7 @@ use smithay_client_toolkit::{
         SessionLockSurfaceConfigure,
     },
 };
-use std::{io, os::fd::AsRawFd, ptr::NonNull, time::Duration};
+use std::{io, os::fd::AsRawFd, path::PathBuf, ptr::NonNull, sync::mpsc, thread, time::Duration};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
@@ -64,7 +65,8 @@ struct Locker {
     views: Vec<View>,
     model: LockModel,
     supervisor: Supervisor,
-    clock: String,
+    face: Face,
+    backdrop: Option<Backdrop>,
     dirty: bool,
     finished: bool,
     locked: bool,
@@ -135,11 +137,14 @@ impl Locker {
     }
 
     fn draw(&mut self) -> Result<()> {
-        let clock = self.clock.clone();
         for view in self.views.iter_mut().filter(|v| v.configured) {
             let (w, h) = view.logical;
-            view.scene
-                .apply(&self.model.scene(w as f32, h as f32, &clock))?;
+            view.scene.apply(&self.model.scene(
+                w as f32,
+                h as f32,
+                &self.face,
+                self.backdrop.as_ref(),
+            ))?;
             let scene = view.scene.scene()?;
             let frame = match view.gpu_surface.get_current_texture() {
                 Ok(frame) => frame,
@@ -163,15 +168,54 @@ impl Locker {
     }
 }
 
-fn local_clock() -> String {
+const DAYS: [&str; 7] = [
+    "SUNDAY",
+    "MONDAY",
+    "TUESDAY",
+    "WEDNESDAY",
+    "THURSDAY",
+    "FRIDAY",
+    "SATURDAY",
+];
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+/// The local "HH:MM" clock and "WEEKDAY • D MON" date.
+fn local_time() -> (String, String) {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // localtime_r fills the caller-owned tm.
     if unsafe { libc::localtime_r(&now, tm.as_mut_ptr()) }.is_null() {
-        return String::new();
+        return (String::new(), String::new());
     }
     let tm = unsafe { tm.assume_init() };
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    let day = DAYS.get(tm.tm_wday as usize).unwrap_or(&"");
+    let month = MONTHS.get(tm.tm_mon as usize).unwrap_or(&"");
+    (
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        format!("{day} • {} {month}", tm.tm_mday),
+    )
+}
+
+/// Measures the clock and date with the renderer's fonts so they can be centred.
+fn face((clock, date): (String, String)) -> Face {
+    let request = serde_json::json!({"items":[
+        {"text": clock, "width": 4096, "font_size": 96},
+        {"text": date, "width": 4096, "font_size": 18},
+    ]});
+    let (reply, _) = text::layout_json(request.to_string().as_bytes());
+    let advance = |index: usize, fallback: f32| {
+        reply["items"][index]["widths"][0]
+            .as_f64()
+            .map_or(fallback, |w| w as f32)
+    };
+    Face {
+        clock_width: advance(0, clock.chars().count() as f32 * 56.0),
+        date_width: advance(1, date.chars().count() as f32 * 11.0),
+        clock,
+        date,
+    }
 }
 
 impl SessionLockHandler for Locker {
@@ -392,12 +436,14 @@ delegate_registry!(Locker);
 struct Options {
     policy: Policy,
     attempt: bool,
+    wallpaper: Option<PathBuf>,
 }
 
 fn options() -> Result<Options> {
     let mut service = None;
     let mut config_dir = None;
     let mut attempt = false;
+    let mut wallpaper = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -406,8 +452,11 @@ fn options() -> Result<Options> {
                 config_dir = Some(args.next().context("Missing config directory")?.into())
             }
             "--pam-attempt" => attempt = true,
+            "--wallpaper" => wallpaper = Some(args.next().context("Missing wallpaper")?.into()),
             "--help" => {
-                println!("Usage: hearth-lock --service PAM_SERVICE [--config-dir DIR]");
+                println!(
+                    "Usage: hearth-lock --service PAM_SERVICE [--config-dir DIR] [--wallpaper PNG]"
+                );
                 std::process::exit(0);
             }
             _ => bail!("Invalid arguments"),
@@ -420,6 +469,7 @@ fn options() -> Result<Options> {
             timeout: Duration::from_secs(60),
         },
         attempt,
+        wallpaper,
     })
 }
 
@@ -457,6 +507,14 @@ fn run() -> Result<()> {
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
     let session = supervisor.session.clone();
+    // Decoded off the main thread so the lock never waits on a large wallpaper.
+    let backdrops = options.wallpaper.map(|path| {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(load_backdrop(&path));
+        });
+        receiver
+    });
     let mut locker = Locker {
         conn: conn.clone(),
         instance,
@@ -473,7 +531,14 @@ fn run() -> Result<()> {
         views: Vec::new(),
         model: LockModel::new(session),
         supervisor,
-        clock: local_clock(),
+        // Measured on the first pass of the loop, after the lock is requested.
+        face: Face {
+            clock: String::new(),
+            clock_width: 0.0,
+            date: String::new(),
+            date_width: 0.0,
+        },
+        backdrop: None,
         dirty: true,
         finished: false,
         locked: false,
@@ -499,9 +564,16 @@ fn run() -> Result<()> {
             events.roundtrip(&mut locker)?;
             return Ok(());
         }
-        let clock = local_clock();
-        if clock != locker.clock {
-            locker.clock = clock;
+        let now = local_time();
+        if now.0 != locker.face.clock {
+            locker.face = face(now);
+            locker.dirty = true;
+        }
+        if let Some(result) = backdrops.as_ref().and_then(|r| r.try_recv().ok()) {
+            match result {
+                Ok(backdrop) => locker.backdrop = Some(backdrop),
+                Err(error) => eprintln!("hearth-lock: wallpaper: {error:#}"),
+            }
             locker.dirty = true;
         }
         if locker.dirty {

@@ -2,10 +2,137 @@
 //! `authenticated` result of the attempt it started itself.
 
 use crate::pam::Input;
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::{fs::File, io::BufReader, path::Path};
 use zeroize::Zeroizing;
 
 const ENTRY_LIMIT: usize = 4096;
+/// Backdrop width in pixels. Bilinear upscaling alone shows a grid from much
+/// smaller images, so the backdrop is also box-blurred on the CPU.
+const BACKDROP_WIDTH: u32 = 160;
+const BACKDROP_BLUR_RADIUS: usize = 3;
+const BACKDROP_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The clock and date with their measured advances, for centring.
+pub struct Face {
+    pub clock: String,
+    pub clock_width: f32,
+    pub date: String,
+    pub date_width: f32,
+}
+
+pub struct Backdrop {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decodes a PNG wallpaper and box-averages it down to a small backdrop.
+pub fn load_backdrop(path: &Path) -> Result<Backdrop> {
+    let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+    ensure!(
+        file.metadata()?.len() <= BACKDROP_SOURCE_BYTES,
+        "Wallpaper exceeds 64 MiB"
+    );
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_limits(png::Limits {
+        bytes: 256 * 1024 * 1024,
+    });
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| anyhow::anyhow!("PNG header: {e}"))?;
+    let size = reader
+        .output_buffer_size()
+        .context("PNG output size overflows")?;
+    let mut data = vec![0; size];
+    let frame = reader
+        .next_frame(&mut data)
+        .map_err(|e| anyhow::anyhow!("PNG image data: {e}"))?;
+    let (w, h) = (frame.width, frame.height);
+    let channels = match frame.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::GrayscaleAlpha => 2,
+        other => bail!("PNG expanded to unexpected {other:?}"),
+    };
+    ensure!(w > 0 && h > 0, "Wallpaper is empty");
+    let mut backdrop = downscale(&data[..frame.buffer_size()], w, h, channels);
+    // Three box passes approximate a Gaussian.
+    for _ in 0..3 {
+        box_blur(&mut backdrop, BACKDROP_BLUR_RADIUS);
+    }
+    Ok(backdrop)
+}
+
+/// One separable box-blur pass with clamped edges.
+fn box_blur(backdrop: &mut Backdrop, radius: usize) {
+    let (w, h) = (backdrop.width as usize, backdrop.height as usize);
+    let pass = |src: &[u8], horizontal: bool| -> Vec<u8> {
+        let mut out = src.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 3];
+                for d in 0..=2 * radius {
+                    let (sx, sy) = if horizontal {
+                        ((x + d).saturating_sub(radius).min(w - 1), y)
+                    } else {
+                        (x, (y + d).saturating_sub(radius).min(h - 1))
+                    };
+                    let at = (sy * w + sx) * 4;
+                    for (total, value) in sum.iter_mut().zip(&src[at..at + 3]) {
+                        *total += u32::from(*value);
+                    }
+                }
+                let at = (y * w + x) * 4;
+                for (value, total) in out[at..at + 3].iter_mut().zip(sum) {
+                    *value = (total / (2 * radius as u32 + 1)) as u8;
+                }
+            }
+        }
+        out
+    };
+    let horizontal = pass(&backdrop.rgba, true);
+    backdrop.rgba = pass(&horizontal, false);
+}
+
+fn downscale(data: &[u8], w: u32, h: u32, channels: usize) -> Backdrop {
+    let bw = BACKDROP_WIDTH.min(w);
+    let bh =
+        ((u64::from(h) * u64::from(bw)).div_ceil(u64::from(w)) as u32).clamp(1, BACKDROP_WIDTH);
+    let mut rgba = Vec::with_capacity((bw * bh * 4) as usize);
+    for by in 0..bh {
+        let (y0, y1) = (by * h / bh, ((by + 1) * h / bh).max(by * h / bh + 1));
+        for bx in 0..bw {
+            let (x0, x1) = (bx * w / bw, ((bx + 1) * w / bw).max(bx * w / bw + 1));
+            let mut sum = [0u64; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y as usize * w as usize + x as usize) * channels;
+                    let pixel = &data[at..at + channels];
+                    let (r, g, b) = if channels == 4 {
+                        (pixel[0], pixel[1], pixel[2])
+                    } else {
+                        (pixel[0], pixel[0], pixel[0])
+                    };
+                    sum[0] += u64::from(r);
+                    sum[1] += u64::from(g);
+                    sum[2] += u64::from(b);
+                }
+            }
+            let count = u64::from((y1 - y0) * (x1 - x0));
+            rgba.extend(sum.map(|s| (s / count) as u8));
+            rgba.push(255);
+        }
+    }
+    Backdrop {
+        width: bw,
+        height: bh,
+        rgba,
+    }
+}
 
 // Full capacity up front: growing would free an unzeroized copy of the secret.
 fn empty_entry() -> Zeroizing<String> {
@@ -180,12 +307,19 @@ impl LockModel {
     }
 
     /// Scene nodes for one output of logical `width` x `height`.
-    pub fn scene(&self, width: f32, height: f32, clock: &str) -> Vec<Value> {
+    pub fn scene(
+        &self,
+        width: f32,
+        height: f32,
+        face: &Face,
+        backdrop: Option<&Backdrop>,
+    ) -> Vec<Value> {
         let lin = |c: [f32; 4]| [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]];
-        let bg = lin([0.07, 0.09, 0.07, 1.0]);
-        let bark = lin([0.29, 0.19, 0.12, 1.0]);
+        let bg = lin([0.047, 0.055, 0.075, 1.0]);
+        let field = lin([0.145, 0.161, 0.2, 0.88]);
+        let primary = lin([0.78, 0.682, 0.482, 1.0]);
         let ink = lin([0.93, 0.89, 0.80, 1.0]);
-        let muted = lin([0.66, 0.62, 0.55, 1.0]);
+        let muted = lin([0.78, 0.765, 0.725, 1.0]);
         let (cx, cy) = (width / 2.0, height / 2.0);
         let field_w = 420.0f32.min(width - 40.0).max(80.0);
         let dots: String = "•".repeat(self.entered().min(32));
@@ -194,13 +328,28 @@ impl LockModel {
             _ if dots.is_empty() => "Type your password".to_owned(),
             _ => dots,
         };
-        vec![
+        let accent = if self.entered() > 0 { primary } else { muted };
+        let mut nodes = vec![
             json!({"key":"bg","kind":"rect","order":0,"bounds":[0, 0, width, height],"color":bg}),
-            json!({"key":"clock","kind":"text","order":1,"bounds":[cx - clock.chars().count() as f32 * 26.0, cy - 190.0, 600, 110],"text":clock,"font_size":84,"color":ink}),
-            json!({"key":"field","kind":"rect","order":1,"bounds":[cx - field_w / 2.0, cy - 24.0, field_w, 48],"color":bark}),
-            json!({"key":"entry","kind":"text","order":2,"bounds":[cx - field_w / 2.0 + 16.0, cy - 12.0, field_w - 32.0, 28],"text":shown,"font_size":18,"color":ink}),
-            json!({"key":"message","kind":"text","order":1,"bounds":[cx - field_w / 2.0, cy + 40.0, field_w, 24],"text":self.message,"font_size":14,"color":muted}),
-        ]
+        ];
+        if let Some(b) = backdrop {
+            // Cover the output, centred, keeping the wallpaper's aspect.
+            let scale = (width / b.width as f32).max(height / b.height as f32);
+            let (w, h) = (b.width as f32 * scale, b.height as f32 * scale);
+            nodes.push(json!({"key":"backdrop","kind":"image","order":1,
+                "bounds":[(width - w) / 2.0, (height - h) / 2.0, w, h],
+                "image":{"width":b.width,"height":b.height,"rgba":b.rgba}}));
+            nodes.push(json!({"key":"scrim","kind":"rect","order":2,"bounds":[0, 0, width, height],"color":[0, 0, 0, 0.55]}));
+        }
+        nodes.extend([
+            json!({"key":"clock","kind":"text","order":3,"bounds":[cx - face.clock_width / 2.0, cy - 230.0, face.clock_width + 8.0, 130],"text":face.clock,"font_size":96,"color":ink}),
+            json!({"key":"date","kind":"text","order":3,"bounds":[cx - face.date_width / 2.0, cy - 96.0, face.date_width + 8.0, 28],"text":face.date,"font_size":18,"color":ink}),
+            json!({"key":"field","kind":"rect","order":3,"bounds":[cx - field_w / 2.0, cy - 24.0, field_w, 48],"color":field}),
+            json!({"key":"underline","kind":"rect","order":4,"bounds":[cx - field_w / 2.0, cy + 22.0, field_w, 2],"color":accent}),
+            json!({"key":"entry","kind":"text","order":4,"bounds":[cx - field_w / 2.0 + 16.0, cy - 12.0, field_w - 32.0, 28],"text":shown,"font_size":18,"color":ink}),
+            json!({"key":"message","kind":"text","order":3,"bounds":[cx - field_w / 2.0, cy + 40.0, field_w, 24],"text":self.message,"font_size":14,"color":muted}),
+        ]);
+        nodes
     }
 }
 
@@ -310,8 +459,68 @@ mod tests {
     fn the_scene_never_contains_the_secret() {
         let mut model = LockModel::new("s".into());
         typed(&mut model, "s3cret");
-        let text = serde_json::to_string(&model.scene(1920.0, 1080.0, "12:00")).unwrap_or_default();
+        let text =
+            serde_json::to_string(&model.scene(1920.0, 1080.0, &face(), None)).unwrap_or_default();
         assert!(!text.contains("s3cret"));
         assert!(text.contains("••••••"));
+    }
+
+    fn face() -> Face {
+        Face {
+            clock: "12:00".into(),
+            clock_width: 200.0,
+            date: "MONDAY • 15 DEC".into(),
+            date_width: 160.0,
+        }
+    }
+
+    #[test]
+    fn the_backdrop_averages_and_covers_the_output() {
+        // A 4x2 image: left half black, right half white.
+        let data: Vec<u8> = (0..8)
+            .flat_map(|i| {
+                let v = if i % 4 < 2 { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let small = downscale(&data, 4, 2, 4);
+        assert_eq!(
+            (small.width, small.height),
+            (4, 2),
+            "small images keep their size"
+        );
+        let wide: Vec<u8> = (0..256 * 2)
+            .flat_map(|i| {
+                let v = if i % 256 < 128 { 0 } else { 200 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let backdrop = downscale(&wide, 256, 2, 4);
+        assert_eq!((backdrop.width, backdrop.height), (160, 2));
+        assert_eq!(&backdrop.rgba[..4], &[0, 0, 0, 255]);
+        assert_eq!(
+            &backdrop.rgba[backdrop.rgba.len() - 4..],
+            &[200, 200, 200, 255]
+        );
+
+        let nodes = LockModel::new("s".into()).scene(1920.0, 1080.0, &face(), Some(&backdrop));
+        let image = nodes.iter().find(|n| n["key"] == "backdrop");
+        let bounds = image.map(|n| n["bounds"].clone());
+        assert_eq!(
+            bounds.and_then(|b| b[3].as_f64()).map(|h| h >= 1080.0),
+            Some(true),
+            "the backdrop covers the output height"
+        );
+        let clock = nodes.iter().find(|n| n["key"] == "clock");
+        assert_eq!(
+            clock.and_then(|n| n["bounds"][0].as_f64()),
+            Some(860.0),
+            "the clock is centred on its measured width"
+        );
+    }
+
+    #[test]
+    fn a_missing_wallpaper_is_an_error() {
+        assert!(load_backdrop(Path::new("/nonexistent/wallpaper.png")).is_err());
     }
 }

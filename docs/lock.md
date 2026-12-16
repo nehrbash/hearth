@@ -1,6 +1,6 @@
 # Session lock
 
-`hearth-lock --service NAME [--config-dir DIR]` locks the session through
+`hearth-lock --service NAME [--config-dir DIR] [--wallpaper PNG]` locks the session through
 `ext-session-lock-v1` and covers every output, including ones added while
 locked. It unlocks only after the PAM supervisor ([pam.md](pam.md)) reports
 `authenticated` for an attempt this process started. Every other path, including
@@ -11,6 +11,11 @@ The GPU adapter and surface format are chosen before the lock is requested, so a
 GPU failure never leaves a locked session with nothing drawn. On Hyprland,
 `misc.allow_session_lock_restore` lets a fresh `hearth-lock` take over a lock
 whose client died.
+
+With `--wallpaper` the PNG is decoded on a worker thread after the lock is
+requested, reduced to 160 pixels wide and box-blurred, then drawn under a dark
+scrim; the lock never waits on it. The clock and date are measured with the
+renderer's fonts and centred.
 
 Typing fills a masked field; Return submits, Backspace deletes, Escape and
 Ctrl+U clear. The secret answers the first PAM prompt of its attempt; a later
