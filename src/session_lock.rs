@@ -7,6 +7,11 @@ use zeroize::Zeroizing;
 
 const ENTRY_LIMIT: usize = 4096;
 
+// Full capacity up front: growing would free an unzeroized copy of the secret.
+fn empty_entry() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(ENTRY_LIMIT))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Key {
     Text(String),
@@ -37,7 +42,7 @@ impl LockModel {
     pub fn new(session: String) -> Self {
         Self {
             session,
-            entry: Zeroizing::new(String::new()),
+            entry: empty_entry(),
             pending: None,
             attempt: None,
             prompt: None,
@@ -71,7 +76,7 @@ impl LockModel {
                 None
             }
             Key::Clear => {
-                self.entry = Zeroizing::new(String::new());
+                self.entry = empty_entry();
                 None
             }
             Key::Submit => self.submit(),
@@ -79,6 +84,10 @@ impl LockModel {
     }
 
     fn submit(&mut self) -> Option<Input> {
+        // Until the attempt answers, a second request would only be refused as busy.
+        if self.phase == Phase::Authenticating && self.prompt.is_none() {
+            return None;
+        }
         match (self.attempt.clone(), self.prompt.take()) {
             (Some(attempt), Some(prompt_id)) => Some(Input::Reply {
                 session: self.session.clone(),
@@ -163,7 +172,7 @@ impl LockModel {
     }
 
     fn take_entry(&mut self) -> Zeroizing<String> {
-        std::mem::replace(&mut self.entry, Zeroizing::new(String::new()))
+        std::mem::replace(&mut self.entry, empty_entry())
     }
 
     fn current(&self, attempt: Option<&str>) -> bool {
@@ -255,6 +264,19 @@ mod tests {
         assert!(
             matches!(&model.key(Key::Submit), Some(Input::Reply { value, prompt_id, .. }) if value == "123" && prompt_id == "p2")
         );
+    }
+
+    #[test]
+    fn a_second_submit_waits_for_the_running_attempt() {
+        let mut model = LockModel::new("s".into());
+        typed(&mut model, "one");
+        assert!(model.key(Key::Submit).is_some());
+        typed(&mut model, "two");
+        assert!(model.key(Key::Submit).is_none());
+        assert_eq!(model.entered(), 3, "the waiting entry is kept");
+        started(&mut model);
+        let reply = model.event(&json!({"type":"prompt","session":"s","attempt":"a1","prompt_id":"p1","style":"echo_off","text":"Password:","response_required":true}));
+        assert!(matches!(&reply, Some(Input::Reply { value, .. }) if value == "one"));
     }
 
     #[test]

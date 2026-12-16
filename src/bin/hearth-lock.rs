@@ -67,6 +67,7 @@ struct Locker {
     clock: String,
     dirty: bool,
     finished: bool,
+    locked: bool,
 }
 
 impl Locker {
@@ -110,6 +111,10 @@ impl Locker {
     }
 
     fn key(&mut self, key: Key) {
+        // An unlock before the compositor confirms the lock would be ignored.
+        if !self.locked {
+            return;
+        }
         if let Some(input) = self.model.key(key)
             && self.supervisor.command(&input).is_err()
         {
@@ -170,7 +175,9 @@ fn local_clock() -> String {
 }
 
 impl SessionLockHandler for Locker {
-    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {}
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.locked = true;
+    }
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
         self.finished = true;
     }
@@ -469,6 +476,7 @@ fn run() -> Result<()> {
         clock: local_clock(),
         dirty: true,
         finished: false,
+        locked: false,
     };
     events.roundtrip(&mut locker)?;
     locker.lock = Some(
