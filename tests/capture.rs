@@ -149,7 +149,7 @@ fn agent(
 ) -> CaptureAgent<FakeCommands> {
     CaptureAgent::new(
         CapturePaths::new(
-            directory.0.join("cache/burl/screenshots"),
+            directory.0.join("cache/hearth/screenshots"),
             directory.0.join("Pictures/Screenshots"),
         ),
         FakeCommands {
@@ -174,7 +174,7 @@ fn region_capture_uses_documented_geometry_and_streams_png_to_fake_clipboard() {
         .expect("result");
     assert_eq!(result.status, "captured");
     let item = result.item.expect("history item");
-    assert!(Path::new(&item.path).starts_with(directory.0.join("cache/burl/screenshots")));
+    assert!(Path::new(&item.path).starts_with(directory.0.join("cache/hearth/screenshots")));
     assert_eq!(
         fs::read(&item.path).expect("screenshot"),
         png(4, 3, [3, 5, 7, 255])

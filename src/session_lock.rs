@@ -154,7 +154,135 @@ pub enum Phase {
     Unlocked,
 }
 
+/// The five colours the lock draws with, as sRGB `[r, g, b, a]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LockPalette {
+    pub bg: [f32; 4],
+    pub field: [f32; 4],
+    pub primary: [f32; 4],
+    pub ink: [f32; 4],
+    pub muted: [f32; 4],
+}
+
+const FIELD_ALPHA: f32 = 0.88;
+const MAX_TOKENS_FILE: u64 = 64 * 1024;
+
+/// Reads at most `MAX_TOKENS_FILE` from a regular file, `None` when absent. The
+/// palette loads before the lock is requested, so a FIFO or an endless file
+/// must not block or the session would stay unlocked.
+fn read_tokens(file: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let handle = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(file)
+    {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(handle.metadata()?.is_file(), "not a regular file");
+    let mut text = String::new();
+    handle.take(MAX_TOKENS_FILE + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= MAX_TOKENS_FILE,
+        "larger than {MAX_TOKENS_FILE} bytes"
+    );
+    Ok(Some(text))
+}
+
+impl Default for LockPalette {
+    fn default() -> Self {
+        Self {
+            bg: [0.047, 0.055, 0.075, 1.0],
+            field: [0.145, 0.161, 0.2, FIELD_ALPHA],
+            primary: [0.78, 0.682, 0.482, 1.0],
+            ink: [0.93, 0.89, 0.80, 1.0],
+            muted: [0.78, 0.765, 0.725, 1.0],
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TokenFile {
+    colors: std::collections::HashMap<String, String>,
+}
+
+fn parse_hex(text: &str) -> Option<[f32; 4]> {
+    let digits = text.strip_prefix('#')?;
+    if !matches!(digits.len(), 6 | 8) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |index: usize| {
+        digits
+            .get(index * 2..index * 2 + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .map(|value| f32::from(value) / 255.0)
+    };
+    let alpha = if digits.len() == 8 { channel(3)? } else { 1.0 };
+    Some([channel(0)?, channel(1)?, channel(2)?, alpha])
+}
+
+impl LockPalette {
+    /// Maps the core tokens of a `tokens.json` onto the lock's roles. A missing
+    /// or malformed token fails the whole palette so the colours never mix two
+    /// themes.
+    pub fn from_tokens(text: &str) -> Result<Self> {
+        let file: TokenFile = serde_json::from_str(text).context("tokens.json is malformed")?;
+        let token = |name: &str| -> Result<[f32; 4]> {
+            let value = file
+                .colors
+                .get(name)
+                .with_context(|| format!("token {name:?} is missing"))?;
+            parse_hex(value).with_context(|| format!("token {name:?} is not #rrggbb[aa]"))
+        };
+        let mut field = token("surface-raised")?;
+        field[3] = FIELD_ALPHA;
+        // Without a wallpaper a translucent background would show whatever the
+        // compositor draws beneath the lock surface.
+        let mut bg = token("background")?;
+        bg[3] = 1.0;
+        Ok(Self {
+            bg,
+            field,
+            primary: token("primary")?,
+            ink: token("text")?,
+            muted: token("text-muted")?,
+        })
+    }
+
+    /// The palette for `<config>/tokens.json`. It never fails: an exiting lock
+    /// client leaves the session locked with no password field, so every
+    /// problem is logged and the default is used.
+    pub fn load(config: Option<&Path>) -> Self {
+        let Some(config) = config else {
+            return Self::default();
+        };
+        let file = config.join("tokens.json");
+        let text = match read_tokens(&file) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Self::default(),
+            Err(error) => {
+                eprintln!(
+                    "hearth-lock: cannot read {}: {error:#}; using default colours",
+                    file.display()
+                );
+                return Self::default();
+            }
+        };
+        Self::from_tokens(&text).unwrap_or_else(|error| {
+            eprintln!(
+                "hearth-lock: {}: {error:#}; using default colours",
+                file.display()
+            );
+            Self::default()
+        })
+    }
+}
+
 pub struct LockModel {
+    palette: LockPalette,
     session: String,
     entry: Zeroizing<String>,
     pending: Option<Zeroizing<String>>,
@@ -168,6 +296,7 @@ pub struct LockModel {
 impl LockModel {
     pub fn new(session: String) -> Self {
         Self {
+            palette: LockPalette::default(),
             session,
             entry: empty_entry(),
             pending: None,
@@ -177,6 +306,11 @@ impl LockModel {
             phase: Phase::Entry,
             message: String::new(),
         }
+    }
+
+    pub fn with_palette(mut self, palette: LockPalette) -> Self {
+        self.palette = palette;
+        self
     }
 
     /// Characters entered, for the masked display only.
@@ -315,11 +449,11 @@ impl LockModel {
         backdrop: Option<&Backdrop>,
     ) -> Vec<Value> {
         let lin = |c: [f32; 4]| [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]];
-        let bg = lin([0.047, 0.055, 0.075, 1.0]);
-        let field = lin([0.145, 0.161, 0.2, 0.88]);
-        let primary = lin([0.78, 0.682, 0.482, 1.0]);
-        let ink = lin([0.93, 0.89, 0.80, 1.0]);
-        let muted = lin([0.78, 0.765, 0.725, 1.0]);
+        let bg = lin(self.palette.bg);
+        let field = lin(self.palette.field);
+        let primary = lin(self.palette.primary);
+        let ink = lin(self.palette.ink);
+        let muted = lin(self.palette.muted);
         let (cx, cy) = (width / 2.0, height / 2.0);
         let field_w = 420.0f32.min(width - 40.0).max(80.0);
         let dots: String = "•".repeat(self.entered().min(32));
@@ -516,6 +650,86 @@ mod tests {
             clock.and_then(|n| n["bounds"][0].as_f64()),
             Some(860.0),
             "the clock is centred on its measured width"
+        );
+    }
+
+    const TOKENS: &str = r##"{"colors":{"background":"#102030","surface-raised":"#405060","primary":"#ff0000","text":"#00ff00","text-muted":"#0000ff80","extra":"#ffffff"}}"##;
+
+    #[test]
+    fn tokens_map_onto_the_five_roles_keeping_the_field_alpha() {
+        let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
+        assert_eq!(palette.primary, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(palette.ink, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(palette.field[3], 0.88);
+        assert!((palette.field[0] - 64.0 / 255.0).abs() < 1e-6);
+        assert!((palette.bg[2] - 48.0 / 255.0).abs() < 1e-6);
+        assert!((palette.muted[3] - 128.0 / 255.0).abs() < 1e-6);
+        let clear = TOKENS.replace("#102030", "#10203000");
+        let palette = LockPalette::from_tokens(&clear).expect("translucent background");
+        assert_eq!(palette.bg[3], 1.0, "the background stays opaque");
+    }
+
+    #[test]
+    fn a_bad_or_incomplete_token_file_is_an_error() {
+        for text in [
+            "not json",
+            r#"{"colors":{}}"#,
+            r##"{"colors":{"background":"#102030","surface-raised":"#405060","primary":"red","text":"#00ff00","text-muted":"#0000ff"}}"##,
+            r##"{"colors":{"background":"#10203","surface-raised":"#405060","primary":"#ff0000","text":"#00ff00","text-muted":"#0000ff"}}"##,
+        ] {
+            assert!(LockPalette::from_tokens(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_lock_never_fails_over_its_theme() {
+        let root = std::env::temp_dir().join(format!("hearth-lock-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        assert_eq!(LockPalette::load(None), LockPalette::default());
+        assert_eq!(LockPalette::load(Some(&root)), LockPalette::default());
+        assert_eq!(
+            LockPalette::load(Some(&root.join("absent"))),
+            LockPalette::default()
+        );
+        std::fs::write(root.join("tokens.json"), "{").expect("write");
+        assert_eq!(LockPalette::load(Some(&root)), LockPalette::default());
+        std::fs::write(root.join("tokens.json"), r##"{"colors":{"text":"#fff"}}"##).expect("write");
+        assert_eq!(LockPalette::load(Some(&root)), LockPalette::default());
+        std::fs::remove_file(root.join("tokens.json")).expect("remove");
+        std::fs::create_dir(root.join("tokens.json")).expect("directory in place of file");
+        assert_eq!(LockPalette::load(Some(&root)), LockPalette::default());
+        std::fs::remove_dir(root.join("tokens.json")).expect("remove dir");
+        let fifo = std::ffi::CString::new(root.join("tokens.json").as_os_str().as_encoded_bytes())
+            .expect("path");
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            LockPalette::load(Some(&root)),
+            LockPalette::default(),
+            "a FIFO with no writer must not block the lock"
+        );
+        std::fs::remove_file(root.join("tokens.json")).expect("remove fifo");
+        let padded = format!("{TOKENS}{}", " ".repeat(MAX_TOKENS_FILE as usize));
+        std::fs::write(root.join("tokens.json"), padded).expect("write");
+        assert_eq!(LockPalette::load(Some(&root)), LockPalette::default());
+        std::fs::write(root.join("tokens.json"), TOKENS).expect("write");
+        assert_ne!(LockPalette::load(Some(&root)), LockPalette::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_scene_uses_the_palette() {
+        let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
+        let nodes =
+            LockModel::new("s".into())
+                .with_palette(palette)
+                .scene(800.0, 600.0, &face(), None);
+        let bg = nodes.iter().find(|n| n["key"] == "bg");
+        let expected = (16.0f32 / 255.0).powf(2.2) as f64;
+        assert_eq!(
+            bg.and_then(|n| n["color"][0].as_f64())
+                .map(|v| (v - expected).abs() < 1e-5),
+            Some(true)
         );
     }
 

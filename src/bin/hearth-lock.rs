@@ -8,7 +8,7 @@ use hearth::{
     interactive::InteractiveScene,
     pam::{self, Policy, Supervisor},
     render::Renderer,
-    session_lock::{Backdrop, Face, Key, LockModel, Phase, load_backdrop},
+    session_lock::{Backdrop, Face, Key, LockModel, LockPalette, Phase, load_backdrop},
     text,
 };
 use raw_window_handle::{
@@ -437,10 +437,21 @@ struct Options {
     policy: Policy,
     attempt: bool,
     wallpaper: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+/// `$XDG_CONFIG_HOME/hearth/active`, the config root used without `--config`.
+fn default_config_root() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("hearth/active"))
 }
 
 fn options() -> Result<Options> {
     let mut service = None;
+    let mut config = None;
     let mut config_dir = None;
     let mut attempt = false;
     let mut wallpaper = None;
@@ -448,6 +459,7 @@ fn options() -> Result<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--service" => service = Some(args.next().context("Missing service")?),
+            "--config" => config = Some(args.next().context("Missing config root")?.into()),
             "--config-dir" => {
                 config_dir = Some(args.next().context("Missing config directory")?.into())
             }
@@ -455,7 +467,7 @@ fn options() -> Result<Options> {
             "--wallpaper" => wallpaper = Some(args.next().context("Missing wallpaper")?.into()),
             "--help" => {
                 println!(
-                    "Usage: hearth-lock --service PAM_SERVICE [--config-dir DIR] [--wallpaper PNG]"
+                    "Usage: hearth-lock --service PAM_SERVICE [--config DIR] [--config-dir PAM_DIR] [--wallpaper PNG]"
                 );
                 std::process::exit(0);
             }
@@ -470,6 +482,7 @@ fn options() -> Result<Options> {
         },
         attempt,
         wallpaper,
+        config: config.or_else(default_config_root),
     })
 }
 
@@ -529,7 +542,7 @@ fn run() -> Result<()> {
         modifiers: Modifiers::default(),
         lock: None,
         views: Vec::new(),
-        model: LockModel::new(session),
+        model: LockModel::new(session).with_palette(LockPalette::load(options.config.as_deref())),
         supervisor,
         // Measured on the first pass of the loop, after the lock is requested.
         face: Face {

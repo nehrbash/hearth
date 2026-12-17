@@ -285,18 +285,29 @@ pub struct CapturePaths {
 }
 
 impl CapturePaths {
+    /// Captures are cached in `$HEARTH_SCREENSHOT_CACHE`, else
+    /// `$XDG_CACHE_HOME/hearth/screenshots`, and saved to
+    /// `$HEARTH_SCREENSHOT_DIR`, else `$XDG_PICTURES_DIR/Screenshots`.
     pub fn from_env() -> Result<Self> {
         let home = std::env::var_os("HOME").context("HOME is unavailable")?;
-        let cache = std::env::var_os("XDG_CACHE_HOME")
+        let nonempty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        let cache = nonempty("HEARTH_SCREENSHOT_CACHE")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&home).join(".cache"));
-        let pictures = std::env::var_os("XDG_PICTURES_DIR")
+            .unwrap_or_else(|| {
+                nonempty("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&home).join(".cache"))
+                    .join("hearth/screenshots")
+            });
+        let saved = nonempty("HEARTH_SCREENSHOT_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(home).join("Pictures"));
-        let paths = Self {
-            cache: cache.join("burl/screenshots"),
-            saved: pictures.join("Screenshots"),
-        };
+            .unwrap_or_else(|| {
+                nonempty("XDG_PICTURES_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(home).join("Pictures"))
+                    .join("Screenshots")
+            });
+        let paths = Self { cache, saved };
         for path in [&paths.cache, &paths.saved] {
             ensure!(
                 path.is_absolute() && path.as_os_str().len() <= 1024,

@@ -78,20 +78,19 @@ pub fn parse_actions(value: &Value, guix_system: bool) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
-/// Actions from `own` (hearth's guix.json), else the `guix` object of `burl`
-/// (the Burl defaults file).
+/// Actions from `own` (hearth's guix.json), else the `guix` object of
+/// `defaults`, a desktop-wide defaults file.
 pub fn actions_from_texts(
     own: Option<&str>,
-    burl: Option<&str>,
+    defaults: Option<&str>,
     guix_system: bool,
 ) -> Result<Vec<Action>> {
     if let Some(text) = own {
         let value: Value = serde_json::from_str(text).context("guix.json is not valid JSON")?;
         return parse_actions(&value, guix_system);
     }
-    if let Some(text) = burl {
-        let value: Value =
-            serde_json::from_str(text).context("Burl defaults file is not valid JSON")?;
+    if let Some(text) = defaults {
+        let value: Value = serde_json::from_str(text).context("Defaults file is not valid JSON")?;
         return match value.get("guix") {
             Some(guix) => parse_actions(guix, guix_system),
             None => Ok(Vec::new()),
@@ -103,6 +102,10 @@ pub fn actions_from_texts(
 fn nonempty(env: Env, name: &str) -> Option<String> {
     env(name).filter(|value| !value.is_empty())
 }
+
+/// Read after `HEARTH_DEFAULTS_FILE` so a desktop that still exports it keeps
+/// its actions.
+const LEGACY_DEFAULTS_ENV: &str = "BURL_DEFAULTS_FILE";
 
 pub fn config_file(env: Env) -> Result<PathBuf> {
     let base = match nonempty(env, "XDG_CONFIG_HOME") {
@@ -138,11 +141,13 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 pub fn load_actions(env: Env, guix_system: bool) -> Result<(Vec<Action>, PathBuf)> {
     let file = config_file(env)?;
     let own = read_optional(&file)?;
-    let burl = match (&own, nonempty(env, "BURL_DEFAULTS_FILE")) {
+    let defaults_file =
+        nonempty(env, "HEARTH_DEFAULTS_FILE").or_else(|| nonempty(env, LEGACY_DEFAULTS_ENV));
+    let defaults = match (&own, defaults_file) {
         (None, Some(path)) => read_optional(Path::new(&path))?,
         _ => None,
     };
-    let actions = actions_from_texts(own.as_deref(), burl.as_deref(), guix_system)?;
+    let actions = actions_from_texts(own.as_deref(), defaults.as_deref(), guix_system)?;
     Ok((actions, file))
 }
 
@@ -421,13 +426,52 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_burl_defaults() {
+    fn defaults_file_is_found_by_either_environment_name() {
+        let root =
+            std::env::temp_dir().join(format!("hearth-guix-defaults-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        let write = |name: &str, id: &str| {
+            let path = root.join(name);
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"guix":{{"actions":[{{"id":"{id}","label":"L","command":["x"]}}]}}}}"#
+                ),
+            )
+            .expect("write defaults");
+            path.display().to_string()
+        };
+        let (new, legacy) = (write("new.json", "new"), write("legacy.json", "legacy"));
+        let home = root.display().to_string();
+        let load = |new: Option<&str>, legacy: Option<&str>| {
+            let (new, legacy, home) = (
+                new.map(String::from),
+                legacy.map(String::from),
+                home.clone(),
+            );
+            let env = move |name: &str| match name {
+                "HOME" => Some(home.clone()),
+                "HEARTH_DEFAULTS_FILE" => new.clone(),
+                "BURL_DEFAULTS_FILE" => legacy.clone(),
+                _ => None,
+            };
+            load_actions(&env, true).map(|(actions, _)| actions)
+        };
+        assert_eq!(load(Some(&new), Some(&legacy)).expect("both")[0].id, "new");
+        assert_eq!(load(None, Some(&legacy)).expect("legacy")[0].id, "legacy");
+        assert!(load(None, None).expect("neither").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn falls_back_to_the_defaults_file() {
         let own = r#"{"actions":[{"id":"a","label":"A","command":["x"]}]}"#;
-        let burl = r#"{"other":1,"guix":{"actions":[{"id":"b","label":"B","command":["y"]}]}}"#;
-        let from_own = actions_from_texts(Some(own), Some(burl), true).unwrap_or_default();
+        let defaults = r#"{"other":1,"guix":{"actions":[{"id":"b","label":"B","command":["y"]}]}}"#;
+        let from_own = actions_from_texts(Some(own), Some(defaults), true).unwrap_or_default();
         assert_eq!(from_own[0].id, "a");
-        let from_burl = actions_from_texts(None, Some(burl), true).unwrap_or_default();
-        assert_eq!(from_burl[0].id, "b");
+        let from_defaults = actions_from_texts(None, Some(defaults), true).unwrap_or_default();
+        assert_eq!(from_defaults[0].id, "b");
         assert!(
             actions_from_texts(None, Some("{}"), true)
                 .unwrap_or_default()

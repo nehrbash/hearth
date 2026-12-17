@@ -28,19 +28,65 @@ const SESSION_ACTIONS: &[(&str, &[&str])] = &[
     ("poweroff", &["loginctl", "poweroff"]),
 ];
 
-// Emacs task API entry points; the panel only names one, never sends Lisp.
-const TASK_ACTIONS: &[(&str, &str)] = &[
-    (
-        "toggle-clock-in-reminders",
-        "(sn-tasks/toggle-clock-in-reminders)",
-    ),
-    (
-        "toggle-pomodoro-on-clock-in",
-        "(sn-tasks/toggle-pomodoro-on-clock-in)",
-    ),
-    ("end-break", "(sn-tasks/end-break)"),
-    ("clock-out", "(sn-tasks/clock-out)"),
-];
+const MAX_TASK_ACTIONS_FILE: usize = 64 * 1024;
+
+/// Where the worker reads its two optional data files, from flags the entry
+/// point derives from the config root.
+#[derive(Default)]
+struct Sources {
+    keybinds: Option<PathBuf>,
+    task_actions: Option<PathBuf>,
+}
+
+static SOURCES: OnceLock<Sources> = OnceLock::new();
+
+fn sources() -> &'static Sources {
+    SOURCES.get_or_init(Sources::default)
+}
+
+fn parse_sources(arguments: &[String]) -> Result<Sources> {
+    let mut sources = Sources::default();
+    let mut rest = arguments.iter();
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--keybinds" => &mut sources.keybinds,
+            "--task-actions" => &mut sources.task_actions,
+            _ => anyhow::bail!("Usage: hearth-desktop [--keybinds FILE] [--task-actions FILE]"),
+        };
+        *slot = Some(PathBuf::from(
+            rest.next()
+                .with_context(|| format!("{flag} needs a file"))?,
+        ));
+    }
+    Ok(sources)
+}
+
+/// Maps an action name to the Emacs expression the file binds it to; the panel
+/// only names an action and never sends Lisp.
+fn task_expression(file: Option<&PathBuf>, action: &str) -> Result<String> {
+    let file = file.context("No task actions are configured")?;
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(file)
+        .with_context(|| format!("Cannot open {}", file.display()))?;
+    ensure!(
+        handle.metadata()?.file_type().is_file(),
+        "Task actions file is not a regular file"
+    );
+    let mut bytes = Vec::new();
+    handle
+        .take((MAX_TASK_ACTIONS_FILE + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Cannot read {}", file.display()))?;
+    ensure!(
+        bytes.len() <= MAX_TASK_ACTIONS_FILE,
+        "Task actions file exceeds 64 KiB"
+    );
+    let table: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes)
+        .context("Task actions file is not a JSON object of strings")?;
+    table.get(action).cloned().context("Unknown task action")
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -350,12 +396,9 @@ fn run_session_action(action: &str) -> Result<Value> {
 }
 
 fn run_task_action(action: &str) -> Result<Value> {
-    let (_, expression) = TASK_ACTIONS
-        .iter()
-        .find(|(name, _)| *name == action)
-        .context("Unknown task action")?;
+    let expression = task_expression(sources().task_actions.as_ref(), action)?;
     let mut child = Command::new("emacsclient")
-        .args(["--timeout=5", "-e", expression])
+        .args(["--timeout=5", "-e", &expression])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -377,16 +420,19 @@ fn run_task_action(action: &str) -> Result<Value> {
 }
 
 fn keybinds_path() -> Result<PathBuf> {
+    if let Some(path) = &sources().keybinds {
+        return Ok(path.clone());
+    }
     if let Some(state_home) = env::var_os("XDG_STATE_HOME") {
         let path = PathBuf::from(state_home);
         if path.is_absolute() {
-            return Ok(path.join("burl/keybinds.json"));
+            return Ok(path.join("hearth/keybinds.json"));
         }
     }
     let home = env::var_os("HOME").context("HOME is not set")?;
     let home = PathBuf::from(home);
     ensure!(home.is_absolute(), "HOME must be an absolute path");
-    Ok(home.join(".local/state/burl/keybinds.json"))
+    Ok(home.join(".local/state/hearth/keybinds.json"))
 }
 
 fn read_keybinds() -> Result<Value> {
@@ -472,8 +518,68 @@ fn main() {
         }
         return;
     }
+    match parse_sources(&arguments) {
+        Ok(parsed) => {
+            let _ = SOURCES.set(parsed);
+        }
+        Err(error) => {
+            eprintln!("hearth-desktop: {error:#}");
+            std::process::exit(2);
+        }
+    }
     if let Err(error) = run() {
         eprintln!("hearth-desktop: {error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn data_files_come_from_flags() {
+        let none = parse_sources(&[]).expect("no flags");
+        assert_eq!((none.keybinds, none.task_actions), (None, None));
+        let flagged = parse_sources(&args(&[
+            "--task-actions",
+            "/c/tasks.json",
+            "--keybinds",
+            "/c/keys.json",
+        ]))
+        .expect("flags");
+        assert_eq!(flagged.keybinds, Some(PathBuf::from("/c/keys.json")));
+        assert_eq!(flagged.task_actions, Some(PathBuf::from("/c/tasks.json")));
+        assert!(parse_sources(&args(&["--keybinds"])).is_err());
+        assert!(parse_sources(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn task_actions_come_from_the_configured_file_only() {
+        let directory =
+            env::temp_dir().join(format!("hearth-desktop-tasks-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create directory");
+        let file = directory.join("tasks.json");
+        std::fs::write(&file, r#"{"stop":"(my/stop)"}"#).expect("write");
+        assert_eq!(
+            task_expression(Some(&file), "stop").expect("known"),
+            "(my/stop)"
+        );
+        assert!(task_expression(Some(&file), "other").is_err());
+        assert!(task_expression(None, "stop").is_err());
+        std::fs::write(&file, "[1]").expect("write");
+        assert!(task_expression(Some(&file), "stop").is_err());
+        let padded = format!(
+            r#"{{"stop":"(my/stop)"}}{}"#,
+            " ".repeat(MAX_TASK_ACTIONS_FILE)
+        );
+        std::fs::write(&file, padded).expect("write");
+        assert!(task_expression(Some(&file), "stop").is_err());
+        assert!(task_expression(Some(&directory), "stop").is_err());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
