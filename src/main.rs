@@ -126,11 +126,7 @@ fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
     if raw.peek().is_some_and(|first| first == "panel") {
         raw.next();
-        let name = raw
-            .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji [--config DIR]")?;
-        resolve_trailing_config(raw, "hearth panel takes one panel name")?;
-        return hearth::desktop_panel::run(&name);
+        return hearth::desktop_panel::run_from_args(raw);
     }
     if raw.peek().is_some_and(|first| first == "check") {
         raw.next();
