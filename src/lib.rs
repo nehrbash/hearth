@@ -61,6 +61,7 @@ pub mod display;
 mod display_config;
 pub mod icons;
 pub mod image_data;
+pub mod liveness;
 pub mod notification_fullscreen;
 pub mod notification_images;
 pub mod pam;
