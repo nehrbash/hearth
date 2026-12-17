@@ -115,8 +115,10 @@
 ;; A panel that lays itself out keeps its own size and is placed by its top edge, so
 ;; controls stay put when its height changes. The top is where a nominal 760px panel
 ;; would sit centred on the bar control (or on the output), and the height cap keeps
-;; the panel from ever being pushed up by the output edge.
+;; the panel from ever being pushed up by the output edge. A popout is also given the
+;; minimum height that reaches the control, so a short panel never ends above it.
 (define nominal-panel-height 760)
+(define popout-control-reach 24)
 (define (place-laid-out-nodes nodes root width height anchor)
   (let* ((gap (if anchor popout-gap 12))
          (top (max gap
@@ -124,13 +126,21 @@
                        (min (- (cdr anchor) (/ nominal-panel-height 2))
                             (- height gap nominal-panel-height))
                        (/ (- height nominal-panel-height) 2))))
+         (max-height (max 0 (- height top gap)))
+         (reach (if anchor
+                    (min max-height (max 0 (- (+ (cdr anchor) popout-control-reach) top)))
+                    0))
+         (declared (field (field root "layout") "min_height"))
          (placement
            `((point . ,(vector (if anchor (- width (car anchor) popout-gap) (/ width 2)) top))
              (align . ,(if anchor #(1 0) #(0.5 0)))
              (within . ,(vector gap gap (max 0 (- width (* 2 gap)))
                                 (max 0 (- height (* 2 gap)))))))
          (style (node-set (node-set (field root "layout") "anchor" placement)
-                          "max_height" (max 0 (- height top gap)))))
+                          "max_height" max-height))
+         (style (if (and anchor (positive? reach))
+                    (node-set style "min_height" (if (real? declared) (max declared reach) reach))
+                    style)))
     (list->vector
       (append
         (list (backdrop width height anchor))
@@ -404,7 +414,7 @@
          (desktop-worker (start-worker `((name . "desktop") (program . ,desktop-backend) (arguments . #()))))
          (utilities-worker #f)
          (model (make-launcher-ui name))
-         (connection #f) (connected? #f) (keys '()) (dirty? #t))
+         (connection #f) (connected? #f) (dirty? #t))
     (define (launcher-workers) (filter identity (list desktop-worker utilities-worker)))
     (define (ensure-utilities-worker!)
       (unless utilities-worker
@@ -446,7 +456,6 @@
         (lambda ()
           (unless connection
             (let ((nodes (launcher-nodes model)))
-              (set! keys (map (lambda (node) (field node "key")) (vector->list nodes)))
               (set! connection (make-ui-client socket "desktop" nodes (launcher-data model)))
               (ui-connect! connection)
               (set! connected? #t)
@@ -467,12 +476,8 @@
                    (set! dirty? #t)))
               (drain))))
           (when (and dirty? (= (ui-applied-seq connection) (ui-seq connection)))
-            (let* ((nodes (launcher-nodes model))
-                   (next (map (lambda (node) (field node "key")) (vector->list nodes))))
-              (ui-patch! connection nodes (list->vector (lset-difference equal? keys next))
-                          #:data (launcher-data model))
-              (set! keys next)
-              (set! dirty? #f))))
+            (ui-sync! connection (launcher-nodes model) #:data (launcher-data model))
+            (set! dirty? #f)))
         (lambda (key . arguments)
           (when (memq key '(quit interrupt panel-closed)) (apply throw key arguments))
           (when connected? (throw 'panel-closed 0))
@@ -534,7 +539,7 @@
 (define (run-service socket name bin-directory stopped?)
   (let* ((adapter (make-desktop-service name bin-directory))
          (worker-data (call-with-values (lambda () (start-service-workers adapter)) list))
-         (workers (car worker-data)) (specs (cadr worker-data)) (connection #f) (connected? #f) (keys '())
+         (workers (car worker-data)) (specs (cadr worker-data)) (connection #f) (connected? #f)
          (width 720) (height 760) (viewport-known? #f) (dirty? #t) (button-keys '())
          (anchor (panel-anchor)) (dismissed? #f))
     (define (remember-buttons! nodes)
@@ -610,7 +615,6 @@
               (unless connection
                 (let ((nodes (rendered-service-nodes)))
                   (remember-buttons! nodes)
-                  (set! keys (map (lambda (node) (field node "key")) (vector->list nodes)))
                   (set! connection (make-ui-client socket "desktop" nodes (service-data adapter)))
                   (ui-connect! connection) (set! connected? #t) (set! dirty? #f)))
               (let drain ()
@@ -647,12 +651,10 @@
                          (set! dirty? #t))))
                     (drain))))
               (when (and dirty? (= (ui-applied-seq connection) (ui-seq connection)))
-                (let* ((nodes (rendered-service-nodes))
-                       (next (map (lambda (node) (field node "key")) (vector->list nodes))))
-                  (ui-patch! connection nodes (list->vector (lset-difference equal? keys next))
-                              #:data (service-data adapter))
+                (let ((nodes (rendered-service-nodes)))
+                  (ui-sync! connection nodes #:data (service-data adapter))
                   (remember-buttons! nodes)
-                  (set! keys next) (set! dirty? #f))))
+                  (set! dirty? #f))))
             (lambda (key . arguments)
               (when (memq key '(quit interrupt)) (apply throw key arguments))
               (when connected? (throw 'panel-closed 0))

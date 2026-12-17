@@ -1891,13 +1891,7 @@
 (export stage-key-input! stage-key-event? stage-text-layout-set! stage-layout-async-set!
         stage-layout-results! stage-hearth-text-layout)
 
-(define (node-table nodes)
-  (let ((table (make-hash-table)))
-    (for-each (lambda (n) (hash-set! table (f n "key") n)) (vector->list nodes)) table))
-(define (stage-patch-for old new)
-  (let ((before (node-table old)) (after (node-table new)))
-    (cons (list->vector (filter (lambda (n) (not (equal? (hash-ref before (f n "key")) n))) (vector->list new)))
-          (list->vector (filter (lambda (k) (not (hash-ref after k))) (map (lambda (n) (f n "key")) (vector->list old)))))))
+(define stage-patch-for ui-diff)
 
 (define (stage-client-hello st)
   `((protocol . ,stage-protocol) (renderable . ,(list->vector (stage-renderable-kinds)))
@@ -1982,16 +1976,14 @@
     (adopt-scene! scene)
     (values (car scene) (stage-data st))))
 (define (stage-render! st client)
-  (let* ((scene (stage-scene st)) (new (car scene)) (old (ui-nodes* client))
+  (let* ((scene (stage-scene st)) (new (car scene))
          (captures-changed? (not (equal? current-captures (list-ref scene 4)))))
     (adopt-scene! scene)
     (when (ui-port client)
-      (let ((diff (stage-patch-for old new)))
-        (when (or captures-changed? (positive? (vector-length (car diff))) (positive? (vector-length (cdr diff))))
-            (begin (ui-patch! client (car diff) (cdr diff) #:data (stage-data st))
-                   (when (conversation-open? (stage-conversation st)) (set! private-seq (ui-seq client)))
-                   (stage-captures-sent! (ui-seq client) current-captures)
-                   (set! report-due #t)))))
+      (when (ui-sync! client new #:data (stage-data st) #:force? captures-changed? #:pipeline? #t)
+        (when (conversation-open? (stage-conversation st)) (set! private-seq (ui-seq client)))
+        (stage-captures-sent! (ui-seq client) current-captures)
+        (set! report-due #t)))
     new))
 
 ;; Refused inspections fall back to plain reports; backoff bounds repeated refusals.
@@ -2430,7 +2422,9 @@
           (lambda (key . args) (lose-bridge! (format #f "bridge ended (~a)" key)))))
       (when (stage-helper-drain! st client send!) (set! dirty #t))
       (when (conversation-window-launches! st) (set! dirty #t))
-      (when dirty
+      ;; Every sent seq needs its capture map, so the loop keeps one patch in flight; the
+      ;; acknowledgement that frees the slot marks it dirty again.
+      (when (and dirty (not (and (ui-port client) (ui-in-flight? client))))
         (catch #t
           (lambda () (stage-render! st client) (set! dirty #f))
           (lambda (key . args)

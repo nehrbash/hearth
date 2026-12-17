@@ -283,4 +283,22 @@
                 '("service-frame-tl-outer" "service-frame-br-gem" "service-frame-outer-top"
                   "service-frame-inner-right"))
          "laid-out panel carries the woodland frame"))
+(define (popout-style scene width height y)
+  (assq-ref (scene-node (fit-service-nodes scene width height (cons 64 y)) "panel") 'layout))
+(for-each
+  (lambda (y)
+    (let* ((style (popout-style laid-out-scene 2560 1440 y))
+           (top (vector-ref (assq-ref (assq-ref style 'anchor) 'point) 1)))
+      (check (>= (+ top (or (assq-ref style 'min_height) 0)) (+ y 24))
+             "a short popout still reaches the bar control")
+      (check (<= (or (assq-ref style 'min_height) 0) (assq-ref style 'max_height))
+             "the reach never exceeds the output cap")))
+  '(20 120 400 720 1100 1400))
+(check (< (assq-ref (popout-style laid-out-scene 2560 1440 20) 'min_height) 48)
+       "a control near the top needs almost no extra height")
+(let ((tall (list->vector
+              (cons '((key . "panel") (kind . "group") (layout . ((width . 480) (min_height . 900))))
+                    (cdr (vector->list laid-out-scene))))))
+  (check (= 900 (assq-ref (popout-style tall 2560 1440 720) 'min_height))
+         "a declared minimum height larger than the reach is kept"))
 (display "desktop UI model tests passed\n")

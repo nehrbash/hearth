@@ -39,11 +39,7 @@
   (call-with-values
     (lambda () (conversation-window-scene st))
     (lambda (nodes actions)
-      (let ((diff (stage-patch-for (or (ui-nodes client) #()) nodes)))
-        (when (or force? (positive? (vector-length (car diff)))
-                  (positive? (vector-length (cdr diff)))
-                  (not (equal? (ui-data client) (conversation-window-data st))))
-          (ui-patch! client (car diff) (cdr diff) #:data (conversation-window-data st))))
+      (ui-sync! client nodes #:data (conversation-window-data st) #:force? force?)
       actions)))
 
 (define (conversation-input! st action message)

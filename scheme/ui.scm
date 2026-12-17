@@ -3,7 +3,8 @@
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
-  #:export (make-ui-client ui-connect! ui-close! ui-patch! ui-inspect! ui-subscribe!
+  #:use-module ((srfi srfi-43) #:select (vector-for-each))
+  #:export (make-ui-client ui-connect! ui-close! ui-patch! ui-sync! ui-diff ui-in-flight? ui-inspect! ui-subscribe!
             ui-receive ui-send! ui-capabilities ui-nodes ui-data ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
             ui-field ui-reader ui-read-json ui-write-json!))
 
@@ -30,18 +31,19 @@
   (make-wire port (make-bytevector 0)))
 
 (define-record-type <ui-client>
-  (%make-ui path channel nodes data committed-nodes committed-data pending applied epoch seq wire session capabilities) ui-client?
+  (%make-ui path channel nodes data committed-nodes committed-data pending applied epoch seq wire session capabilities queued) ui-client?
   (path ui-path) (channel ui-channel) (nodes ui-nodes set-ui-nodes!) (data ui-data set-ui-data!)
   (committed-nodes ui-committed-nodes set-ui-committed-nodes!)
   (committed-data ui-committed-data set-ui-committed-data!) (pending ui-pending set-ui-pending!)
   (applied ui-applied-seq set-ui-applied!)
   (epoch ui-epoch set-ui-epoch!) (seq ui-seq set-ui-seq!)
   (wire ui-wire set-ui-wire!) (session ui-session-id set-ui-session!)
-  (capabilities ui-capabilities set-ui-capabilities!))
+  (capabilities ui-capabilities set-ui-capabilities!)
+  (queued ui-queued set-ui-queued!))
 
 (define (make-ui-client path channel nodes data)
   (require (and (string? path) (string? channel) (> (string-length channel) 0) (vector? nodes)) "Invalid UI client arguments")
-  (%make-ui path channel nodes data nodes data '() 0 0 0 #f #f '()))
+  (%make-ui path channel nodes data nodes data '() 0 0 0 #f #f '() #f))
 (define (ui-port client) (and (ui-wire client) (wire-port (ui-wire client))))
 (define (ready? port write? deadline)
   (let* ((left (max 0 (- deadline (monotonic-us))))
@@ -110,6 +112,7 @@
   (set-ui-data! client (ui-committed-data client)))
 (define (ui-close! client)
   (rollback! client)
+  (set-ui-queued! client #f)
   (when (ui-wire client)
     (catch #t (lambda () (close-port (ui-port client))) (lambda _ #f)))
   (set-ui-wire! client #f)
@@ -133,7 +136,12 @@
              (set-ui-committed-data! client (caddr candidate))
              (set-ui-applied! client (car candidate))
              (set-ui-pending! client (filter (lambda (entry) (> (car entry) (car candidate))) (ui-pending client))))
-            ((equal? (ui-field message "status") "rejected") (rollback! client))))))
+            ;; The renderer never stores a rejected seq, so the latest one is reused; otherwise
+            ;; loops gating on applied = seq, and input matching ui-seq, would stall for good.
+            ((equal? (ui-field message "status") "rejected")
+             (rollback! client)
+             (when (= (car candidate) (ui-seq client)) (set-ui-seq! client (ui-applied-seq client))))))))
+    (when message (flush-queued! client))
     message))
 
 ;; ADAPT, when given, receives the renderer's negotiated capabilities and returns (values NODES DATA) for
@@ -176,19 +184,36 @@
         (ui-session-id client))
       (lambda (key . arguments) (ui-close! client) (apply throw key arguments)))))
 
+(define (key-table nodes)
+  (let ((table (make-hash-table)))
+    (for-each (lambda (node) (hash-set! table (ui-field node "key") node)) (vector->list nodes))
+    table))
+
+(define (merge-nodes nodes upsert remove)
+  (let ((removed (make-hash-table)) (updates (make-hash-table)) (kept (make-hash-table)))
+    (vector-for-each (lambda (_ key) (hash-set! removed key #t)) remove)
+    (vector-for-each (lambda (_ node)
+                       (let ((key (ui-field node "key")))
+                         (unless (hash-ref updates key) (hash-set! updates key node))))
+                     upsert)
+    (let* ((retained
+            (filter-map (lambda (node)
+                          (let ((key (ui-field node "key")))
+                            (and (not (hash-ref removed key))
+                                 (begin (hash-set! kept key #t) (hash-ref updates key node)))))
+                        (vector->list nodes)))
+           (added
+            (filter-map (lambda (node)
+                          (let ((key (ui-field node "key")))
+                            (and (not (hash-ref kept key))
+                                 (begin (hash-set! kept key #t) (hash-ref updates key)))))
+                        (vector->list upsert))))
+      (list->vector (append retained added)))))
+
 (define* (ui-patch! client upsert remove #:key (data unchanged))
   (require (and (vector? upsert) (vector? remove)) "UI patch needs arrays")
   (require (< (length (ui-pending client)) 32) "UI has 32 pending transactions; await acknowledgements")
-  (let* ((updates (vector->list upsert))
-         (retained (filter (lambda (node) (not (member (ui-field node "key") (vector->list remove))))
-                           (vector->list (ui-nodes client))))
-         (existing (map (lambda (node) (ui-field node "key")) retained)))
-    (set-ui-nodes! client
-      (list->vector
-        (append (map (lambda (node)
-                       (or (find (lambda (update) (equal? (ui-field node "key") (ui-field update "key"))) updates) node))
-                     retained)
-                (filter (lambda (node) (not (member (ui-field node "key") existing))) updates)))))
+  (set-ui-nodes! client (merge-nodes (ui-nodes client) upsert remove))
   (unless (eq? data unchanged) (set-ui-data! client data))
   (require (< (ui-seq client) 18446744073709551615) "UI sequence exhausted; reconnect for a fresh epoch")
   (set-ui-seq! client (+ 1 (ui-seq client)))
@@ -196,6 +221,41 @@
   (ui-send! client (append `((type . "patch") (channel . ,(ui-channel client)) (epoch . ,(ui-epoch client))
                             (seq . ,(ui-seq client)) (upsert . ,upsert) (remove . ,remove))
                           (if (eq? data unchanged) '() `((data . ,data))))))
+
+;; (UPSERT . REMOVE) vectors turning node array OLD into NEW, compared by key and structure.
+(define (ui-diff old new)
+  (let ((before (key-table old)) (after (key-table new)))
+    (cons (list->vector (filter (lambda (node) (not (equal? (hash-ref before (ui-field node "key")) node)))
+                                (vector->list new)))
+          (list->vector (filter-map (lambda (node)
+                                      (let ((key (ui-field node "key")))
+                                        (and (not (hash-ref after key)) key)))
+                                    (vector->list old))))))
+(define (ui-in-flight? client) (pair? (ui-pending client)))
+
+;; One patch stays in flight: a rejection then rolls the mirror back to exactly what the renderer
+;; holds, and the latest desired state waits in the queue until the acknowledgement arrives.
+(define (sync-now! client nodes data force?)
+  (let ((diff (ui-diff (ui-nodes client) nodes))
+        (data? (not (equal? data (ui-data client)))))
+    (and (or force? data? (positive? (vector-length (car diff))) (positive? (vector-length (cdr diff))))
+         (begin
+           (apply ui-patch! client (car diff) (cdr diff) (if data? `(#:data ,data) '()))
+           (ui-seq client)))))
+
+(define (flush-queued! client)
+  (let ((queued (ui-queued client)))
+    (when (and queued (null? (ui-pending client)) (ui-port client))
+      (set-ui-queued! client #f)
+      (apply sync-now! client queued))))
+
+;; PIPELINE? sends at once even with a patch in flight, for callers that gate on acknowledgements themselves.
+(define* (ui-sync! client nodes #:key (data (ui-data client)) force? pipeline?)
+  (require (vector? nodes) "UI sync needs a node array")
+  (cond
+    ((or pipeline? (null? (ui-pending client))) (set-ui-queued! client #f) (sync-now! client nodes data force?))
+    (else (set-ui-queued! client (list nodes data (or force? (and (ui-queued client) (caddr (ui-queued client))))))
+          #f)))
 (define (ui-inspect! client request-id)
   (ui-send! client `((type . "inspect") (channel . ,(ui-channel client)) (request_id . ,request-id))))
 (define (ui-subscribe! client channel)
