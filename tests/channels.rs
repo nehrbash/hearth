@@ -337,6 +337,7 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         json!([""]),
         json!(["x".repeat(129)]),
         json!(vec!["patch"; 33]),
+        json!(["asset"]),
     ] {
         let mut client = Client::raw(&path)?;
         client.send(json!({"type":"hello","major":2,"required_capabilities":required}))?;
@@ -348,14 +349,15 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         assert_eq!(client.reader.read_line(&mut String::new())?, 0);
     }
     let mut client = Client::raw(&path)?;
-    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order"]}))?;
+    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order","image_source"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(9));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(10));
     assert!(reply["capabilities"].as_array().is_some_and(|c| {
-        ["path", "layout", "flow_order"]
+        ["path", "layout", "flow_order", "image_source"]
             .iter()
             .all(|name| c.contains(&json!(name)))
+            && !c.contains(&json!("asset"))
     }));
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
     Ok(())

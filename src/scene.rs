@@ -9,6 +9,8 @@ pub(crate) const MAX_PATH_VERTICES: usize = 1_048_576;
 pub(crate) const MAX_PATH_INDICES: usize = 6_291_456;
 
 static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
+/// One full-size asset (4096x4096); the scene's 16 Mi-pixel budget bounds the sum.
+const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ImageAsset(Arc<ImagePixels>);
@@ -56,7 +58,11 @@ impl ImageAsset {
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> anyhow::Result<Self> {
         let pixels = u64::from(width) * u64::from(height);
         anyhow::ensure!(
-            width > 0 && height > 0 && width <= 4096 && height <= 4096 && pixels <= 4 * 1024 * 1024,
+            width > 0
+                && height > 0
+                && width <= 4096
+                && height <= 4096
+                && pixels <= MAX_IMAGE_PIXELS,
             "Image exceeds pixel budget"
         );
         anyhow::ensure!(
@@ -69,6 +75,10 @@ impl ImageAsset {
             height,
             rgba,
         })))
+    }
+    /// Live handles including the caller's; a cache holding the only one sees 1.
+    pub fn handles(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
     pub fn width(&self) -> u32 {
         self.0.width
