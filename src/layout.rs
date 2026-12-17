@@ -560,6 +560,11 @@ fn taffy_style(style: &Style, item: Item, parent: Option<Parent>) -> taffy::Styl
                 .max_height
                 .map_or(LengthPercentageAuto::auto(), Length::limit),
         },
+        // Lets min_/max_ clamps on one axis carry the other along instead of distorting.
+        aspect_ratio: item
+            .image
+            .filter(|[w, h]| *w > 0.0 && *h > 0.0)
+            .map(|[w, h]| w / h),
         position: match style.position {
             Placement::Flow => Position::Relative,
             Placement::Absolute => Position::Absolute,
@@ -790,14 +795,18 @@ mod tests {
         let mut names: Vec<String> = (0..125)
             .map(|i| format!("peer number {i} on the tailnet"))
             .collect();
-        fn scene<'a>(styles: [&'a Style; 4], names: &'a [String]) -> Vec<Item<'a>> {
+        fn scene<'a>(
+            styles: [&'a Style; 4],
+            names: &'a [String],
+            wrapped: Option<&'a str>,
+        ) -> Vec<Item<'a>> {
             let [root, row, grow, fixed] = styles;
             let mut items = vec![Item {
                 group: true,
                 bounds: [0.0, 0.0, 720.0, 0.0],
                 ..item(None, Some(root))
             }];
-            for name in names {
+            for (index, name) in names.iter().enumerate() {
                 let parent = items.len();
                 items.push(Item {
                     group: true,
@@ -805,6 +814,12 @@ mod tests {
                 });
                 items.push(item(Some(parent), Some(fixed)));
                 for overflow in [Overflow::Ellipsis, Overflow::Clip] {
+                    let (name, overflow) = match wrapped {
+                        Some(text) if index == 0 && overflow == Overflow::Clip => {
+                            (text, Overflow::Wrap)
+                        }
+                        _ => (name.as_str(), overflow),
+                    };
                     items.push(Item {
                         text: Some(Text {
                             text: name,
@@ -823,26 +838,38 @@ mod tests {
             samples[samples.len() * 99 / 100]
         };
         let cold = std::time::Instant::now();
-        resolve(&scene(styles, &names))?;
+        resolve(&scene(styles, &names, None))?;
         let cold = cold.elapsed().as_secs_f64() * 1000.0;
         let mut full = Vec::new();
         let mut one_leaf = Vec::new();
         for i in 0..200 {
-            let items = scene(styles, &names);
+            let items = scene(styles, &names, None);
             let start = std::time::Instant::now();
             resolve(&items)?;
             full.push(start.elapsed().as_secs_f64() * 1000.0);
             names[0] = format!("changed {i}");
-            let items = scene(styles, &names);
+            let items = scene(styles, &names, None);
             let start = std::time::Instant::now();
             resolve(&items)?;
             one_leaf.push(start.elapsed().as_secs_f64() * 1000.0);
         }
+        let mut grows = Vec::new();
+        for i in 0..200 {
+            let short = format!("short {i}");
+            resolve(&scene(styles, &names, Some(&short)))?;
+            let long = format!("{i} a longer name that wraps onto a second line");
+            let items = scene(styles, &names, Some(&long));
+            let start = std::time::Instant::now();
+            resolve(&items)?;
+            grows.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
         println!(
-            "nodes {} cold {cold:.3} ms; warm full p99 {:.3} ms; one changed leaf p99 {:.3} ms",
-            scene(styles, &names).len(),
+            "nodes {} cold {cold:.3} ms; warm full p99 {:.3} ms; one changed leaf p99 {:.3} ms; \
+             one leaf growing from one line to two p99 {:.3} ms",
+            scene(styles, &names, None).len(),
             p99(full),
-            p99(one_leaf)
+            p99(one_leaf),
+            p99(grows)
         );
         Ok(())
     }
@@ -896,6 +923,41 @@ mod tests {
                 },
             ];
             assert_eq!(resolve(&items)?[1], Some([x, 0.0, 20.0, 10.0]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_clamps_scale_both_axes() -> Result<()> {
+        let root = style(serde_json::json!({"direction": "row"}));
+        let cases = [
+            (serde_json::json!({"max_width": 20}), [20.0, 10.0]),
+            (serde_json::json!({"max_height": 5}), [10.0, 5.0]),
+            (serde_json::json!({"min_width": 80}), [80.0, 40.0]),
+            (serde_json::json!({"min_height": 60}), [120.0, 60.0]),
+            (
+                serde_json::json!({"width": 100, "max_width": 20}),
+                [20.0, 10.0],
+            ),
+            (
+                serde_json::json!({"height": 50, "max_width": 20}),
+                [20.0, 10.0],
+            ),
+        ];
+        for (limits, [w, h]) in cases {
+            let thumb = style(limits.clone());
+            let items = [
+                Item {
+                    group: true,
+                    bounds: [0.0, 0.0, 400.0, 0.0],
+                    ..item(None, Some(&root))
+                },
+                Item {
+                    image: Some([40.0, 20.0]),
+                    ..item(Some(0), Some(&thumb))
+                },
+            ];
+            assert_eq!(resolve(&items)?[1], Some([0.0, 0.0, w, h]), "{limits}");
         }
         Ok(())
     }

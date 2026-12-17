@@ -869,7 +869,7 @@ struct Visible {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Rendered {
+pub(crate) struct Rendered {
     channel: String,
     epoch: u64,
     seq: u64,
@@ -878,7 +878,7 @@ struct Rendered {
 }
 
 impl Rendered {
-    fn of(state: &ChannelSnapshot) -> Self {
+    pub(crate) fn of(state: &ChannelSnapshot) -> Self {
         let data = state.data.as_ref();
         Self {
             channel: state.channel.clone(),
@@ -894,6 +894,61 @@ impl Rendered {
     fn json(&self) -> Value {
         json!({"channel":self.channel,"epoch":self.epoch,"seq":self.seq,
             "generation":self.generation,"revision":self.revision})
+    }
+    /// `fields` plus the generation and revision the producer must match to accept input.
+    pub(crate) fn extra(&self, mut fields: serde_json::Map<String, Value>) -> Value {
+        if let Some(generation) = &self.generation {
+            fields.insert("generation".into(), json!(generation));
+        }
+        if let Some(revision) = self.revision {
+            fields.insert("revision".into(), json!(revision));
+        }
+        Value::Object(fields)
+    }
+}
+
+/// What a wheel event did.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Wheel {
+    /// A scroll container moved; the caller redraws and refreshes hover.
+    Scrolled,
+    /// No container moved; deliver `extra` to the input node `key`.
+    Relay {
+        key: String,
+        extra: Value,
+    },
+    Ignored,
+}
+
+/// Scrolls locally whether or not the producer is connected, since the offset belongs to
+/// the renderer; only an unconsumed wheel is relayed, and `rendered` is `None` while
+/// disconnected.
+pub(crate) fn wheel(
+    scene: &mut InteractiveScene,
+    rendered: Option<&Rendered>,
+    position: (f64, f64),
+    delta: [f64; 2],
+    steps: [f64; 2],
+) -> Wheel {
+    let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
+    if scene.scroll(position.0 as f32, position.1 as f32, pixels) {
+        return Wheel::Scrolled;
+    }
+    let Some(rendered) = rendered else {
+        return Wheel::Ignored;
+    };
+    let Some(key) = scene.input_at(position.0 as f32, position.1 as f32) else {
+        return Wheel::Ignored;
+    };
+    let fields = serde_json::Map::from_iter([
+        ("delta_x".into(), json!(delta[0])),
+        ("delta_y".into(), json!(delta[1])),
+        ("steps_x".into(), json!(steps[0])),
+        ("steps_y".into(), json!(steps[1])),
+    ]);
+    Wheel::Relay {
+        key,
+        extra: rendered.extra(fields),
     }
 }
 
@@ -1137,15 +1192,8 @@ impl Stage {
         }
     }
 
-    fn extra(&self, state: &ChannelSnapshot, mut object: serde_json::Map<String, Value>) -> Value {
-        let rendered = Rendered::of(state);
-        if let Some(generation) = rendered.generation {
-            object.insert("generation".into(), json!(generation));
-        }
-        if let Some(revision) = rendered.revision {
-            object.insert("revision".into(), json!(revision));
-        }
-        Value::Object(object)
+    fn extra(&self, state: &ChannelSnapshot, object: serde_json::Map<String, Value>) -> Value {
+        Rendered::of(state).extra(object)
     }
 
     fn relay(&mut self, events: Vec<InputEvent>, position: (f64, f64)) {
@@ -1963,33 +2011,29 @@ impl Stage {
     }
 
     fn scroll_event(&mut self, position: (f64, f64), delta: [f64; 2], steps: [f64; 2]) {
-        let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
-        if self
-            .interactive
-            .scroll(position.0 as f32, position.1 as f32, pixels)
-        {
-            // Content moved under a stationary pointer, so hover may change.
-            self.pointer_event(PointerKind::Move, position);
-            if self.interactive.take_damage() {
-                self.draw();
+        let state = self.channel_state.as_ref().filter(|state| state.connected);
+        let rendered = state.map(|state| Rendered::of(state));
+        let (key, extra) = match wheel(
+            &mut self.interactive,
+            rendered.as_ref(),
+            position,
+            delta,
+            steps,
+        ) {
+            Wheel::Scrolled => {
+                // Content moved under a stationary pointer, so hover may change.
+                self.pointer_event(PointerKind::Move, position);
+                if self.interactive.take_damage() {
+                    self.draw();
+                }
+                return;
             }
-            return;
-        }
-        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+            Wheel::Relay { key, extra } => (key, extra),
+            Wheel::Ignored => return,
+        };
+        let Some(state) = state else {
             return;
         };
-        let Some(key) = self
-            .interactive
-            .input_at(position.0 as f32, position.1 as f32)
-        else {
-            return;
-        };
-        let mut fields = serde_json::Map::new();
-        fields.insert("delta_x".into(), json!(delta[0]));
-        fields.insert("delta_y".into(), json!(delta[1]));
-        fields.insert("steps_x".into(), json!(steps[0]));
-        fields.insert("steps_y".into(), json!(steps[1]));
-        let extra = self.extra(state, fields);
         if !self
             .channel_listener
             .send_input_event(state, &key, "scroll", position, &extra)
@@ -3051,6 +3095,75 @@ mod tests {
         fs::write(&file, b"x")?;
         assert!(prepare_socket(&file).is_err());
         fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    fn wheel_scene() -> Result<InteractiveScene> {
+        let mut nodes = vec![
+            json!({"key":"panel","kind":"group","bounds":[0,0,100,100],"layout":{}}),
+            json!({"key":"list","kind":"group","parent":"panel",
+                   "layout":{"overflow":"scroll","grow":1}}),
+        ];
+        nodes.extend((0..6).map(|i| {
+            json!({"key":format!("r{i}"),"kind":"rect","parent":"list","input":true,
+                   "layout":{"height":30}})
+        }));
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        Ok(scene)
+    }
+
+    fn rendered() -> Rendered {
+        Rendered {
+            channel: "stage".into(),
+            epoch: 1,
+            seq: 2,
+            generation: Some("g".into()),
+            revision: Some(3),
+        }
+    }
+
+    #[test]
+    fn wheel_scrolls_locally_without_a_producer() -> Result<()> {
+        let mut scene = wheel_scene()?;
+        assert_eq!(
+            wheel(&mut scene, None, (10.0, 10.0), [0.0, 30.0], [0.0, 1.0]),
+            Wheel::Scrolled
+        );
+        assert_eq!(scene.input_at(10.0, 10.0).as_deref(), Some("r1"));
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_relays_only_when_nothing_scrolls_and_a_producer_is_connected() -> Result<()> {
+        let mut scene = wheel_scene()?;
+        let at = (10.0, 10.0);
+        assert_eq!(
+            wheel(&mut scene, None, at, [0.0, -30.0], [0.0, -1.0]),
+            Wheel::Ignored,
+            "at the top, scrolling up moves nothing"
+        );
+        let Wheel::Relay { key, extra } =
+            wheel(&mut scene, Some(&rendered()), at, [0.0, -30.0], [0.0, -1.0])
+        else {
+            panic!("an unconsumed wheel is relayed");
+        };
+        assert_eq!(key, "r0");
+        assert_eq!(extra["generation"], "g");
+        assert_eq!(extra["revision"], 3);
+        assert_eq!(extra["delta_y"], -30.0);
+        assert_eq!(extra["steps_y"], -1.0);
+        assert_eq!(
+            wheel(
+                &mut scene,
+                Some(&rendered()),
+                (10.0, 150.0),
+                [0.0, -30.0],
+                [0.0, -1.0]
+            ),
+            Wheel::Ignored,
+            "no input node under the pointer"
+        );
         Ok(())
     }
 }

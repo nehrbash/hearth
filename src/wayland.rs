@@ -709,34 +709,45 @@ impl App {
         steps: [f64; 2],
         qh: &QueueHandle<Self>,
     ) -> Result<()> {
-        let Some(state) = self
+        let state = self
             .channel_state
             .as_ref()
             .filter(|state| state.connected)
-            .cloned()
-        else {
-            return Ok(());
-        };
+            .cloned();
         self.advance_interactive()?;
         let Some(interactive) = &mut self.interactive else {
             return Ok(());
         };
-        let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
-        if interactive.scroll(position.0 as f32, position.1 as f32, pixels) {
-            // Content moved under a stationary pointer, so hover may change; this also draws
-            // the scroll's damage.
-            return self.interactive_pointer(crate::interactive::PointerKind::Move, position, qh);
-        }
-        let Some(key) = interactive.input_at(position.0 as f32, position.1 as f32) else {
+        let rendered = state.as_deref().map(crate::stage_overlay::Rendered::of);
+        let (key, extra) = match crate::stage_overlay::wheel(
+            interactive,
+            rendered.as_ref(),
+            position,
+            delta,
+            steps,
+        ) {
+            crate::stage_overlay::Wheel::Scrolled => {
+                if state.is_none() {
+                    if interactive.take_damage() && self.configured {
+                        self.draw(qh);
+                    }
+                    return Ok(());
+                }
+                // Content moved under a stationary pointer, so hover may change; this
+                // also draws the scroll's damage.
+                return self.interactive_pointer(
+                    crate::interactive::PointerKind::Move,
+                    position,
+                    qh,
+                );
+            }
+            crate::stage_overlay::Wheel::Relay { key, extra } => (key, extra),
+            crate::stage_overlay::Wheel::Ignored => return Ok(()),
+        };
+        let (Some(listener), Some(state)) = (&self.channel_listener, &state) else {
             return Ok(());
         };
-        let Some(listener) = &self.channel_listener else {
-            return Ok(());
-        };
-        let extra = serde_json::json!({
-            "delta_x": delta[0], "delta_y": delta[1], "steps_x": steps[0], "steps_y": steps[1],
-        });
-        if !listener.send_input_event(&state, &key, "scroll", position, &extra) {
+        if !listener.send_input_event(state, &key, "scroll", position, &extra) {
             eprintln!("scroll for {key} not delivered");
         }
         Ok(())
