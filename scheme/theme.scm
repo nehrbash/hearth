@@ -1,5 +1,10 @@
 (define-module (theme)
-  #:export (woodland-colors spacing padding font-size theme-color theme-linear-color))
+  #:use-module ((hearth theme) #:select (theme-install! theme-installed? theme-color theme-linear-color))
+  #:re-export (theme-color theme-linear-color)
+  #:export (woodland-colors spacing padding font-size))
+
+;; Compatibility shim: callers that predate (hearth theme) get the woodland
+;; palette unless something has already installed a theme.
 
 (define (rgb value)
   (vector (/ (logand (ash value -16) #xff) 255.0)
@@ -21,15 +26,6 @@
     (on-danger . ,(rgb #x690005))
     (scrim . #(0 0 0 0.72))))
 
-(define (theme-linear-color color)
-  (vector (expt (vector-ref color 0) 2.2)
-          (expt (vector-ref color 1) 2.2)
-          (expt (vector-ref color 2) 2.2)
-          (vector-ref color 3)))
-
-(define (theme-color name)
-  (theme-linear-color (assq-ref woodland-colors name)))
-
 (define spacing
   '((extra-small . 4) (small . 8) (medium . 12) (large . 16)
     (large-increased . 20) (extra-large . 28) (extra-large-increased . 32)
@@ -40,3 +36,6 @@
 (define font-size
   '((small . 11) (smaller . 12) (normal . 13) (larger . 15)
     (large . 18) (extra-large . 28)))
+
+(unless (theme-installed?)
+  (theme-install! #:colors woodland-colors #:spacing spacing #:font-size font-size))

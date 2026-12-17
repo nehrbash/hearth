@@ -1,0 +1,13 @@
+;; Loading (theme) on its own gives every existing panel today's woodland values.
+(use-modules (theme) (hearth theme))
+(define (check value message) (unless value (error message)))
+(define (close? a b) (< (abs (- a b)) 1e-9))
+(check (theme-installed?) "shim installed nothing")
+(for-each (lambda (entry)
+            (let ((expected (theme-linear-color (cdr entry))) (actual (theme-color (car entry))))
+              (check (equal? expected actual) (format #f "woodland ~a differs" (car entry)))))
+          woodland-colors)
+(check (= 28 (assq-ref font-size 'extra-large)) "woodland font size")
+(check (= 12 (theme-spacing 'medium)) "toolkit spacing disagrees with the shim")
+(check (close? 0.72 (vector-ref (theme-color 'scrim) 3)) "scrim alpha")
+(display "hearth theme shim default ok\n")
