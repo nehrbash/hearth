@@ -40,6 +40,7 @@ const CAPABILITIES: &[&str] = &[
     "layout",
     "flow_order",
     "image_source",
+    "input_region",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is
 /// refused at hello rather than on every asset node.

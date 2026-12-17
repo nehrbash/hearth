@@ -147,6 +147,7 @@ fn source_rectangles_crop_every_image_kind_and_are_bounds_checked() -> Result<()
     let mut rgba = json!({"key":"rgba","kind":"image","bounds":[0,0,8,8],
         "image":{"width":2,"height":2,"rgba":[0,0,0,255,0,0,0,255,0,0,0,255,0,0,0,255]},
         "source":[1,0,1,2]});
+    let _pins = settle(&[asset.clone(), rgba.clone()], &roots)?;
     let mut scene = InteractiveScene::with_assets(Some(roots.clone()));
     scene.apply(&[asset.clone(), rgba.clone()])?;
     let ops = scene.scene()?.paint_ops(Bounds::new(0.0, 0.0, 64.0, 64.0));
@@ -188,6 +189,7 @@ fn a_laid_out_image_measures_as_its_source_rectangle() -> Result<()> {
         json!({"key":"i","kind":"image","parent":"row","layout":{},
             "image":{"asset":"a.png"},"source":[0,0,10,10]}),
     ];
+    let _pins = settle(&nodes, &roots)?;
     let mut scene = InteractiveScene::with_assets(Some(roots));
     scene.apply(&nodes)?;
     let ops = scene
@@ -313,7 +315,9 @@ fn source_crop_reaches_the_pixels() -> Result<()> {
     let mut node = asset_node("i", "halves.png");
     node["bounds"] = json!([0, 0, 8, 8]);
     node["source"] = json!([4, 0, 4, 4]);
-    let mut scene = InteractiveScene::with_assets(Some(dir.roots()?));
+    let roots = dir.roots()?;
+    let _pins = settle(std::slice::from_ref(&node), &roots)?;
+    let mut scene = InteractiveScene::with_assets(Some(roots));
     scene.apply(&[node])?;
     let pixels = render::offscreen(&gpu, &scene.scene()?, 8, 8)?;
     let center = (4 * 8 + 4) * 4;
@@ -479,5 +483,61 @@ fn without_asset_roots_the_listener_rejects_asset_nodes_and_keeps_other_behaviou
         vec![json!({"key":"r","kind":"rect","bounds":[0,0,4,4]})],
     ))?;
     assert_eq!(client.read()?["status"], "applied");
+    Ok(())
+}
+
+#[test]
+fn a_changed_file_is_decoded_off_the_frame_loop_and_swapped_in_later() -> Result<()> {
+    let dir = Dir::new()?;
+    write(&dir, "a.png", &png(6, 3)?)?;
+    let roots = dir.roots()?;
+    let nodes = [asset_node("i", "a.png")];
+    let _pins = settle(&nodes, &roots)?;
+    let mut scene = InteractiveScene::with_assets(Some(roots));
+    scene.apply(&nodes)?;
+    let size = |scene: &InteractiveScene| -> Result<(f32, f32)> {
+        scene
+            .scene()?
+            .paint_ops(Bounds::new(0.0, 0.0, 64.0, 64.0))
+            .iter()
+            .find_map(|op| match op {
+                PaintOp::Image { source, .. } => Some((source.width, source.height)),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("no image op"))
+    };
+    assert_eq!(size(&scene)?, (6.0, 3.0));
+
+    write(&dir, "a.tmp", &png(8, 5)?)?;
+    fs::rename(dir.assets().join("a.tmp"), dir.assets().join("a.png"))?;
+    scene.apply(&nodes)?;
+    assert_eq!(size(&scene)?, (6.0, 3.0), "the last image stays up");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        scene.apply(&nodes)?;
+        if size(&scene)? == (8.0, 5.0) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "the new file never swapped in");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_source_past_the_image_still_shown_is_refused_not_drawn() -> Result<()> {
+    let dir = Dir::new()?;
+    write(&dir, "a.png", &png(6, 3)?)?;
+    let roots = dir.roots()?;
+    let nodes = [asset_node("i", "a.png")];
+    let _pins = settle(&nodes, &roots)?;
+    let mut scene = InteractiveScene::with_assets(Some(roots));
+    scene.apply(&nodes)?;
+
+    write(&dir, "a.tmp", &png(8, 5)?)?;
+    fs::rename(dir.assets().join("a.tmp"), dir.assets().join("a.png"))?;
+    let mut cropped = asset_node("i", "a.png");
+    cropped["source"] = json!([0, 0, 8, 5]);
+    assert!(scene.apply(&[cropped]).is_err());
+    scene.scene()?;
     Ok(())
 }

@@ -21,7 +21,7 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `layout`, `flow_order`, `image_source`, and `asset` when the renderer has an
+`path`, `layout`, `flow_order`, `image_source`, `input_region`, and `asset` when the renderer has an
 asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
@@ -82,7 +82,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `overflow` | Text past `bounds`: `clip` (default), `wrap` at word or glyph boundaries, or `ellipsis` on one line at the shaped pixel width |
-| `input` | Enable hit testing, default false |
+| `input` | `true`, `false`, `"auto"`, `"block"` or `"none"`, default `false`. `true` enables hit testing; `false` and `"auto"` do not, though a scrolling group still takes the wheel. `"block"` takes pointer events from what is beneath without reporting them. `"none"` passes all pointer input through, even a scrolling group's wheel. `"block"` is rejected on path nodes. Producers using `"block"` or `"none"` list `input_region` in `required_capabilities` |
 | `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |
@@ -156,6 +156,11 @@ takes the wheel; when none can, the `scroll` input event goes to the producer as
 rows neither draw nor take hover or presses. Put a background on an enclosing group, since an
 absolute child of the scrolling group scrolls with its content. The container is advertised by the
 `layout` capability.
+
+A `--layer` surface takes pointer input only inside the union of the resolved bounds of nodes
+with `input: true` or `"block"` and of scrolling groups, each cut to its scroll clips; the
+region is replaced in the commit that applies the layout. A stale or baseline-less surface
+takes none. Advertised by `input_region`.
 
 Tab (focus cycling) scrolls the newly focused node into view in every scrolling ancestor; a
 pointer press does not, so a click never moves the row under the cursor.
