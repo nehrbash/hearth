@@ -65,19 +65,72 @@
           (and (field node "layout")
                (let ((parent (field node "parent"))) (or (not parent) (eq? parent 'null)))))
         (vector->list nodes)))
-;; A panel that lays itself out keeps its own size; the renderer places it beside the
-;; bar control (or centred) once that size is known, so it is never scaled.
+;; Frame pieces are placed by layout so they follow a panel whose height is not known
+;; here; path geometry itself is fixed, so only the corners are paths.
+(define frame-corner 24)
+(define (frame-corner-node root-key suffix horizontal vertical)
+  (let* ((ink (theme-color 'primary))
+         (flip (lambda (x y) (list (if (eq? horizontal 'right) (- frame-corner x) x)
+                                   (if (eq? vertical 'bottom) (- frame-corner y) y))))
+         (pt (lambda (command x y) (apply vector command (flip x y))))
+         (quad (lambda (cx cy x y) (apply vector "Q" (append (flip cx cy) (flip x y)))))
+         (alpha (lambda (opacity)
+                  (vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) opacity)))
+         (piece (lambda (name commands opacity fill?)
+                  `((key . ,(string-append "service-frame-" suffix name)) (parent . ,root-key)
+                    (kind . "path") (order . 1) (color . ,(alpha opacity))
+                    (bounds . ,(vector 0 0 frame-corner frame-corner))
+                    (path . ((commands . ,commands) (fill . ,fill?)
+                             ,@(if fill? '() '((stroke . ((width . 1)))))))
+                    (layout . ((position . "absolute") (width . ,frame-corner)
+                               (height . ,frame-corner)
+                               (,horizontal . 0) (,vertical . 0)))))))
+    (list (piece "-outer" (vector (pt "M" 13 0.5) (quad 0.5 0.5 0.5 13)) 0.45 #f)
+          (piece "-inner" (vector (pt "M" 12 6) (quad 6 6 6 12)) 0.14 #f)
+          (piece "-gem" (vector (pt "M" 18 15.88) (pt "L" 20.12 18) (pt "L" 18 20.12)
+                                (pt "L" 15.88 18) #("Z"))
+                 0.75 #t))))
+;; An edge stops exactly where its corner arc ends, on a whole pixel because layout
+;; rounds; overlapping translucent strokes leave a bright pixel at each join.
+(define (frame-edge-node root-key name opacity horizontal? inset end side)
+  (let ((ink (theme-color 'primary)))
+    `((key . ,(string-append "service-frame-" name)) (parent . ,root-key)
+      (kind . "rect") (order . 1)
+      (color . ,(vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) opacity))
+      (layout . ((position . "absolute")
+                 ,@(if horizontal?
+                       `((left . ,end) (right . ,end) (,side . ,inset) (height . 1))
+                       `((top . ,end) (bottom . ,end) (,side . ,inset) (width . 1))))))))
+(define (laid-out-frame-nodes root-key)
+  (append
+    (append-map (lambda (corner)
+                  (frame-corner-node root-key (car corner) (cadr corner) (caddr corner)))
+                '(("tl" left top) ("tr" right top) ("bl" left bottom) ("br" right bottom)))
+    (append-map (lambda (side horizontal?)
+                  (list (frame-edge-node root-key (string-append "outer-" (symbol->string side))
+                                         0.45 horizontal? 0 13 side)
+                        (frame-edge-node root-key (string-append "inner-" (symbol->string side))
+                                         0.14 horizontal? 5.5 12 side)))
+                '(top bottom left right) '(#t #t #f #f))))
+;; A panel that lays itself out keeps its own size and is placed by its top edge, so
+;; controls stay put when its height changes. The top is where a nominal 760px panel
+;; would sit centred on the bar control (or on the output), and the height cap keeps
+;; the panel from ever being pushed up by the output edge.
+(define nominal-panel-height 760)
 (define (place-laid-out-nodes nodes root width height anchor)
   (let* ((gap (if anchor popout-gap 12))
+         (top (max gap
+                   (if anchor
+                       (min (- (cdr anchor) (/ nominal-panel-height 2))
+                            (- height gap nominal-panel-height))
+                       (/ (- height nominal-panel-height) 2))))
          (placement
-           `((point . ,(if anchor
-                           (vector (- width (car anchor) popout-gap) (cdr anchor))
-                           (vector (/ width 2) (/ height 2))))
-             (align . ,(if anchor #(1 0.5) #(0.5 0.5)))
+           `((point . ,(vector (if anchor (- width (car anchor) popout-gap) (/ width 2)) top))
+             (align . ,(if anchor #(1 0) #(0.5 0)))
              (within . ,(vector gap gap (max 0 (- width (* 2 gap)))
                                 (max 0 (- height (* 2 gap)))))))
          (style (node-set (node-set (field root "layout") "anchor" placement)
-                          "max_height" (max 0 (- height (* 2 gap))))))
+                          "max_height" (max 0 (- height top gap)))))
     (list->vector
       (append
         (list (backdrop width height anchor))
@@ -88,7 +141,8 @@
                 (order . -100) ,@(if anchor '((input . #t)) '())
                 (color . ,(theme-color 'surface))
                 (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0)
-                           (bottom . 0)))))))))
+                           (bottom . 0)))))
+        (laid-out-frame-nodes (field root "key"))))))
 (define* (fit-service-nodes nodes width height #:optional anchor)
   (let ((root (layout-root nodes)))
     (if root
