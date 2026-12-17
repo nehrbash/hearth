@@ -4,7 +4,8 @@ use std::{
     path::PathBuf,
     process::{Child, Command},
     ptr::NonNull,
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -46,6 +47,7 @@ use crate::{
     bar_status::BarStatus,
     binding::BoundScene,
     gpu::Gpu,
+    liveness::{self, Appearance, Heartbeat, Liveness},
     owner::{CommandRequest, OwnerActions},
     owner_panel::{self, OwnerButton},
     panel::{self, Panel},
@@ -60,6 +62,208 @@ use crate::{
 };
 
 const MAX_PANEL_CHILDREN: usize = 8;
+const MAX_THICKNESS: u32 = 4096;
+const MIN_STALL_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            other => anyhow::bail!("--edge must be left, right, top or bottom, not {other}"),
+        }
+    }
+
+    fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    fn anchor(self) -> Anchor {
+        match self {
+            Self::Left => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+            Self::Right => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+            Self::Top => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            Self::Bottom => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+        }
+    }
+}
+
+/// An edge-docked layer surface: `--layer --edge E --thickness N [--exclusive]
+/// [--monitor OUT] [--stall-timeout 2s|off]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerOptions {
+    pub edge: Edge,
+    pub thickness: u32,
+    pub exclusive: bool,
+    pub monitor: Option<String>,
+    /// Silence after which the producer is declared stalled; `None` disables the watchdog.
+    pub stall_timeout: Option<Duration>,
+}
+
+impl LayerOptions {
+    /// The workspace bar's geometry, so it takes the generic layer path.
+    pub fn workspace_bar(width: u32, monitor: Option<String>) -> Self {
+        Self {
+            edge: Edge::Right,
+            thickness: width,
+            exclusive: true,
+            monitor,
+            stall_timeout: None,
+        }
+    }
+
+    /// Reads the layer flags from a full argument list and ignores every other flag.
+    /// Returns `None` without `--layer`; layer-only flags without it are an error.
+    pub fn from_args(args: &[String]) -> Result<Option<Self>> {
+        let mut layer = false;
+        let mut exclusive = false;
+        let mut edge = None;
+        let mut thickness = None;
+        let mut monitor = None;
+        let mut stall_timeout = Some(liveness::DEFAULT_STALL_TIMEOUT);
+        let mut stall_given = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = |name: &str| {
+                args.next()
+                    .map(String::as_str)
+                    .with_context(|| format!("{name} requires a value"))
+            };
+            match arg.as_str() {
+                "--layer" => layer = true,
+                "--exclusive" => exclusive = true,
+                "--edge" => edge = Some(Edge::parse(value("--edge")?)?),
+                "--thickness" => {
+                    let parsed: u32 = value("--thickness")?
+                        .parse()
+                        .context("--thickness requires pixels")?;
+                    anyhow::ensure!(
+                        (1..=MAX_THICKNESS).contains(&parsed),
+                        "--thickness must be 1..{MAX_THICKNESS} pixels"
+                    );
+                    thickness = Some(parsed);
+                }
+                "--monitor" => monitor = Some(value("--monitor")?.to_owned()),
+                "--stall-timeout" => {
+                    stall_timeout = parse_stall_timeout(value("--stall-timeout")?)?;
+                    stall_given = true;
+                }
+                _ => {}
+            }
+        }
+        if !layer {
+            anyhow::ensure!(
+                edge.is_none() && thickness.is_none() && !exclusive && !stall_given,
+                "--edge, --thickness, --exclusive and --stall-timeout require --layer"
+            );
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            edge: edge.context("--layer requires --edge")?,
+            thickness: thickness.context("--layer requires --thickness")?,
+            exclusive,
+            monitor,
+            stall_timeout,
+        }))
+    }
+
+    /// Surface dimensions to request before the compositor configures it, given the
+    /// extent along the edge.
+    fn initial_size(&self, along: (u32, u32)) -> (u32, u32) {
+        if self.edge.vertical() {
+            (self.thickness, along.1)
+        } else {
+            (along.0, self.thickness)
+        }
+    }
+
+    fn apply(&self, layer: &LayerSurface) {
+        layer.set_size(
+            if self.edge.vertical() {
+                self.thickness
+            } else {
+                0
+            },
+            if self.edge.vertical() {
+                0
+            } else {
+                self.thickness
+            },
+        );
+        layer.set_anchor(self.edge.anchor());
+        layer.set_margin(0, 0, 0, 0);
+        layer.set_exclusive_zone(if self.exclusive {
+            self.thickness as i32
+        } else {
+            0
+        });
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    }
+}
+
+fn parse_stall_timeout(value: &str) -> Result<Option<Duration>> {
+    if value == "off" {
+        return Ok(None);
+    }
+    let (number, unit) = value
+        .strip_suffix("ms")
+        .map(|number| (number, Duration::from_millis as fn(u64) -> Duration))
+        .or_else(|| {
+            value
+                .strip_suffix('s')
+                .map(|number| (number, Duration::from_secs as fn(u64) -> Duration))
+        })
+        .context("--stall-timeout takes a duration like 2s or 500ms, or off")?;
+    let timeout = unit(
+        number
+            .parse()
+            .context("--stall-timeout needs a whole number")?,
+    );
+    anyhow::ensure!(
+        timeout >= MIN_STALL_TIMEOUT,
+        "--stall-timeout must be at least 100ms"
+    );
+    Ok(Some(timeout))
+}
+
+/// Applies the producer's scene with the liveness overlay on top. The producer's committed
+/// scene is valid alone but may collide with the overlay (a reserved key, the node cap); the
+/// renderer then drops the overlay rather than exit on wire data.
+fn apply_with_overlay(
+    interactive: &mut crate::interactive::InteractiveScene,
+    base: &[serde_json::Value],
+    overlay: Vec<serde_json::Value>,
+) -> Result<()> {
+    if !overlay.is_empty() {
+        let mut nodes = base.to_vec();
+        nodes.extend(overlay);
+        match interactive.apply(&nodes) {
+            Ok(_) => return Ok(()),
+            Err(error) => eprintln!("liveness: overlay dropped: {error}"),
+        }
+    }
+    interactive.apply(base).map(|_| ())
+}
+
+/// Pixel rectangles `[x, y, w, h]` rounded outward so the region never clips a control.
+fn region_rect([x, y, width, height]: [f32; 4]) -> Option<(i32, i32, i32, i32)> {
+    if ![x, y, width, height].iter().all(|v| v.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let (left, top) = (x.floor() as i32, y.floor() as i32);
+    let (right, bottom) = ((x + width).ceil() as i32, (y + height).ceil() as i32);
+    Some((left, top, right - left, bottom - top))
+}
 
 #[derive(Clone)]
 enum BarPress {
@@ -87,6 +291,7 @@ pub struct SurfaceOptions {
     pub animate: bool,
     pub snapshot: Option<Snapshot>,
     pub listen: Option<PathBuf>,
+    pub layer: Option<LayerOptions>,
 }
 
 impl Default for SurfaceOptions {
@@ -107,6 +312,7 @@ impl Default for SurfaceOptions {
             animate: false,
             snapshot: None,
             listen: None,
+            layer: None,
         }
     }
 }
@@ -205,6 +411,15 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         "Owner controls require the owner view"
     );
     let workspace_mode = options.workspaces || options.workspace_snapshot.is_some();
+    let layer_mode = options.layer.is_some();
+    anyhow::ensure!(
+        !(layer_mode && workspace_mode),
+        "--layer cannot be combined with --workspaces"
+    );
+    anyhow::ensure!(
+        !layer_mode || options.channel_socket.is_some(),
+        "--layer requires --ui-socket"
+    );
     let (workspace_feed, workspace_actions, bar_runtime) = if options.workspaces {
         let instance = Instance::discover(options.hyprland_instance.as_deref())?;
         eprintln!("workspace_instance={}", instance.signature);
@@ -240,13 +455,22 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let shell = LayerShell::bind(&globals, &qh).context("Compositor has no layer-shell")?;
     let shm = Shm::bind(&globals, &qh)?;
     let outputs = OutputState::new(&globals, &qh);
-    let monitor_name = options.monitor.clone().or_else(|| {
-        options
-            .workspace_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.monitors.iter().find(|monitor| monitor.focused))
-            .map(|monitor| monitor.name.clone())
-    });
+    let monitor_name = options
+        .layer
+        .as_ref()
+        .and_then(|layer| layer.monitor.clone())
+        .or_else(|| options.monitor.clone())
+        .or_else(|| {
+            options
+                .workspace_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.monitors.iter().find(|monitor| monitor.focused))
+                .map(|monitor| monitor.name.clone())
+        });
+    let geometry = options
+        .layer
+        .clone()
+        .or_else(|| workspace_mode.then(|| LayerOptions::workspace_bar(options.width, None)));
     let target = monitor_name
         .as_deref()
         .map(|name| named_output(&outputs, name))
@@ -258,26 +482,27 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         Some("hearth"),
         target.as_ref(),
     );
-    if workspace_mode {
-        layer.set_size(options.width, 0);
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT);
-        layer.set_margin(0, 0, 0, 0);
-        layer.set_exclusive_zone(options.width as i32);
+    if let Some(geometry) = &geometry {
+        geometry.apply(&layer);
     } else {
         layer.set_size(options.width, options.height);
         layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
         layer.set_margin(40, 40, 0, 0);
         layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     }
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    if workspace_mode {
+    if let Some(geometry) = &geometry {
         let region = Region::new(&compositor)?;
         layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
         eprintln!(
-            "workspace_input_region=empty exclusive_zone={}",
-            options.width
+            "layer_input_region=empty exclusive_zone={}",
+            if geometry.exclusive {
+                geometry.thickness
+            } else {
+                0
+            }
         );
     }
     layer.commit();
@@ -299,8 +524,12 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         "adapter={} backend={:?} driver={}",
         info.name, info.backend, info.driver
     );
+    let (initial_width, initial_height) = geometry.as_ref().map_or_else(
+        || (options.width, options.height),
+        |geometry| geometry.initial_size((options.width, options.height)),
+    );
     let config = surface
-        .get_default_config(&gpu.adapter, options.width, options.height)
+        .get_default_config(&gpu.adapter, initial_width, initial_height)
         .context("No supported surface configuration")?;
     let animation = if options.animate {
         Some(Demo::new()?)
@@ -333,6 +562,17 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         .then(|| PanelRenderer::new(&gpu, config.format));
     let mut app = App {
         channel_listener,
+        geometry,
+        liveness: layer_mode
+            .then(|| options.layer.as_ref().and_then(|layer| layer.stall_timeout))
+            .map(|timeout| Liveness::new(timeout, Instant::now())),
+        heartbeat: Arc::new(Heartbeat::new()),
+        appearance: if layer_mode {
+            Appearance::NoBaseline { message: false }
+        } else {
+            Appearance::Live
+        },
+        liveness_deadline: None,
         gpu_instance: instance,
         layer_shell: shell,
         explicit_monitor: options.monitor.clone(),
@@ -393,6 +633,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         app.apply_bar_updates(&qh)?;
         app.apply_updates(&qh)?;
         app.apply_channels(&qh)?;
+        app.refresh_liveness(&qh)?;
         app.apply_completions(&qh)?;
         if app.exit {
             break;
@@ -471,6 +712,17 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         } else {
             -1
         };
+        let timeout = match app.liveness_deadline {
+            Some(deadline) => {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .saturating_add(1)
+                    .min(i32::MAX as u128) as i32;
+                if timeout < 0 { wait } else { timeout.min(wait) }
+            }
+            None => timeout,
+        };
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready < 0 {
             let error = io::Error::last_os_error();
@@ -522,6 +774,11 @@ fn next_clock_refresh() -> Instant {
 
 struct App {
     channel_listener: Option<crate::channels::ChannelListener>,
+    geometry: Option<LayerOptions>,
+    liveness: Option<Liveness>,
+    heartbeat: Arc<Heartbeat>,
+    appearance: Appearance,
+    liveness_deadline: Option<Instant>,
     layer_shell: LayerShell,
     explicit_monitor: Option<String>,
     layer_output: Option<wl_output::WlOutput>,
@@ -609,6 +866,11 @@ impl App {
         }) {
             return Ok(());
         }
+        if let Some(liveness) = &mut self.liveness {
+            liveness.snapshot(state.connected, Instant::now());
+        }
+        self.sync_appearance();
+        let overlay = self.overlay();
         self.advance_interactive()?;
         if let Some(interactive) = &mut self.interactive {
             if !state.connected
@@ -619,7 +881,7 @@ impl App {
             {
                 interactive.pointer(crate::interactive::PointerKind::Leave, 0.0, 0.0);
             }
-            interactive.apply(&state.nodes)?;
+            apply_with_overlay(interactive, &state.nodes, overlay)?;
         }
         self.panel = None;
         if state.nodes.is_empty()
@@ -637,9 +899,89 @@ impl App {
             }
         }
         self.channel_state = Some(state);
+        self.update_layer_input_region()?;
         if self.configured {
             self.draw(qh);
         }
+        Ok(())
+    }
+
+    /// Folds heartbeat and silence into `appearance`; true when it changed.
+    fn sync_appearance(&mut self) -> bool {
+        let Some(liveness) = &mut self.liveness else {
+            return false;
+        };
+        if let Some(at) = self.heartbeat.last_beat() {
+            liveness.beat(at);
+        }
+        let tick = liveness.tick(Instant::now());
+        if tick.kill {
+            let killed = self.heartbeat.kill_producer();
+            eprintln!("liveness: producer stalled; killed={killed}");
+        }
+        self.liveness_deadline = tick.deadline;
+        let changed = tick.appearance != self.appearance;
+        self.appearance = tick.appearance;
+        changed
+    }
+
+    fn overlay(&self) -> Vec<serde_json::Value> {
+        liveness::overlay_nodes(
+            self.appearance,
+            self.config.width as f32,
+            self.config.height as f32,
+        )
+    }
+
+    fn refresh_liveness(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        if self.liveness.is_none() || !self.sync_appearance() {
+            return Ok(());
+        }
+        let base = self
+            .channel_state
+            .as_ref()
+            .map(|state| state.nodes.clone())
+            .unwrap_or_default();
+        let overlay = self.overlay();
+        self.advance_interactive()?;
+        if let Some(interactive) = &mut self.interactive {
+            if !self.appearance.takes_input() {
+                interactive.pointer(crate::interactive::PointerKind::Leave, 0.0, 0.0);
+            }
+            apply_with_overlay(interactive, &base, overlay)?;
+        }
+        self.update_layer_input_region()?;
+        if self.configured {
+            self.draw(qh);
+        }
+        Ok(())
+    }
+
+    /// Rectangles that take input once the producer is live, or `None` for the whole surface.
+    fn layer_input_rects(&self) -> Option<Vec<[f32; 4]>> {
+        // TODO: ask InteractiveScene for the resolved bounds of input and block nodes.
+        None
+    }
+
+    /// Stale and baseline-less surfaces take no input; a live one takes its input nodes.
+    fn update_layer_input_region(&self) -> Result<()> {
+        if self.liveness.is_none() {
+            return Ok(());
+        }
+        let wl_surface = self.layer.wl_surface();
+        match (self.appearance.takes_input(), self.layer_input_rects()) {
+            (true, None) => wl_surface.set_input_region(None),
+            (live, rects) => {
+                let region = Region::new(&self.compositor)?;
+                for rect in rects.iter().flatten().filter(|_| live) {
+                    if let Some((x, y, width, height)) = region_rect(*rect) {
+                        region.add(x, y, width, height);
+                    }
+                }
+                wl_surface.set_input_region(Some(region.wl_region()));
+            }
+        }
+        wl_surface.commit();
         Ok(())
     }
 
@@ -653,6 +995,7 @@ impl App {
             .channel_state
             .as_ref()
             .is_some_and(|state| state.connected)
+            || !self.appearance.takes_input()
         {
             return Ok(());
         }
@@ -712,7 +1055,7 @@ impl App {
         let state = self
             .channel_state
             .as_ref()
-            .filter(|state| state.connected)
+            .filter(|state| state.connected && self.appearance.takes_input())
             .cloned();
         self.advance_interactive()?;
         let Some(interactive) = &mut self.interactive else {
@@ -1273,6 +1616,24 @@ impl LayerShellHandler for App {
         }
         self.surface.configure(&self.gpu.device, &self.config);
         self.configured = true;
+        if self.liveness.is_some() {
+            self.sync_appearance();
+            let base = self
+                .channel_state
+                .as_ref()
+                .map(|state| state.nodes.clone())
+                .unwrap_or_default();
+            let overlay = self.overlay();
+            let applied = match &mut self.interactive {
+                Some(interactive) => apply_with_overlay(interactive, &base, overlay),
+                None => Ok(()),
+            };
+            if let Err(error) = applied.and_then(|()| self.update_layer_input_region()) {
+                self.error = Some(error);
+                self.exit = true;
+                return;
+            }
+        }
         if let Err(error) = self.rebuild_panel() {
             self.error = Some(error);
             self.exit = true;
@@ -1735,11 +2096,9 @@ impl App {
             Some("hearth"),
             output.as_ref(),
         );
-        layer.set_size(self.config.width, 0);
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT);
-        layer.set_margin(0, 0, 0, 0);
-        layer.set_exclusive_zone(self.config.width as i32);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        if let Some(geometry) = &self.geometry {
+            geometry.apply(&layer);
+        }
         let region = Region::new(&self.compositor)?;
         layer
             .wl_surface()
@@ -1857,3 +2216,136 @@ impl App {
 }
 delegate_seat!(App);
 delegate_pointer!(App);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn layer_flags_parse_with_defaults() -> Result<()> {
+        let layer = LayerOptions::from_args(&args(&[
+            "--ui-socket",
+            "/x",
+            "--layer",
+            "--edge",
+            "top",
+            "--thickness",
+            "36",
+            "--exclusive",
+            "--monitor",
+            "DP-1",
+        ]))?
+        .context("layer expected")?;
+        assert_eq!(layer.edge, Edge::Top);
+        assert_eq!(layer.thickness, 36);
+        assert!(layer.exclusive);
+        assert_eq!(layer.monitor.as_deref(), Some("DP-1"));
+        assert_eq!(layer.stall_timeout, Some(liveness::DEFAULT_STALL_TIMEOUT));
+        Ok(())
+    }
+
+    #[test]
+    fn stall_timeout_accepts_units_and_off() -> Result<()> {
+        assert_eq!(
+            parse_stall_timeout("500ms")?,
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(parse_stall_timeout("3s")?, Some(Duration::from_secs(3)));
+        assert_eq!(parse_stall_timeout("off")?, None);
+        assert!(parse_stall_timeout("10ms").is_err());
+        assert!(parse_stall_timeout("2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_flags_are_validated() {
+        assert!(LayerOptions::from_args(&args(&["--layer", "--thickness", "10"])).is_err());
+        assert!(LayerOptions::from_args(&args(&["--layer", "--edge", "left"])).is_err());
+        assert!(
+            LayerOptions::from_args(&args(&["--layer", "--edge", "up", "--thickness", "9"]))
+                .is_err()
+        );
+        assert!(
+            LayerOptions::from_args(&args(&["--layer", "--edge", "left", "--thickness", "0"]))
+                .is_err()
+        );
+        assert!(LayerOptions::from_args(&args(&["--edge", "left"])).is_err());
+    }
+
+    #[test]
+    fn without_layer_other_flags_are_ignored() -> Result<()> {
+        assert_eq!(
+            LayerOptions::from_args(&args(&["--workspaces", "--monitor", "DP-1"]))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_bar_is_a_right_exclusive_layer() {
+        let bar = LayerOptions::workspace_bar(48, None);
+        assert_eq!(
+            (bar.edge, bar.thickness, bar.exclusive),
+            (Edge::Right, 48, true)
+        );
+        assert_eq!(bar.initial_size((480, 320)), (48, 320));
+        assert_eq!(
+            bar.edge.anchor(),
+            Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM
+        );
+    }
+
+    #[test]
+    fn horizontal_edges_span_the_width() {
+        let top = LayerOptions {
+            edge: Edge::Top,
+            thickness: 30,
+            exclusive: false,
+            monitor: None,
+            stall_timeout: None,
+        };
+        assert_eq!(top.initial_size((480, 320)), (480, 30));
+        assert_eq!(
+            top.edge.anchor(),
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        );
+        assert_eq!(
+            Edge::Left.anchor(),
+            Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM
+        );
+        assert_eq!(
+            Edge::Bottom.anchor(),
+            Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
+        );
+    }
+
+    #[test]
+    fn a_colliding_overlay_is_dropped_not_fatal() -> Result<()> {
+        let mut scene = crate::interactive::InteractiveScene::new();
+        let base = vec![serde_json::json!({
+            "key": "hearth-liveness-dim", "kind": "rect", "input": true,
+            "bounds": [0.0, 0.0, 10.0, 10.0], "color": [1.0, 1.0, 1.0, 1.0]
+        })];
+        let overlay = liveness::overlay_nodes(Appearance::Stale { dimmed: true }, 10.0, 10.0);
+        let mut merged = base.clone();
+        merged.extend(overlay.clone());
+        assert!(crate::interactive::validate_nodes(&merged).is_err());
+        apply_with_overlay(&mut scene, &base, overlay)?;
+        assert_eq!(
+            scene.input_at(5.0, 5.0).as_deref(),
+            Some("hearth-liveness-dim")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn region_rects_round_outward_and_reject_degenerate() {
+        assert_eq!(region_rect([1.4, 2.6, 10.2, 5.0]), Some((1, 2, 11, 6)));
+        assert_eq!(region_rect([0.0, 0.0, 0.0, 5.0]), None);
+        assert_eq!(region_rect([f32::NAN, 0.0, 5.0, 5.0]), None);
+    }
+}
