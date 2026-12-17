@@ -485,9 +485,8 @@ impl AssetRoots {
         Ok(None)
     }
 
-    /// The decoded image, decoding on the calling thread when it is not cached. For
-    /// scenes that never see a channel validation first; a channel's pinned images are
-    /// always cached.
+    /// The decoded image, decoding on the calling thread when it is not cached. Blocks:
+    /// never call it from a frame loop; use [`Self::request`].
     pub fn load(&self, asset: &AssetRef) -> Result<ImageAsset> {
         {
             let mut cache = self.shared.lock();

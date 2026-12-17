@@ -107,6 +107,30 @@ impl Edge {
     }
 }
 
+/// Value-taking flags of `main`'s parser besides the layer flags; their values are
+/// skipped so a title of `--layer` is not read as the flag. Keep in sync with `main`.
+const OTHER_VALUE_FLAGS: &[&str] = &[
+    "--listen",
+    "--ui-socket",
+    "--channel",
+    "--size",
+    "--min-size",
+    "--frames",
+    "--snapshot",
+    "--view",
+    "--zones",
+    "--state",
+    "--legacy-listen",
+    "--workspace-state",
+    "--hyprland-instance",
+    "--config",
+    "--asset-root",
+    "--shader-root",
+    "--window",
+    "--stage-control",
+    "--animation-snapshots",
+];
+
 /// An edge-docked layer surface: `--layer --edge E --thickness N [--exclusive]
 /// [--monitor OUT] [--stall-timeout 2s|off]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +190,9 @@ impl LayerOptions {
                 "--stall-timeout" => {
                     stall_timeout = parse_stall_timeout(value("--stall-timeout")?)?;
                     stall_given = true;
+                }
+                flag if OTHER_VALUE_FLAGS.contains(&flag) => {
+                    args.next();
                 }
                 _ => {}
             }
@@ -984,10 +1011,13 @@ impl App {
         Ok(())
     }
 
-    /// Rectangles that take input once the producer is live, or `None` for the whole surface.
+    /// Rectangles that take input once the producer is live.
     fn layer_input_rects(&self) -> Option<Vec<[f32; 4]>> {
-        // TODO: ask InteractiveScene for the resolved bounds of input and block nodes.
-        None
+        Some(
+            self.interactive
+                .as_ref()
+                .map_or_else(Vec::new, crate::interactive::InteractiveScene::input_rects),
+        )
     }
 
     /// Stale and baseline-less surfaces take no input; a live one takes its input nodes.
@@ -1097,8 +1127,10 @@ impl App {
             steps,
         ) {
             crate::stage_overlay::Wheel::Scrolled => {
+                let damaged = state.is_none() && interactive.take_damage();
+                self.update_layer_input_region()?;
                 if state.is_none() {
-                    if interactive.take_damage() && self.configured {
+                    if damaged && self.configured {
                         self.draw(qh);
                     }
                     return Ok(());
@@ -2295,6 +2327,25 @@ mod tests {
         assert_eq!(parse_stall_timeout("off")?, None);
         assert!(parse_stall_timeout("10ms").is_err());
         assert!(parse_stall_timeout("2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_parsing_skips_values_of_other_flags() -> Result<()> {
+        assert_eq!(
+            LayerOptions::from_args(&args(&["--window", "--layer", "--ui-socket", "--edge"]))?,
+            None
+        );
+        let layer = LayerOptions::from_args(&args(&[
+            "--config",
+            "--layer",
+            "--layer",
+            "--edge",
+            "top",
+            "--thickness",
+            "9",
+        ]))?;
+        assert_eq!(layer.map(|layer| layer.edge), Some(Edge::Top));
         Ok(())
     }
 

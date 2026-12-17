@@ -480,6 +480,54 @@ impl PathCache {
     }
 }
 
+/// The wire form of `input`: the legacy boolean, or one of the mode names.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InputWire {
+    Flag(bool),
+    Name(InputName),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InputName {
+    Auto,
+    Block,
+    None,
+}
+
+impl From<InputWire> for InputMode {
+    fn from(wire: InputWire) -> Self {
+        match wire {
+            InputWire::Flag(true) => Self::Activate,
+            InputWire::Flag(false) | InputWire::Name(InputName::Auto) => Self::Auto,
+            InputWire::Name(InputName::Block) => Self::Block,
+            InputWire::Name(InputName::None) => Self::None,
+        }
+    }
+}
+
+/// How a node takes pointer input. `true` is `Activate`; `false` and `"auto"` are `Auto`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(from = "InputWire")]
+enum InputMode {
+    /// Not hit-tested; a scrolling group still takes the wheel.
+    #[default]
+    Auto,
+    /// Hit-tested: hover, press, focus and activation.
+    Activate,
+    /// Takes pointer events away from what is beneath without reporting them.
+    Block,
+    /// Passes everything through, even a scrolling group's wheel.
+    None,
+}
+
+impl InputMode {
+    fn activates(self) -> bool {
+        self == Self::Activate
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InputRole {
@@ -558,7 +606,7 @@ struct Definition {
     #[serde(default)]
     scroll: Option<ScrollHint>,
     #[serde(default)]
-    input: bool,
+    input: InputMode,
     #[serde(default)]
     input_role: InputRole,
     #[serde(default)]
@@ -614,13 +662,14 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
     let mut rendered = 0usize;
     for (index, node) in nodes.iter().enumerate() {
         ensure!(
-            !node.autofocus || node.input,
+            !node.autofocus || node.input.activates(),
             "Autofocus requires an input node"
         );
         ensure!(
             node.clipboard_text
                 .as_ref()
-                .is_none_or(|text| node.input && text.len() <= crate::clipboard::MAX_PASTE_BYTES),
+                .is_none_or(|text| node.input.activates()
+                    && text.len() <= crate::clipboard::MAX_PASTE_BYTES),
             "Clipboard text requires an input node and must fit the clipboard limit"
         );
         // Interactive groups are flattened by scene(); a path emits Group, Clip and Path.
@@ -728,7 +777,11 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 .path
                 .as_ref()
                 .ok_or_else(|| keyed("requires path data".into()))?;
-            ensure!(!node.input, "{}", keyed("cannot take input".into()));
+            ensure!(
+                node.input == InputMode::Auto || node.input == InputMode::None,
+                "{}",
+                keyed("cannot take input".into())
+            );
             ensure!(
                 node.bounds[2] > 0.0 && node.bounds[3] > 0.0,
                 "{}",
@@ -1192,7 +1245,11 @@ impl InteractiveScene {
             definitions,
             assets,
         } = parse(nodes, self.assets.as_deref())?;
-        let interactive = |key: &String| definitions.iter().any(|n| n.key == *key && n.input);
+        let interactive = |key: &String| {
+            definitions
+                .iter()
+                .any(|n| n.key == *key && n.input.activates())
+        };
         let hover = self.hover.as_ref().filter(|key| interactive(key)).cloned();
         let pressed = self
             .pressed
@@ -1227,7 +1284,19 @@ impl InteractiveScene {
                                 definition.key
                             );
                         };
-                        roots.load(file).map_err(keyed)?
+                        // Never decode here: a file changed since validation decodes on the
+                        // worker while the last image stays up, and a later commit swaps it.
+                        let ignore: Waker = Arc::new(|| {});
+                        match roots.request(file, &ignore).map_err(keyed)? {
+                            Some(image) => image,
+                            None => match previous_images.get(data) {
+                                Some(old) => (*old).clone(),
+                                None => anyhow::bail!(
+                                    "image node {}: asset {name:?} is still decoding",
+                                    definition.key
+                                ),
+                            },
+                        }
                     } else if let Some(old) = previous_images.get(data) {
                         (*old).clone()
                     } else {
@@ -1239,6 +1308,15 @@ impl InteractiveScene {
             } else {
                 None
             };
+            // Validation checked `source` against the file's current header; a previous
+            // image kept up while that file decodes may be smaller, and scene() would fail.
+            if let (Some(image), Some(source)) = (&image, definition.source) {
+                ensure!(
+                    valid_source(source, (image.width(), image.height())),
+                    "image node {}: source rectangle exceeds the image shown while its file decodes",
+                    definition.key
+                );
+            }
             changed |= self
                 .nodes
                 .get(index)
@@ -1350,7 +1428,7 @@ impl InteractiveScene {
         self.focus = self.focus.take().filter(|key| {
             self.nodes
                 .iter()
-                .any(|node| node.definition.key == *key && node.definition.input)
+                .any(|node| node.definition.key == *key && node.definition.input.activates())
         });
         if self.focus_enabled && self.focus.is_none() {
             self.focus = autofocus;
@@ -1387,7 +1465,7 @@ impl InteractiveScene {
         fn visit(scene: &InteractiveScene, parent: Option<&str>, keys: &mut Vec<String>) {
             for &index in scene.children(parent) {
                 let definition = &scene.nodes[index].definition;
-                if definition.input {
+                if definition.input.activates() {
                     keys.push(definition.key.clone());
                 }
                 if definition.kind == Kind::Group {
@@ -1611,11 +1689,59 @@ impl InteractiveScene {
                 if !contains(clip, point) {
                     continue;
                 }
-                found.push(index);
+                if node.definition.input != InputMode::None {
+                    found.push(index);
+                }
                 inner[1] -= self.scroll_offset(index);
             }
             self.walk_clips(Some(&node.definition.key), inner, clip, point, found);
         }
+    }
+    /// Rectangles `[x, y, w, h]` in surface pixels where this scene takes pointer input:
+    /// activating and blocking nodes plus scrolling groups, each cut to its scroll clips.
+    pub fn input_rects(&self) -> Vec<[f32; 4]> {
+        fn visit(
+            scene: &InteractiveScene,
+            parent: Option<&str>,
+            offset: [f32; 2],
+            clip: [f32; 4],
+            rects: &mut Vec<[f32; 4]>,
+        ) {
+            for &index in scene.children(parent) {
+                let node = &scene.nodes[index];
+                let d = &node.definition;
+                let offset = [
+                    offset[0] + node.x.value() as f32,
+                    offset[1] + node.y.value() as f32,
+                ];
+                let [x, y, w, h] = scene.geometry(index);
+                let bounds = [offset[0] + x, offset[1] + y, w, h];
+                let takes = match d.input {
+                    InputMode::Activate | InputMode::Block => true,
+                    InputMode::Auto => scrolls(d),
+                    InputMode::None => false,
+                };
+                if takes {
+                    let rect = intersect(clip, bounds);
+                    if rect[2] > 0.0 && rect[3] > 0.0 {
+                        rects.push(rect);
+                    }
+                }
+                if d.kind == Kind::Group {
+                    let [ox, oy] = scene.origin(index);
+                    let mut inner = [offset[0] + ox, offset[1] + oy];
+                    let mut clip = clip;
+                    if scrolls(d) {
+                        clip = intersect(clip, bounds);
+                        inner[1] -= scene.scroll_offset(index);
+                    }
+                    visit(scene, Some(&d.key), inner, clip, rects);
+                }
+            }
+        }
+        let mut rects = Vec::new();
+        visit(self, None, [0.0; 2], UNCLIPPED, &mut rects);
+        rects
     }
     pub fn scene(&self) -> Result<Scene> {
         fn collect(
@@ -1742,7 +1868,7 @@ impl InteractiveScene {
                     offset[1] + node.y.value() as f32,
                 ];
                 let [x, y, w, h] = scene.geometry(index);
-                if d.input
+                if d.input.activates()
                     && contains(clip, point)
                     && contains([offset[0] + x, offset[1] + y, w, h], point)
                 {
@@ -1837,7 +1963,7 @@ impl InteractiveScene {
         let mut pending: Vec<_> = focused.into_iter().collect();
         while let Some(index) = pending.pop() {
             let node = &self.nodes[index].definition;
-            if Some(index) != focused && node.input {
+            if Some(index) != focused && node.input.activates() {
                 continue;
             }
             focus[index] = true;
@@ -3050,6 +3176,77 @@ mod tests {
         scene.apply(&nodes)?;
         scene.scene()?;
         assert_eq!(scene.nodes.len(), 129);
+        Ok(())
+    }
+    fn region_scene(extra: Vec<Value>) -> Result<InteractiveScene> {
+        let mut nodes = vec![
+            json!({"key":"a","kind":"rect","bounds":[10,10,40,20],"input":true}),
+            json!({"key":"b","kind":"rect","bounds":[60,10,30,20],"input":true}),
+            json!({"key":"decor","kind":"rect","bounds":[0,0,200,40]}),
+        ];
+        nodes.extend(extra);
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        Ok(scene)
+    }
+    #[test]
+    fn input_rects_cover_input_nodes_and_not_decoration() -> Result<()> {
+        let scene = region_scene(Vec::new())?;
+        assert_eq!(
+            scene.input_rects(),
+            vec![[10.0, 10.0, 40.0, 20.0], [60.0, 10.0, 30.0, 20.0]]
+        );
+        Ok(())
+    }
+    #[test]
+    fn block_adds_a_rect_and_none_removes_the_node() -> Result<()> {
+        let scene = region_scene(vec![
+            json!({"key":"shield","kind":"rect","bounds":[100,0,20,40],"input":"block"}),
+            json!({"key":"ghost","kind":"rect","bounds":[130,0,20,40],"input":"none"}),
+            json!({"key":"plain","kind":"rect","bounds":[160,0,20,40],"input":"auto"}),
+            json!({"key":"off","kind":"rect","bounds":[180,0,20,40],"input":false}),
+        ])?;
+        let rects = scene.input_rects();
+        assert!(rects.contains(&[100.0, 0.0, 20.0, 40.0]));
+        assert_eq!(rects.len(), 3);
+        assert_eq!(scene.input_at(105.0, 5.0), None, "block reports no node");
+        Ok(())
+    }
+    #[test]
+    fn input_modes_reject_unknown_names_and_block_on_paths() {
+        assert!(validate_nodes(&[json!({"key":"a","kind":"rect","input":"maybe"})]).is_err());
+        assert!(validate_nodes(&[json!({"key":"a","kind":"rect","input":"block"})]).is_ok());
+        let path = path_node("p", json!({"commands":[["M",0,0],["L",9,9]],"stroke":{}}));
+        let mut blocked = path.clone();
+        blocked["input"] = json!("block");
+        assert!(validate_nodes(&[blocked]).is_err());
+        let mut none = path;
+        none["input"] = json!("none");
+        assert!(validate_nodes(&[none]).is_ok());
+    }
+    #[test]
+    fn input_rects_follow_layout_offsets_and_scroll_clips() -> Result<()> {
+        let mut nodes = vec![json!({"key":"list","kind":"group","bounds":[20,30,100,50],
+                "layout":{"direction":"column","overflow":"scroll"}})];
+        for i in 0..4 {
+            nodes.push(json!({"key":format!("r{i}"),"kind":"rect","parent":"list",
+                "input":true,"layout":{"height":30}}));
+        }
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        let rects = scene.input_rects();
+        assert_eq!(
+            rects[0],
+            [20.0, 30.0, 100.0, 50.0],
+            "the scroller takes the wheel"
+        );
+        assert_eq!(rects[1], [20.0, 30.0, 100.0, 30.0]);
+        assert_eq!(
+            rects[2],
+            [20.0, 60.0, 100.0, 20.0],
+            "cut to the scroll clip"
+        );
+        assert_eq!(rects.len(), 3, "rows past the clip are outside the region");
         Ok(())
     }
 }
