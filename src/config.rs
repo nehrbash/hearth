@@ -1,0 +1,405 @@
+//! The config root: one directory that configures a Hearth session.
+//!
+//! `config.scm` and the Guile modules under `scheme/` run as the user, so the
+//! root is a trust boundary; Hearth validates the data files but never
+//! sandboxes the code.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+
+const MAX_DATA_FILE: u64 = 1024 * 1024;
+const MAX_SURFACE_SIDE: u32 = 4096;
+
+/// Colour tokens every toolkit module may rely on.
+pub const CORE_COLORS: [&str; 12] = [
+    "background",
+    "surface",
+    "surface-raised",
+    "primary",
+    "primary-soft",
+    "on-primary",
+    "accent",
+    "text",
+    "text-muted",
+    "danger",
+    "on-danger",
+    "scrim",
+];
+
+/// A resolved config root, or the neutral default when none exists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    root: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn neutral() -> Self {
+        Self::default()
+    }
+
+    /// An explicit `--config` must exist. The default location may be absent,
+    /// which gives the neutral default, but a present one must be sound.
+    pub fn resolve(explicit: Option<&Path>) -> Result<Self> {
+        Self::resolve_with(
+            explicit,
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )
+    }
+
+    pub fn resolve_with(
+        explicit: Option<&Path>,
+        xdg_config_home: Option<OsString>,
+        home: Option<OsString>,
+    ) -> Result<Self> {
+        let (path, required) = match explicit {
+            Some(path) => (path.to_owned(), true),
+            None => match default_root(xdg_config_home, home) {
+                Some(path) => (path, false),
+                None => return Ok(Self::neutral()),
+            },
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+                return Ok(Self::neutral());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot read config {}", path.display()));
+            }
+        }
+        let root = fs::canonicalize(&path).with_context(|| {
+            format!("Config {} does not resolve to a directory", path.display())
+        })?;
+        ensure!(
+            root.is_dir(),
+            "Config {} is not a directory",
+            root.display()
+        );
+        ensure!(
+            root.join("config.scm").is_file(),
+            "Config {} has no config.scm",
+            root.display()
+        );
+        Ok(Self { root: Some(root) })
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn scheme_dir(&self) -> Option<PathBuf> {
+        self.dir("scheme")
+    }
+
+    pub fn ccache_dir(&self) -> Option<PathBuf> {
+        self.dir("ccache")
+    }
+
+    pub fn assets_dir(&self) -> Option<PathBuf> {
+        self.dir("assets")
+    }
+
+    pub fn shaders_dir(&self) -> Option<PathBuf> {
+        self.dir("shaders")
+    }
+
+    pub fn config_script(&self) -> Option<PathBuf> {
+        self.file("config.scm")
+    }
+
+    pub fn panels_file(&self) -> Option<PathBuf> {
+        self.file("panels.json")
+    }
+
+    pub fn tokens_file(&self) -> Option<PathBuf> {
+        self.file("tokens.json")
+    }
+
+    pub fn workers_file(&self) -> Option<PathBuf> {
+        self.file("workers.json")
+    }
+
+    /// Arguments that hand this root to a child entry point.
+    pub fn child_args(&self) -> Vec<OsString> {
+        match &self.root {
+            Some(root) => vec!["--config".into(), root.clone().into_os_string()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Guile search paths for a child: the config's modules shadow the
+    /// toolkit's, which shadow anything inherited.
+    pub fn guile_env(&self, toolkit_modules: &Path) -> Vec<(OsString, OsString)> {
+        self.guile_env_from(
+            toolkit_modules,
+            std::env::var_os("GUILE_LOAD_PATH"),
+            std::env::var_os("GUILE_LOAD_COMPILED_PATH"),
+        )
+    }
+
+    pub fn guile_env_from(
+        &self,
+        toolkit_modules: &Path,
+        load_path: Option<OsString>,
+        compiled_path: Option<OsString>,
+    ) -> Vec<(OsString, OsString)> {
+        let load = join_paths(
+            self.scheme_dir()
+                .into_iter()
+                .chain([toolkit_modules.to_owned()]),
+            load_path,
+        );
+        let mut env = vec![("GUILE_LOAD_PATH".into(), load)];
+        if let Some(ccache) = self.ccache_dir() {
+            env.push((
+                "GUILE_LOAD_COMPILED_PATH".into(),
+                join_paths([ccache], compiled_path),
+            ));
+        }
+        env
+    }
+
+    pub fn panels(&self) -> Result<PanelManifest> {
+        self.panels_file()
+            .map_or_else(|| Ok(PanelManifest::default()), |path| read_json(&path))
+            .and_then(|manifest: PanelManifest| manifest.validate().map(|()| manifest))
+    }
+
+    pub fn tokens(&self) -> Result<Option<Tokens>> {
+        let Some(path) = self.tokens_file() else {
+            return Ok(None);
+        };
+        let tokens: Tokens = read_json(&path)?;
+        tokens.validate()?;
+        Ok(Some(tokens))
+    }
+
+    pub fn workers(&self) -> Result<WorkerTable> {
+        let table: WorkerTable = self
+            .workers_file()
+            .map_or_else(|| Ok(WorkerTable::default()), |path| read_json(&path))?;
+        table.validate()?;
+        Ok(table)
+    }
+
+    /// Validates the data files without starting a session.
+    pub fn check(&self) -> Result<CheckReport> {
+        let panels = self.panels()?;
+        let tokens = self.tokens()?;
+        let workers = self.workers()?;
+        // TODO: cross-check the panel manifest against `define-panel`
+        // registrations once the Scheme registry exists.
+        Ok(CheckReport {
+            root: self.root.clone(),
+            panels: panels.0.len(),
+            colors: tokens.as_ref().map_or(0, |t| t.colors.len()),
+            workers: workers.0.len(),
+        })
+    }
+
+    fn dir(&self, name: &str) -> Option<PathBuf> {
+        let path = self.root.as_ref()?.join(name);
+        path.is_dir().then_some(path)
+    }
+
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        let path = self.root.as_ref()?.join(name);
+        path.is_file().then_some(path)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckReport {
+    pub root: Option<PathBuf>,
+    pub panels: usize,
+    pub colors: usize,
+    pub workers: usize,
+}
+
+impl std::fmt::Display for CheckReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.root {
+            Some(root) => write!(f, "{}: ", root.display())?,
+            None => write!(f, "no config root, neutral default: ")?,
+        }
+        write!(
+            f,
+            "{} panels, {} colours, {} workers",
+            self.panels, self.colors, self.workers
+        )
+    }
+}
+
+fn default_root(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let base = match xdg_config_home.filter(|value| !value.is_empty()) {
+        Some(base) => PathBuf::from(base),
+        None => PathBuf::from(home.filter(|value| !value.is_empty())?).join(".config"),
+    };
+    Some(base.join("hearth/active"))
+}
+
+fn join_paths(first: impl IntoIterator<Item = PathBuf>, rest: Option<OsString>) -> OsString {
+    let mut parts: Vec<PathBuf> = first.into_iter().collect();
+    if let Some(rest) = rest.filter(|value| !value.is_empty()) {
+        parts.extend(std::env::split_paths(&rest));
+    }
+    std::env::join_paths(parts).unwrap_or_default()
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let file = fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let mut text = Vec::new();
+    file.take(MAX_DATA_FILE + 1)
+        .read_to_end(&mut text)
+        .with_context(|| format!("Cannot read {}", path.display()))?;
+    ensure!(
+        text.len() as u64 <= MAX_DATA_FILE,
+        "{} exceeds 1 MiB",
+        path.display()
+    );
+    serde_json::from_slice(&text).with_context(|| format!("Invalid {}", path.display()))
+}
+
+fn entry_name(name: &str, what: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "Invalid {what} name {name:?}"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelSurface {
+    Popout,
+    Window,
+    Overlay,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PanelSpec {
+    pub surface: PanelSurface,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct PanelManifest(pub BTreeMap<String, PanelSpec>);
+
+impl PanelManifest {
+    fn validate(&self) -> Result<()> {
+        for (name, panel) in &self.0 {
+            entry_name(name, "panel")?;
+            ensure!(
+                (1..=MAX_SURFACE_SIDE).contains(&panel.max_width)
+                    && (1..=MAX_SURFACE_SIDE).contains(&panel.max_height),
+                "Panel {name} size must be 1..{MAX_SURFACE_SIDE} pixels per side"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tokens {
+    pub colors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub spacing: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub font_size: BTreeMap<String, f64>,
+}
+
+impl Tokens {
+    fn validate(&self) -> Result<()> {
+        for core in CORE_COLORS {
+            ensure!(self.colors.contains_key(core), "Missing core colour {core}");
+        }
+        for (name, value) in &self.colors {
+            entry_name(name, "colour")?;
+            ensure!(
+                is_color(value),
+                "Colour {name} must be #rrggbb or #rrggbbaa"
+            );
+        }
+        for (group, values) in [("spacing", &self.spacing), ("font_size", &self.font_size)] {
+            for (name, value) in values {
+                entry_name(name, group)?;
+                ensure!(
+                    value.is_finite() && *value >= 0.0,
+                    "{group} {name} must be a non-negative number"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_color(value: &str) -> bool {
+    value
+        .strip_prefix('#')
+        .is_some_and(|hex| matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerPolicy {
+    Resident,
+    OnDemand,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSpec {
+    pub argv: Vec<String>,
+    pub policy: WorkerPolicy,
+}
+
+impl WorkerSpec {
+    /// Program and arguments with a relative program resolved against `root`.
+    pub fn resolved_argv(&self, root: &Path) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = self.argv.iter().map(OsString::from).collect();
+        if let Some(program) = argv.first_mut()
+            && Path::new(&*program).is_relative()
+        {
+            *program = root.join(&*program).into_os_string();
+        }
+        argv
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct WorkerTable(pub BTreeMap<String, WorkerSpec>);
+
+impl WorkerTable {
+    fn validate(&self) -> Result<()> {
+        for (name, worker) in &self.0 {
+            entry_name(name, "worker")?;
+            let Some(program) = worker.argv.first() else {
+                bail!("Worker {name} has an empty argv");
+            };
+            ensure!(
+                !program.is_empty() && worker.argv.iter().all(|arg| !arg.contains('\0')),
+                "Worker {name} has an invalid argv"
+            );
+        }
+        Ok(())
+    }
+}

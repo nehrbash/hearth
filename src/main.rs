@@ -3,10 +3,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use hearth::{
     animation_demo,
+    config::Config,
     gpu::Gpu,
     panel,
     protocol::Snapshot,
-    render, scene,
+    render,
+    runner::Edge,
+    scene,
     wayland::{SurfaceOptions, run},
     workspace_panel,
     workspaces::{Instance, WorkspaceSnapshot},
@@ -98,15 +101,50 @@ fn stage_command(args: Vec<String>) -> Result<()> {
 
 const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]...";
 
+/// Removes `--config DIR` from `args`.
+fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
+    let Some(at) = args.iter().position(|arg| arg == "--config") else {
+        return Ok(None);
+    };
+    anyhow::ensure!(at + 1 < args.len(), "--config requires a directory");
+    let path = args.remove(at + 1);
+    args.remove(at);
+    Ok(Some(path.into()))
+}
+
+/// Accepts only an optional `--config DIR` and resolves it.
+// TODO: panel and conversation entry points take the Config once
+// desktop_panel and conversation_window do; until then it is validated only.
+fn resolve_trailing_config(args: impl Iterator<Item = String>, usage: &str) -> Result<Config> {
+    let mut rest = args.collect::<Vec<_>>();
+    let config = take_config(&mut rest)?;
+    anyhow::ensure!(rest.is_empty(), "{usage}");
+    Config::resolve(config.as_deref())
+}
+
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
     if raw.peek().is_some_and(|first| first == "panel") {
         raw.next();
         let name = raw
             .next()
-            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji")?;
-        anyhow::ensure!(raw.next().is_none(), "hearth panel takes one panel name");
+            .context("hearth panel apps|windows|audio|bluetooth|notifications|tray|media|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji [--config DIR]")?;
+        resolve_trailing_config(raw, "hearth panel takes one panel name")?;
         return hearth::desktop_panel::run(&name);
+    }
+    if raw.peek().is_some_and(|first| first == "check") {
+        raw.next();
+        let config = resolve_trailing_config(raw, "hearth check [--config DIR]")?;
+        println!("{}", config.check()?);
+        return Ok(());
+    }
+    if raw.peek().is_some_and(|first| first == "run") {
+        raw.next();
+        return hearth::runner::run(&hearth::runner::RunSpec::parse(raw)?);
+    }
+    if raw.peek().is_some_and(|first| first == "bar") {
+        raw.next();
+        return hearth::runner::run(&hearth::runner::bar_spec(raw)?);
     }
     if raw
         .peek()
@@ -119,11 +157,15 @@ fn main() -> Result<()> {
         let origin = raw
             .next()
             .context("conversation-window requires an origin")?;
-        let session = raw.next();
+        let mut rest = raw.collect::<Vec<_>>();
+        let config = take_config(&mut rest)?;
+        let mut rest = rest.into_iter();
+        let session = rest.next();
         anyhow::ensure!(
-            raw.next().is_none(),
+            rest.next().is_none(),
             "conversation-window accepts participant, origin, and optional session"
         );
+        Config::resolve(config.as_deref())?;
         return hearth::conversation_window::run(&participant, &origin, session.as_deref());
     }
     if raw.peek().is_some_and(|first| first == "text-layout") {
@@ -158,6 +200,13 @@ fn main() -> Result<()> {
     let mut monitor: Option<String> = None;
     let mut channel_size: Option<(u32, u32)> = None;
     let mut animation_snapshots: Option<PathBuf> = None;
+    let mut config_root: Option<PathBuf> = None;
+    let mut asset_root: Option<PathBuf> = None;
+    let mut shader_root: Option<PathBuf> = None;
+    let mut layer = false;
+    let mut layer_edge: Option<Edge> = None;
+    let mut layer_thickness: Option<u32> = None;
+    let mut layer_exclusive = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -233,6 +282,37 @@ fn main() -> Result<()> {
             "--monitor" => {
                 monitor = Some(args.next().context("--monitor requires an output name")?)
             }
+            "--config" => {
+                config_root = Some(args.next().context("--config requires a directory")?.into())
+            }
+            "--asset-root" => {
+                asset_root = Some(
+                    args.next()
+                        .context("--asset-root requires a directory")?
+                        .into(),
+                )
+            }
+            "--shader-root" => {
+                shader_root = Some(
+                    args.next()
+                        .context("--shader-root requires a directory")?
+                        .into(),
+                )
+            }
+            "--layer" => layer = true,
+            "--edge" => {
+                layer_edge = Some(Edge::parse(
+                    &args.next().context("--edge requires a side")?,
+                )?)
+            }
+            "--thickness" => {
+                layer_thickness = Some(
+                    args.next()
+                        .context("--thickness requires pixels")?
+                        .parse()?,
+                )
+            }
+            "--exclusive" => layer_exclusive = true,
             "--owner-controls" => options.owner_controls = true,
             "--stage" => stage = true,
             "--window" => {
@@ -261,12 +341,43 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION].\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
+                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR].\nConfig: --config DIR names the config root (default $XDG_CONFIG_HOME/hearth/active); `hearth check [--config DIR]` validates it; `hearth run SCRIPT --surface window|overlay|layer` and `hearth bar --monitor OUT` launch a renderer with a Guile controller.\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
                 );
                 return Ok(());
             }
             _ => bail!("Unknown argument: {arg}"),
         }
+    }
+    let config = if config_root.is_some() || layer {
+        Config::resolve(config_root.as_deref())?
+    } else {
+        Config::neutral()
+    };
+    for (flag, root) in [
+        ("--asset-root", &asset_root),
+        ("--shader-root", &shader_root),
+    ] {
+        if let Some(root) = root {
+            anyhow::ensure!(
+                root.is_dir(),
+                "{flag} {} is not a directory",
+                root.display()
+            );
+        }
+    }
+    anyhow::ensure!(
+        layer || (layer_edge.is_none() && layer_thickness.is_none() && !layer_exclusive),
+        "--edge, --thickness and --exclusive require --layer"
+    );
+    if layer {
+        anyhow::ensure!(
+            layer_edge.is_some() && layer_thickness.is_some_and(|t| (1..=4096).contains(&t)),
+            "--layer requires --edge and --thickness 1..4096"
+        );
+        // TODO: present on a layer surface once wayland.rs can; asset and
+        // shader roots (explicit flags, else the config's) go with it.
+        let _ = (&config, &asset_root, &shader_root);
+        bail!("--layer is not supported by this renderer yet");
     }
     anyhow::ensure!(
         window_min_size.is_none() || window_title.is_some(),
