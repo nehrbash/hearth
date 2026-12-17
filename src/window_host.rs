@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -126,6 +127,44 @@ pub(crate) fn scheme_directory(executable: &Path) -> Result<PathBuf> {
     Ok(source)
 }
 
+/// Guile load directories, highest priority first: the config's own modules,
+/// then Hearth's.
+fn guile_load_dirs(modules: &Path, config: Option<&Path>) -> Vec<PathBuf> {
+    config
+        .map(|config| config.join("scheme"))
+        .filter(|dir| dir.is_dir())
+        .into_iter()
+        .chain([modules.to_path_buf()])
+        .collect()
+}
+
+/// `GUILE_LOAD_COMPILED_PATH` with the config's `ccache` ahead of `existing`.
+fn guile_compiled_path(config: Option<&Path>, existing: Option<OsString>) -> Option<OsString> {
+    let ccache = config
+        .map(|config| config.join("ccache"))
+        .filter(|dir| dir.is_dir())?;
+    let mut paths = vec![ccache];
+    paths.extend(existing.iter().flat_map(std::env::split_paths));
+    std::env::join_paths(paths).ok()
+}
+
+/// A `guile` command with Hearth's modules and, when a config directory is
+/// given, its `scheme/` and `ccache/` ahead of them.
+pub(crate) fn guile_command(modules: &Path, config: Option<&Path>) -> Command {
+    let mut command = Command::new("guile");
+    command.arg("--no-auto-compile");
+    for dir in guile_load_dirs(modules, config) {
+        command.arg("-L").arg(dir);
+    }
+    if let Some(compiled) = guile_compiled_path(
+        config,
+        std::env::var_os("GUILE_LOAD_COMPILED_PATH").filter(|value| !value.is_empty()),
+    ) {
+        command.env("GUILE_LOAD_COMPILED_PATH", compiled);
+    }
+    command
+}
+
 pub(crate) fn supervise(
     mut children: Vec<Process>,
     shutdown: &Shutdown,
@@ -150,5 +189,37 @@ pub(crate) fn supervise(
         if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return Err(std::io::Error::last_os_error().into());
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_directories_come_first_and_only_when_present() {
+        let root = std::env::temp_dir().join(format!("hearth-wh-{}", std::process::id()));
+        fs::create_dir_all(root.join("scheme")).unwrap();
+        let modules = Path::new("/hearth/scheme");
+        assert_eq!(
+            guile_load_dirs(modules, Some(&root)),
+            [root.join("scheme"), modules.to_path_buf()]
+        );
+        assert_eq!(guile_load_dirs(modules, None), [modules.to_path_buf()]);
+        assert_eq!(guile_compiled_path(Some(&root), None), None);
+        fs::create_dir_all(root.join("ccache")).unwrap();
+        let joined = guile_compiled_path(Some(&root), Some("/a:/b".into())).unwrap();
+        let paths: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            paths,
+            [
+                root.join("ccache"),
+                PathBuf::from("/a"),
+                PathBuf::from("/b")
+            ]
+        );
+        assert_eq!(guile_compiled_path(None, Some("/a".into())), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
