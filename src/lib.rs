@@ -36,6 +36,8 @@ pub mod tasks;
 pub mod upower;
 
 pub mod guix_actions;
+pub mod hub;
+pub mod hub_client;
 pub mod hypr_dispatch;
 pub mod idle;
 pub mod legacy;

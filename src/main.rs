@@ -134,6 +134,21 @@ fn main() -> Result<()> {
         println!("{report}");
         return Ok(());
     }
+    if raw.peek().is_some_and(|first| first == "hub-cat") {
+        raw.next();
+        const USAGE: &str = "hearth hub-cat SERVICE [--hub PATH]";
+        let (mut service, mut hub) = (None::<String>, None::<PathBuf>);
+        while let Some(arg) = raw.next() {
+            match arg.as_str() {
+                "--hub" => hub = Some(raw.next().context(USAGE)?.into()),
+                other if !other.starts_with("--") && service.is_none() => {
+                    service = Some(other.to_owned())
+                }
+                _ => bail!(USAGE),
+            }
+        }
+        return hearth::hub_client::hub_cat(&service.context(USAGE)?, hub.as_deref());
+    }
     if raw.peek().is_some_and(|first| first == "run") {
         raw.next();
         return hearth::runner::run(&hearth::runner::RunSpec::parse(raw)?);
