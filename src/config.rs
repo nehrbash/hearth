@@ -12,8 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+
+use crate::hub::{PrivateWorker, ServiceSpec};
 
 const MAX_DATA_FILE: u64 = 1024 * 1024;
 const MAX_SURFACE_SIDE: u32 = 4096;
@@ -198,11 +200,7 @@ impl Config {
     }
 
     pub fn workers(&self) -> Result<WorkerTable> {
-        let table: WorkerTable = self
-            .workers_file()
-            .map_or_else(|| Ok(WorkerTable::default()), |path| read_json(&path))?;
-        table.validate()?;
-        Ok(table)
+        crate::hub::check_workers(self)
     }
 
     pub fn settings_file(&self) -> Option<PathBuf> {
@@ -233,7 +231,7 @@ impl Config {
             root: self.root.clone(),
             panels: panels.0.len(),
             colors: tokens.as_ref().map_or(0, |t| t.colors.len()),
-            workers: workers.0.len(),
+            workers: workers.len(),
         })
     }
 
@@ -320,10 +318,23 @@ pub enum PanelSurface {
     Overlay,
 }
 
+/// Where a popout sits along the bar edge relative to the control that opened it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelAlign {
+    /// Hangs from the control's near end.
+    #[default]
+    Top,
+    /// Its maximum size is centred on the control.
+    Center,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PanelSpec {
     pub surface: PanelSurface,
+    #[serde(default)]
+    pub align: PanelAlign,
     pub max_width: u32,
     pub max_height: u32,
     /// Window minimum; the smaller of the maximum and 744x784 when absent.
@@ -406,50 +417,21 @@ fn is_color(value: &str) -> bool {
         .is_some_and(|hex| matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkerPolicy {
-    Resident,
-    OnDemand,
+/// The config's extra workers: the hub services it adds and the workers only
+/// panels run. Both come from one `workers.json`, parsed by `hub::parse_workers`.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerTable {
+    pub services: Vec<ServiceSpec>,
+    pub private: Vec<PrivateWorker>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerSpec {
-    pub argv: Vec<String>,
-    pub policy: WorkerPolicy,
-}
-
-impl WorkerSpec {
-    /// Program and arguments with a relative program resolved against `root`.
-    pub fn resolved_argv(&self, root: &Path) -> Vec<OsString> {
-        let mut argv: Vec<OsString> = self.argv.iter().map(OsString::from).collect();
-        if let Some(program) = argv.first_mut()
-            && Path::new(&*program).is_relative()
-        {
-            *program = root.join(&*program).into_os_string();
-        }
-        argv
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct WorkerTable(pub BTreeMap<String, WorkerSpec>);
 
 impl WorkerTable {
-    fn validate(&self) -> Result<()> {
-        for (name, worker) in &self.0 {
-            entry_name(name, "worker")?;
-            let Some(program) = worker.argv.first() else {
-                bail!("Worker {name} has an empty argv");
-            };
-            ensure!(
-                !program.is_empty() && worker.argv.iter().all(|arg| !arg.contains('\0')),
-                "Worker {name} has an invalid argv"
-            );
-        }
-        Ok(())
+    pub fn len(&self) -> usize {
+        self.services.len() + self.private.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

@@ -13,7 +13,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:export (run-panel parse-anchor anchor? anchor-edge anchor->placement fit-panel-nodes
-            workers-from-config
+            workers-from-config worker-with-config manifest-placement
             start-worker close-worker! read-worker! worker-send! worker? worker-alive?
             worker-name worker-input worker-pid worker-kind worker-failure-reported?
             set-worker-failure-reported! run-one-shot make-backend-send))
@@ -225,20 +225,30 @@
             (apply make-anchor output edge numbers))))
     (_ #f)))
 
-;; The popout opens on the side away from the bar edge, hanging from whichever
-;; end of the control is nearer the output's centre so a short panel stays
-;; beside it. The renderer clamps the result inside WITHIN.
-(define* (anchor->placement anchor width height #:optional (gap 8))
+;; The popout opens on the side away from the bar edge. ALIGN 'top hangs it
+;; from whichever end of the control is nearer the output's centre, so a short
+;; panel stays beside it; 'center centres NOMINAL, the panel's (WIDTH . HEIGHT),
+;; on the control along the bar. The renderer clamps the result inside WITHIN.
+(define* (anchor->placement anchor width height #:optional (gap 8) (align 'top) (nominal #f))
   (let* ((x (anchor-x anchor)) (y (anchor-y anchor))
          (w (anchor-width anchor)) (h (anchor-height anchor))
          (lower? (> (+ y (/ h 2)) (/ height 2)))
          (right? (> (+ x (/ w 2)) (/ width 2)))
+         (center? (eq? align 'center))
+         (along-y (if center?
+                      (- (+ y (/ h 2)) (/ (if nominal (cdr nominal) (- height (* 2 gap))) 2))
+                      (if lower? (+ y h) y)))
+         (along-x (if center?
+                      (- (+ x (/ w 2)) (/ (if nominal (car nominal) (- width (* 2 gap))) 2))
+                      (if right? (+ x w) x)))
+         (flip-y (if (and lower? (not center?)) 1 0))
+         (flip-x (if (and right? (not center?)) 1 0))
          (point+align
            (case (anchor-edge anchor)
-             ((right) (list (vector (- x gap) (if lower? (+ y h) y)) (vector 1 (if lower? 1 0))))
-             ((left) (list (vector (+ x w gap) (if lower? (+ y h) y)) (vector 0 (if lower? 1 0))))
-             ((top) (list (vector (if right? (+ x w) x) (+ y h gap)) (vector (if right? 1 0) 0)))
-             (else (list (vector (if right? (+ x w) x) (- y gap)) (vector (if right? 1 0) 1))))))
+             ((right) (list (vector (- x gap) along-y) (vector 1 flip-y)))
+             ((left) (list (vector (+ x w gap) along-y) (vector 0 flip-y)))
+             ((top) (list (vector along-x (+ y h gap)) (vector flip-x 0)))
+             (else (list (vector along-x (- y gap)) (vector flip-x 1))))))
     `((point . ,(car point+align)) (align . ,(cadr point+align))
       (within . ,(vector gap gap (max 0 (- width (* 2 gap))) (max 0 (- height (* 2 gap))))))))
 
@@ -264,12 +274,12 @@
 
 ;; A laid-out panel keeps its own size; the renderer places it from the anchor.
 ;; The frame hook supplies nodes drawn behind the panel's content.
-(define* (fit-panel-nodes nodes width height #:optional anchor)
+(define* (fit-panel-nodes nodes width height #:optional anchor (align 'top) (nominal #f))
   (let ((root (layout-root nodes)))
     (if (not root)
         (list->vector (cons (backdrop width height anchor) (vector->list nodes)))
         (let* ((gap (if anchor 8 12))
-               (placement (if anchor (anchor->placement anchor width height gap)
+               (placement (if anchor (anchor->placement anchor width height gap align nominal)
                               (centered-placement width height gap)))
                (key (field root "key"))
                (style (node-set (node-set (field root "layout") "anchor" placement)
@@ -294,25 +304,89 @@
 (define (resolve-program dir program)
   (if (string-prefix? "/" program) program (string-append dir "/" program)))
 
-;; NAMES are the workers a panel declared. Each entry is
-;; {"argv": [PROGRAM, ARG...], "oneshot": BOOL}; PROGRAM is absolute or
-;; relative to DIR, and nothing runs through a shell.
+(define (read-json-file file)
+  (and file (file-exists? file) (call-with-input-file file json->scm)))
+
+;; The private workers of DIR/workers.json, the format of docs/hub.md:
+;; {"version": 1, "workers": {NAME: {"argv": [PROGRAM, ARG...], "oneshot": BOOL}}}.
+;; An entry with a "class" is a hub service and is not private. PROGRAM is
+;; absolute or relative to DIR, and nothing runs through a shell.
+(define (private-worker-entry document name)
+  (unless (and (list? document) (eqv? 1 (field document "version")))
+    (error "workers.json: version must be 1"))
+  (let* ((workers (field document "workers"))
+         (entry (and (list? workers) (assoc-ref workers name)))
+         (argv (and entry (field entry "argv"))))
+    (unless (and (vector? argv) (positive? (vector-length argv))
+                 (every string? (vector->list argv))
+                 (not (member ".." (string-split (vector-ref argv 0) #\/))))
+      (error "Worker is not declared in workers.json" name))
+    (when (field entry "class")
+      (error "Worker is a hub service, not private to panels" name))
+    (for-each (lambda (key)
+                (unless (member (if (symbol? (car key)) (symbol->string (car key)) (car key))
+                                '("argv" "oneshot"))
+                  (error "Unknown worker field" name (car key))))
+              entry)
+    (unless (boolean? (or (field entry "oneshot") #f))
+      (error "oneshot must be a boolean" name))
+    entry))
+
+;; NAMES are the workers a panel declared.
 (define (workers-from-config dir names)
   (if (null? names)
       '()
-      (let* ((file (and dir (string-append dir "/workers.json")))
-             (document (and file (file-exists? file) (call-with-input-file file json->scm))))
+      (let ((document (and dir (read-json-file (string-append dir "/workers.json")))))
         (map (lambda (name)
-               (let* ((entry (and document (assoc-ref document name)))
-                      (argv (and entry (field entry "argv"))))
-                 (unless (and (vector? argv) (positive? (vector-length argv))
-                              (every string? (vector->list argv)))
-                   (error "Worker is not declared in workers.json" name))
+               (let* ((entry (private-worker-entry document name))
+                      (argv (field entry "argv")))
                  `((name . ,name)
                    (program . ,(resolve-program dir (vector-ref argv 0)))
                    (arguments . ,(list->vector (cdr (vector->list argv))))
                    ,@(if (eq? (field entry "oneshot") #t) '((oneshot . #t)) '()))))
              names))))
+
+;; Hearth's own workers that read settings from the config root; the others
+;; reject the flag.
+(define config-aware-workers
+  '("hearth-capture" "hearth-desktop" "hearth-guix" "hearth-wallpaper"))
+
+(define (spec-set spec key value)
+  (cons (cons (string->symbol key) value)
+        (filter (lambda (entry)
+                  (not (member (car entry) (list key (string->symbol key)))))
+                spec)))
+
+;; Hands the canonical config root to a Hearth worker so it never resolves
+;; `active` on its own.
+(define (worker-with-config spec bin-dir config-dir)
+  (let* ((program (worker-ref spec "program"))
+         (arguments (worker-ref spec "arguments"))
+         (arguments (cond ((vector? arguments) (vector->list arguments))
+                          ((list? arguments) arguments)
+                          (else '()))))
+    ;; hearth-guix and hearth-wallpaper strip one --config, so a second one
+    ;; would reach their subcommand parser.
+    (if (and bin-dir config-dir (string? program)
+             (equal? (dirname program) (string-trim-right bin-dir #\/))
+             (member (basename program) config-aware-workers)
+             (not (member "--config" arguments)))
+        (spec-set spec "arguments" (list->vector (cons* "--config" config-dir arguments)))
+        spec)))
+
+;;; Popout alignment from DIR/panels.json
+
+;; The panel's align ('top or 'center) and nominal size (WIDTH . HEIGHT) from
+;; its manifest entry; a missing manifest or entry gives the generic default.
+(define (manifest-placement dir name)
+  (let* ((document (and dir (read-json-file (string-append dir "/panels.json"))))
+         (entry (and (list? document) (assoc-ref document name)))
+         (align (and entry (field entry "align"))))
+    (unless (member align '(#f "top" "center"))
+      (error "Invalid panels.json align" name align))
+    (values (if (equal? align "center") 'center 'top)
+            (and entry (field entry "max_width") (field entry "max_height")
+                 (cons (field entry "max_width") (field entry "max_height"))))))
 
 ;;; The run loop
 
@@ -333,11 +407,13 @@
       specs)
     workers))
 
-(define (run-loop name panel model socket channel config-dir anchor stopped?)
+(define (run-loop name panel model socket channel config-dir bin-dir anchor stopped?)
   (define (hook symbol . default) (apply panel-hook panel symbol default))
+  (define-values (align nominal) (manifest-placement config-dir name))
   (let* ((noop (lambda args #f))
-         (declared (or (let ((specs (hook 'panel-worker-specs #f))) (and specs (specs model)))
-                       (workers-from-config config-dir (panel-workers-declared panel))))
+         (declared (map (lambda (spec) (worker-with-config spec bin-dir config-dir))
+                        (or (let ((specs (hook 'panel-worker-specs #f))) (and specs (specs model)))
+                            (workers-from-config config-dir (panel-workers-declared panel)))))
          (workers #f) (connection #f) (connected? #f)
          (width 720) (height 760) (dirty? #t) (button-keys '()) (dismissed? #f))
     (define (safe-callback thunk)
@@ -349,7 +425,7 @@
       ((hook 'panel-message! noop) model worker-name message send!))
     (define (nodes) ((hook 'panel-nodes) model))
     (define (data) ((hook 'panel-data (lambda (model) '())) model))
-    (define (rendered-nodes) (fit-panel-nodes (nodes) width height anchor))
+    (define (rendered-nodes) (fit-panel-nodes (nodes) width height anchor align nominal))
     (define (remember-buttons! scene)
       (set! button-keys
         (filter-map (lambda (node)
@@ -476,14 +552,17 @@
 
 ;; Runs the panel registered as NAME against the renderer at SOCKET until it
 ;; closes, is dismissed or is stopped. CONFIG-DIR supplies panels.json,
-;; config.scm and workers.json; without one the registry must already be filled.
-;; ANCHOR is the list of --anchor fields, or #f for a centred panel.
-(define* (run-panel name #:key socket config-dir anchor (channel "desktop")
+;; config.scm, panels.json and workers.json; without one the registry must
+;; already be filled. ANCHOR is the list of --anchor fields, or #f for a
+;; centred panel. BIN-DIR is where Hearth's worker binaries live; panel modules
+;; that name a worker by role find it through HEARTH_BIN.
+(define* (run-panel name #:key socket config-dir bin-dir anchor (channel "desktop")
                     (stopped? #f) (install-signals? #t))
   (require (string? socket) "run-panel needs a renderer socket")
   (let* ((flag #f)
          (stopped? (or stopped? (lambda () flag)))
          (anchor (and anchor (or (and (anchor? anchor) anchor) (parse-anchor anchor)))))
+    (when bin-dir (setenv "HEARTH_BIN" bin-dir))
     (when install-signals?
       (sigaction SIGPIPE SIG_IGN)
       (sigaction SIGTERM (lambda (_) (set! flag #t)))
@@ -495,7 +574,7 @@
         (let ((panel (panel-ref name)))
           (unless panel (error "Unknown panel" name))
           (let ((model ((panel-hook panel 'make-panel) (symbol->string* name))))
-            (run-loop (symbol->string* name) panel model socket channel config-dir anchor stopped?))))
+            (run-loop (symbol->string* name) panel model socket channel config-dir bin-dir anchor stopped?))))
       (lambda (key . arguments)
         (if (memq key '(quit interrupt panel-closed))
             0

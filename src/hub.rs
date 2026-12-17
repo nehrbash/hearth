@@ -5,7 +5,7 @@
 //! a client, and a client that cannot keep up is coalesced or disconnected.
 
 use crate::{
-    config::Config,
+    config::{Config, WorkerTable},
     services::{MAX_LINE, nonblocking},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -210,48 +210,54 @@ fn valid_service_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A worker only a panel controller runs, declared without a `class`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateWorker {
+    pub name: String,
+    /// The program as written: absolute, or relative to the config root.
+    pub argv: Vec<String>,
+    pub oneshot: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Loaded {
     pub specs: Vec<ServiceSpec>,
+    pub private: Vec<PrivateWorker>,
     pub problems: Vec<String>,
 }
 
-/// Merges `workers.json` into the built-ins. Problems are returned, never
-/// fatal: a config error must not take the bar's services down.
+/// Merges the config's `workers.json` into the built-ins, format in
+/// `docs/hub.md`. Problems are returned, never fatal: a config error must not
+/// take the bar's services down.
 pub fn parse_workers(text: &str, root: &Path, bin_dir: &Path) -> Loaded {
     let mut loaded = Loaded {
         specs: builtins(bin_dir),
+        private: Vec::new(),
         problems: Vec::new(),
     };
     if text.len() > MAX_WORKERS_FILE {
-        loaded.problems.push("workers.json exceeds 64 KiB".into());
+        loaded.problems.push("exceeds 64 KiB".into());
         return loaded;
     }
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
-            loaded.problems.push(format!("workers.json: {error}"));
+            loaded.problems.push(error.to_string());
             return loaded;
         }
     };
     let Some(top) = value.as_object() else {
-        loaded
-            .problems
-            .push("workers.json must be an object".into());
+        loaded.problems.push("must be an object".into());
         return loaded;
     };
     if top.get("version") != Some(&json!(1)) {
-        loaded
-            .problems
-            .push("workers.json: version must be 1".into());
+        loaded.problems.push("version must be 1".into());
         return loaded;
     }
     let mut seen = 0usize;
     for key in top.keys() {
         if !matches!(key.as_str(), "version" | "workers" | "builtins") {
-            loaded
-                .problems
-                .push(format!("workers.json: unknown field {key}"));
+            loaded.problems.push(format!("unknown field {key}"));
         }
     }
     let empty = Map::new();
@@ -259,7 +265,7 @@ pub fn parse_workers(text: &str, root: &Path, bin_dir: &Path) -> Loaded {
         None => empty.clone(),
         Some(Value::Object(map)) => map.clone(),
         Some(_) => {
-            problems.push(format!("workers.json: {key} must be an object"));
+            problems.push(format!("{key} must be an object"));
             Map::new()
         }
     };
@@ -291,6 +297,16 @@ pub fn parse_workers(text: &str, root: &Path, bin_dir: &Path) -> Loaded {
                 .push("too many entries; rest skipped".into());
             break;
         }
+        if entry
+            .as_object()
+            .is_some_and(|map| !map.contains_key("class"))
+        {
+            match private_worker(&name, &entry) {
+                Ok(worker) => loaded.private.push(worker),
+                Err(error) => loaded.problems.push(format!("workers.{name}: {error:#}")),
+            }
+            continue;
+        }
         if loaded.specs.iter().any(|spec| spec.name == name) {
             loaded.problems.push(format!(
                 "workers.{name}: name is taken; a config cannot replace a service"
@@ -303,6 +319,50 @@ pub fn parse_workers(text: &str, root: &Path, bin_dir: &Path) -> Loaded {
         }
     }
     loaded
+}
+
+/// The validated `argv` of a worker entry: 1 to 64 strings, a program that
+/// never climbs out of its directory.
+fn entry_argv(object: &Map<String, Value>) -> Result<Vec<&str>> {
+    let argv = object
+        .get("argv")
+        .and_then(Value::as_array)
+        .context("argv is required")?;
+    ensure!((1..=64).contains(&argv.len()), "argv needs 1 to 64 strings");
+    let mut args = Vec::with_capacity(argv.len());
+    for arg in argv {
+        let arg = arg.as_str().context("argv must hold strings")?;
+        ensure!(!arg.contains('\0'), "argv must not contain NUL");
+        args.push(arg);
+    }
+    ensure!(!args[0].is_empty(), "argv[0] is empty");
+    ensure!(
+        !Path::new(args[0])
+            .components()
+            .any(|component| component == Component::ParentDir),
+        "argv[0] must not contain .."
+    );
+    Ok(args)
+}
+
+fn private_worker(name: &str, entry: &Value) -> Result<PrivateWorker> {
+    ensure!(valid_service_name(name), "invalid worker name");
+    let object = entry.as_object().context("must be an object")?;
+    for key in object.keys() {
+        ensure!(
+            matches!(key.as_str(), "argv" | "oneshot"),
+            "{key} needs a class; a worker without one is private to panels"
+        );
+    }
+    let oneshot = match object.get("oneshot") {
+        None => false,
+        Some(value) => value.as_bool().context("oneshot must be a boolean")?,
+    };
+    Ok(PrivateWorker {
+        name: name.into(),
+        argv: entry_argv(object)?.into_iter().map(String::from).collect(),
+        oneshot,
+    })
 }
 
 fn builtin_policy(entry: &Value) -> Result<Policy> {
@@ -329,25 +389,8 @@ fn worker_spec(name: &str, entry: &Value, root: &Path) -> Result<ServiceSpec> {
             "unknown field {key}"
         );
     }
-    let argv = object
-        .get("argv")
-        .and_then(Value::as_array)
-        .context("argv is required")?;
-    ensure!((1..=64).contains(&argv.len()), "argv needs 1 to 64 strings");
-    let mut args = Vec::with_capacity(argv.len());
-    for arg in argv {
-        let arg = arg.as_str().context("argv must hold strings")?;
-        ensure!(!arg.contains('\0'), "argv must not contain NUL");
-        args.push(arg);
-    }
+    let args = entry_argv(object)?;
     let program = Path::new(args[0]);
-    ensure!(!args[0].is_empty(), "argv[0] is empty");
-    ensure!(
-        !program
-            .components()
-            .any(|component| component == Component::ParentDir),
-        "argv[0] must not contain .."
-    );
     let class = object
         .get("class")
         .and_then(Value::as_str)
@@ -416,32 +459,40 @@ fn worker_spec(name: &str, entry: &Value, root: &Path) -> Result<ServiceSpec> {
 
 /// Reads `workers.json` from the config root. Problems stay in the result.
 pub fn load_services(config: &Config, bin_dir: &Path) -> Loaded {
-    let Some(root) = config.root() else {
-        return Loaded {
-            specs: builtins(bin_dir),
-            problems: Vec::new(),
-        };
+    let plain = |problems| Loaded {
+        specs: builtins(bin_dir),
+        private: Vec::new(),
+        problems,
     };
-    let Some(path) = config.workers_file() else {
-        return Loaded {
-            specs: builtins(bin_dir),
-            problems: Vec::new(),
-        };
+    let (Some(root), Some(path)) = (config.root(), config.workers_file()) else {
+        return plain(Vec::new());
     };
     match fs::read_to_string(&path) {
-        Ok(text) => parse_workers(&text, root, bin_dir),
-        Err(error) => Loaded {
-            specs: builtins(bin_dir),
-            problems: vec![format!("Cannot read {}: {error}", path.display())],
-        },
+        Ok(text) => {
+            let mut loaded = parse_workers(&text, root, bin_dir);
+            loaded.problems = loaded
+                .problems
+                .into_iter()
+                .map(|problem| format!("{}: {problem}", path.display()))
+                .collect();
+            loaded
+        }
+        Err(error) => plain(vec![format!("Cannot read {}: {error}", path.display())]),
     }
 }
 
 /// `hearth check`: the same parse as the hub, but any problem is an error.
-pub fn check_workers(config: &Config) -> Result<usize> {
+pub fn check_workers(config: &Config) -> Result<WorkerTable> {
     let loaded = load_services(config, Path::new("/"));
     ensure!(loaded.problems.is_empty(), "{}", loaded.problems.join("; "));
-    Ok(loaded.specs.iter().filter(|spec| !spec.builtin).count())
+    Ok(WorkerTable {
+        services: loaded
+            .specs
+            .into_iter()
+            .filter(|spec| !spec.builtin)
+            .collect(),
+        private: loaded.private,
+    })
 }
 
 pub fn default_socket() -> Result<PathBuf> {
@@ -563,6 +614,7 @@ struct Service {
     idle_since: Option<Instant>,
     dropped: u32,
     dropped_logged: Option<Instant>,
+    last_drop: String,
 }
 
 impl Service {
@@ -583,6 +635,7 @@ impl Service {
             idle_since: None,
             dropped: 0,
             dropped_logged: None,
+            last_drop: String::new(),
         }
     }
 
@@ -617,17 +670,34 @@ impl Service {
 
     fn note_dropped(&mut self, why: &str) {
         self.dropped += 1;
-        if self
-            .dropped_logged
-            .is_none_or(|at| at.elapsed() >= LOG_INTERVAL)
+        self.last_drop = why.into();
+        self.log_dropped(false);
+    }
+
+    /// Logs the dropped-line count at most once per `LOG_INTERVAL`, or at once
+    /// when `force`d, so the tail of a burst is reported after drops stop.
+    fn log_dropped(&mut self, force: bool) {
+        if self.dropped == 0
+            || !(force
+                || self
+                    .dropped_logged
+                    .is_none_or(|at| at.elapsed() >= LOG_INTERVAL))
         {
-            log(format!(
-                "{}: dropped {} worker line(s), last: {why}",
-                self.spec.name, self.dropped
-            ));
-            self.dropped = 0;
-            self.dropped_logged = Some(Instant::now());
+            return;
         }
+        log(format!(
+            "{}: dropped {} worker line(s), last: {}",
+            self.spec.name, self.dropped, self.last_drop
+        ));
+        self.dropped = 0;
+        self.dropped_logged = Some(Instant::now());
+    }
+
+    fn drop_log_due(&self) -> Option<Instant> {
+        (self.dropped > 0).then(|| {
+            self.dropped_logged
+                .map_or_else(Instant::now, |at| at + LOG_INTERVAL)
+        })
     }
 }
 
@@ -765,14 +835,19 @@ impl Hub {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
-        let config = Config::resolve(options.config.as_deref())?;
+        let config = Config::resolve(options.config.as_deref()).unwrap_or_else(|error| {
+            log(format!(
+                "ERROR: config unusable, serving the built-in services only: {error:#}"
+            ));
+            Config::neutral()
+        });
         let bin_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_owned))
             .unwrap_or_default();
         let loaded = load_services(&config, &bin_dir);
         for problem in &loaded.problems {
-            log(format!("workers.json: {problem}"));
+            log(format!("ERROR: {problem}"));
         }
         let mut hub = Self {
             services: loaded.specs.into_iter().map(Service::new).collect(),
@@ -908,6 +983,9 @@ impl Hub {
             if let Some(at) = service.restart_at {
                 consider(at);
             }
+            if let Some(at) = service.drop_log_due() {
+                consider(at);
+            }
             if let Some(at) = service.idle_since
                 && service.running()
             {
@@ -1024,6 +1102,9 @@ impl Hub {
     }
 
     fn send_event(&mut self, sub: u32, frame: Frame) {
+        if self.doomed.contains(&sub) {
+            return;
+        }
         let Some(conn) = self.conns.get_mut(&sub) else {
             return;
         };
@@ -1955,6 +2036,7 @@ impl Hub {
     }
 
     fn tick_service(&mut self, index: usize, now: Instant) {
+        self.services[index].log_dropped(false);
         if let Some(worker) = self.services[index].worker.as_mut() {
             match worker.child.try_wait() {
                 Ok(Some(status)) => {
@@ -2012,6 +2094,7 @@ impl Hub {
         self.conns.clear();
         let _ = fs::remove_file(&self.socket);
         for service in &mut self.services {
+            service.log_dropped(true);
             if let Some(worker) = service.worker.as_mut() {
                 worker.stdin = None;
             }

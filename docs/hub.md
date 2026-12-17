@@ -334,6 +334,12 @@ Policies:
 - `workers`: new services. Fields: `argv` (required, 1–64 strings),
   `class` (required), `policy` (default `resident`), `idle_ms` (on-demand only,
   1000–3600000), `retain` and `release_line` (lease only).
+- An entry without `class` is a private worker, run only by a panel controller
+  and never by the hub: `argv` (required) and `oneshot` (boolean, default
+  false) are its only fields. The hub, `hearth check` (`hub::check_workers`) and
+  the panel host (`workers-from-config`) read the same file; the hub ignores
+  private entries beyond validating them. The old unversioned
+  `{name:{argv,...}}` form is rejected.
 - `builtins`: may set only `policy` of a built-in, so a desktop without
   Syncthing can disable it. Every other built-in field is fixed.
 - Names match `[a-z][a-z0-9-]{0,31}`. A `workers` name equal to a built-in is
@@ -471,6 +477,7 @@ service has its own reader that never waits on a client.
 | Slow client                           | Observations coalesce; ordered overflow or a 10 s write stall disconnects that client only                    |
 | Client protocol error                 | `error` reply, connection kept; an oversize line disconnects                                                  |
 | `workers.json` invalid                | Logged; built-ins run                                                                                         |
+| Config root broken or without `config.scm` | Logged as `ERROR`; the hub ignores the config and serves the built-ins                                   |
 | Worker binary missing                 | Spawn failure counts as an exit; `worker{state:"stopped",error}` and backoff                                   |
 | SIGTERM to the hub                    | Stops accepting, closes clients, stops every worker with the worker stop sequence, then exits                  |
 

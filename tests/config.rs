@@ -1,6 +1,9 @@
 use std::{ffi::OsString, fs, path::PathBuf};
 
-use hearth::config::{CORE_COLORS, Config, PanelSurface, WorkerPolicy};
+use hearth::{
+    config::{CORE_COLORS, Config, PanelAlign, PanelSurface},
+    hub::Policy,
+};
 
 struct Dir(PathBuf);
 
@@ -132,24 +135,43 @@ fn valid_data_files_pass_check() {
     dir.write("tokens.json", &tokens_json(None));
     dir.write(
         "workers.json",
-        r#"{"tasks":{"argv":["bin/tasks","--x"],"policy":"resident"},"odd":{"argv":["/bin/true"],"policy":"on-demand"}}"#,
+        r#"{"version":1,"workers":{"jobs":{"argv":["bin/tasks","--x"],"class":"shared"},"odd":{"argv":["/bin/true"],"class":"shared","policy":"on-demand"},"media-action":{"argv":["bin/act"],"oneshot":true}}}"#,
     );
     let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
     let report = config.check().expect("valid");
-    assert_eq!((report.panels, report.colors, report.workers), (2, 12, 2));
+    assert_eq!((report.panels, report.colors, report.workers), (2, 12, 3));
     let panels = config.panels().expect("panels");
     assert_eq!(panels.0["audio"].surface, PanelSurface::Popout);
+    assert_eq!(panels.0["audio"].align, PanelAlign::Top);
     let workers = config.workers().expect("workers");
-    assert_eq!(workers.0["tasks"].policy, WorkerPolicy::Resident);
     let root = config.root().expect("root");
+    let find = |name: &str| workers.services.iter().find(|spec| spec.name == name);
+    assert_eq!(find("jobs").expect("jobs").policy, Policy::Resident);
     assert_eq!(
-        workers.0["tasks"].resolved_argv(root)[0],
-        root.join("bin/tasks")
+        find("jobs").expect("jobs").argv[0],
+        root.join("bin/tasks").into_os_string()
     );
-    assert_eq!(
-        workers.0["odd"].resolved_argv(root)[0],
-        OsString::from("/bin/true")
+    assert_eq!(find("odd").expect("odd").policy, Policy::OnDemand);
+    assert_eq!(workers.private.len(), 1);
+    assert!(workers.private[0].oneshot);
+}
+
+#[test]
+fn panel_align_is_top_or_center() {
+    let dir = Dir::valid();
+    dir.write(
+        "panels.json",
+        r#"{"a":{"surface":"popout","align":"center","max_width":1,"max_height":1},"b":{"surface":"popout","max_width":1,"max_height":1}}"#,
     );
+    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
+    let panels = config.panels().expect("panels");
+    assert_eq!(panels.0["a"].align, PanelAlign::Center);
+    assert_eq!(panels.0["b"].align, PanelAlign::Top);
+    dir.write(
+        "panels.json",
+        r#"{"a":{"surface":"popout","align":"middle","max_width":1,"max_height":1}}"#,
+    );
+    assert!(config.panels().is_err());
 }
 
 #[test]
@@ -176,10 +198,18 @@ fn malformed_data_files_fail_check() {
             r#"{"a":{"surface":"popout","max_width":1,"max_height":1,"x":1}}"#,
         ),
         ("panels.json", "[]"),
-        ("workers.json", r#"{"w":{"argv":[],"policy":"resident"}}"#),
+        ("workers.json", r#"{"w":{"argv":["x"],"class":"shared"}}"#),
         (
             "workers.json",
-            r#"{"w":{"argv":["x"],"policy":"sometimes"}}"#,
+            r#"{"version":1,"workers":{"w":{"argv":[],"class":"shared"}}}"#,
+        ),
+        (
+            "workers.json",
+            r#"{"version":1,"workers":{"w":{"argv":["x"],"class":"shared","policy":"sometimes"}}}"#,
+        ),
+        (
+            "workers.json",
+            r#"{"version":1,"workers":{"w":{"argv":["x"],"policy":"resident"}}}"#,
         ),
         ("tokens.json", r#"{"colors":{}}"#),
     ];

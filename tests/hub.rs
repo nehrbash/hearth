@@ -1059,12 +1059,127 @@ fn check_fails_on_any_workers_problem() -> Result<()> {
         dir.join("workers.json"),
         r#"{"version":1,"workers":{"ok":{"argv":["/w"],"class":"shared"}}}"#,
     )?;
-    assert_eq!(check_workers(&config)?, 1);
+    assert_eq!(check_workers(&config)?.len(), 1);
     fs::write(
         dir.join("workers.json"),
         r#"{"version":1,"workers":{"audio":{"argv":["/w"],"class":"shared"}}}"#,
     )?;
     assert!(check_workers(&config).is_err());
+    fs::write(dir.join("workers.json"), r#"{"w":{"argv":["/w"]}}"#)?;
+    assert!(check_workers(&config).is_err(), "unversioned flat form");
     fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn workers_without_a_class_are_private_to_panels() {
+    let text = json!({
+        "version": 1,
+        "workers": {
+            "media-action": {"argv": ["bin/act", "--once"], "oneshot": true},
+            "audio": {"argv": ["/abs/w"]},
+            "plain": {"argv": ["/abs/w"], "oneshot": false},
+            "bad-policy": {"argv": ["/abs/w"], "policy": "resident"},
+            "bad-flag": {"argv": ["/abs/w"], "oneshot": "yes"},
+            "up": {"argv": ["../w"]},
+        },
+    })
+    .to_string();
+    let loaded = parse_workers(&text, Path::new("/cfg"), Path::new("/bin-dir"));
+    let names: Vec<&str> = loaded.private.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["audio", "media-action", "plain"]);
+    let action = &loaded.private[1];
+    assert_eq!(action.argv, ["bin/act", "--once"]);
+    assert!(action.oneshot);
+    assert!(!loaded.private[2].oneshot);
+    assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+    assert_eq!(loaded.specs.len(), builtins(Path::new("/bin-dir")).len());
+}
+
+#[test]
+fn a_broken_config_root_still_serves_the_built_ins() -> Result<()> {
+    for setup in ["missing-config-scm", "not-a-directory", "dangling"] {
+        let dir = std::env::temp_dir().join(format!(
+            "hearth-hub-broken-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        let root = dir.join("cfg");
+        match setup {
+            "missing-config-scm" => {
+                fs::create_dir(&root)?;
+                fs::write(
+                    root.join("workers.json"),
+                    r#"{"version":1,"workers":{"x":{"argv":["/bin/true"],"class":"shared"}}}"#,
+                )?;
+            }
+            "not-a-directory" => fs::write(&root, "")?,
+            _ => std::os::unix::fs::symlink(dir.join("gone"), &root)?,
+        }
+        let socket = dir.join("run/hub.sock");
+        let mut hub = Command::new(env!("CARGO_BIN_EXE_hearth-hub"))
+            .arg("--config")
+            .arg(&root)
+            .arg("--socket")
+            .arg(&socket)
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Start hearth-hub")?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && UnixStream::connect(&socket).is_err() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut client = Client::connect(&socket)?;
+        let hello = client.hello();
+        let _ = hub.kill();
+        let mut log = String::new();
+        if let Some(mut stderr) = hub.stderr.take() {
+            stderr.read_to_string(&mut log)?;
+        }
+        let _ = hub.wait();
+        let _ = fs::remove_dir_all(&dir);
+        let hello = hello.with_context(|| format!("{setup}: no hello; log: {log}"))?;
+        let names: Vec<&str> = hello["services"]
+            .as_array()
+            .context("services")?
+            .iter()
+            .filter_map(|service| service["name"].as_str())
+            .collect();
+        assert!(names.contains(&"hyprland"), "{setup}: {names:?}");
+        assert!(!names.contains(&"x"), "{setup}: config extension loaded");
+        assert!(log.contains("ERROR"), "{setup}: not logged loudly: {log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stalled_subscriber_is_cut_off_and_the_others_keep_flowing() -> Result<()> {
+    let harness = Harness::start(standard_workers())?;
+    let (mut stalled, _) = harness.hello()?;
+    stalled.subscribe_observed("obs")?;
+    let (mut healthy, _) = harness.hello()?;
+    healthy.subscribe_observed("obs")?;
+    let started = Instant::now();
+    harness.touch("go")?;
+    let mut last = 0;
+    while last != 2000 {
+        let frame = healthy.wait_for(|f| f["type"] == "observation")?;
+        last = frame["body"]["n"].as_u64().unwrap_or(0);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "The healthy subscriber was held up"
+    );
+    // The stalled client has not read since it subscribed, so its socket
+    // buffer is full and its write has made no progress for the stall window.
+    thread::sleep(
+        Duration::from_secs(11)
+            .checked_sub(started.elapsed())
+            .unwrap_or_default(),
+    );
+    assert!(stalled.eof()?, "The stalled subscriber stayed connected");
+    healthy.send(&json!({"type": "ping"}))?;
+    healthy.wait_for(|f| f["type"] == "pong")?;
     Ok(())
 }

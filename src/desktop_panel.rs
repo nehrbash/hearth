@@ -17,6 +17,7 @@ use crate::{
     window_host,
 };
 
+use crate::config::PanelAlign;
 pub use crate::config::PanelSpec as PanelEntry;
 pub use crate::config::PanelSurface as Surface;
 
@@ -59,6 +60,7 @@ impl Manifest {
                         name.to_owned(),
                         PanelEntry {
                             surface,
+                            align: PanelAlign::default(),
                             max_width,
                             max_height,
                             min_width: (name == "cheatsheet").then_some(840),

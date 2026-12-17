@@ -20,6 +20,8 @@
 (define max-frame (+ 1048576 4096))
 (define max-body 16384)
 (define max-id 116)
+(define max-queued-frames 256)
+(define max-queued-bytes (* 4 1024 1024))
 (define hello-deadline-ms 2000)
 (define backoff-min-ms 100)
 (define backoff-max-ms 5000)
@@ -97,6 +99,14 @@
   (set-client-out! c (append (client-out c)
                              (list (cons* (string->utf8 (string-append (scm->json-string value) "\n"))
                                           0 id)))))
+
+;; The hub stops reading a client it has stalled on, so actions and lines are
+;; refused rather than queued without bound until it disconnects.
+(define (queue-full? c)
+  (let ((out (client-out c)))
+    (or (>= (length out) max-queued-frames)
+        (>= (fold (lambda (entry total) (+ total (bytevector-length (car entry)))) 0 out)
+            max-queued-bytes))))
 
 (define (would-block? key args)
   (and (eq? key 'system-error)
@@ -417,6 +427,7 @@
      ((not (valid-body? body)) (reject "Invalid action body"))
      ((not (hub-client-connected? c)) (reject "Hub unavailable"))
      ((not (member service (client-wanted c))) (reject "Not subscribed"))
+     ((queue-full? c) (reject "Hub is not reading; queue full"))
      (else
       (hash-set! (client-pending c) request-id (cons service #f))
       (enqueue! c `(("type" . "action") ("service" . ,service)
@@ -443,10 +454,11 @@
   #t)
 
 ;; Writes one body to a leased service. Returns #f without sending when the
-;; hub is away, the lease is not held or the body is invalid.
+;; hub is away, the lease is not held, the body is invalid or the output queue
+;; is full.
 (define (hub-client-line! c service body)
   (and (hub-client-connected? c) (member service (client-leased c))
-       (valid-body? body)
+       (valid-body? body) (not (queue-full? c))
        (begin (enqueue! c `(("type" . "line") ("service" . ,service) ("body" . ,body)) #f)
               (flush! c)
               #t)))

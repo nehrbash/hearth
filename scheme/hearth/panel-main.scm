@@ -16,9 +16,8 @@
   ((socket name . rest)
    (match (options rest)
      ((bin config anchor)
-      ;; Workers resolve their programs through this when a panel names them by role.
-      (when bin (setenv "HEARTH_BIN" bin))
-      (run-panel name #:socket socket #:config-dir config #:anchor anchor #:channel "desktop")
+      (run-panel name #:socket socket #:config-dir config #:bin-dir bin #:anchor anchor
+                 #:channel "desktop")
       (exit 0))))
   (_ (format (current-error-port) "Usage: panel-main.scm SOCKET NAME [--bin DIR] [--config DIR] [--anchor O E X Y W H]\n")
      (exit 2)))
