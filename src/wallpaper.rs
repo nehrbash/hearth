@@ -30,10 +30,12 @@ pub fn selection_file() -> Result<PathBuf> {
         .join("hearth/wallpaper/path.txt"))
 }
 
-/// Burl's selection, read while Hearth has none of its own so switching
-/// shells keeps the current wallpaper.
-pub fn burl_selection_file() -> Option<PathBuf> {
-    state_home().map(|state| state.join("burl/wallpaper/path.txt"))
+/// Another desktop's selection file, from `HEARTH_WALLPAPER_FALLBACK`, read
+/// while Hearth has none of its own so switching shells keeps the wallpaper.
+pub fn fallback_selection_file() -> Option<PathBuf> {
+    std::env::var_os("HEARTH_WALLPAPER_FALLBACK")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// The absolute path a selection file names, if it names one.
@@ -52,7 +54,7 @@ pub fn current_selection(file: &Path) -> Option<PathBuf> {
     if file.exists() {
         return read(file);
     }
-    burl_selection_file().and_then(|burl| read(&burl))
+    fallback_selection_file().and_then(|other| read(&other))
 }
 
 pub fn write_selection(file: &Path, image: &Path) -> Result<()> {
