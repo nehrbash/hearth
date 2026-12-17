@@ -354,6 +354,15 @@ Producers using `asset` or `source` list `asset` or `image_source` in
 `required_capabilities`: a renderer without them rejects the hello instead of drawing
 nodes it would misread.
 
+## Producer liveness
+
+A renderer started with `--layer` watches the owner of its channel. The owner
+sends `{"type":"ping"}` (no reply) at least every 250 ms; any baseline or patch
+also counts. After `--stall-timeout` (default 2 s, `off` disables it) of
+silence the renderer marks the channel stale, kills the producer through a pidfd
+taken from the owner's baseline connection, and after a further 500 ms dims the
+scene and draws a stale marker. Other renderers accept and ignore `ping`.
+
 ## Overlay suspension
 
 The private stage control socket accepts `{"command":"suspend"}` to unmap the

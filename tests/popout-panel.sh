@@ -5,7 +5,7 @@
 set -eu
 bin=$1
 output=$(hyprctl -j monitors | grep -o '"name": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-HEARTH_PANEL_ANCHOR="$output 64 200" "$bin/hearth" panel capture &
+"$bin/hearth" panel capture --anchor "$output" right 1856 188 64 24 &
 panel=$!
 for _ in $(seq 50); do
   hyprctl layers | grep -q 'namespace: hearth-stage' && break

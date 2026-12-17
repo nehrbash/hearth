@@ -285,22 +285,26 @@ pub struct CapturePaths {
 }
 
 impl CapturePaths {
-    /// Captures are cached in `$HEARTH_SCREENSHOT_CACHE`, else
-    /// `$XDG_CACHE_HOME/hearth/screenshots`, and saved to
-    /// `$HEARTH_SCREENSHOT_DIR`, else `$XDG_PICTURES_DIR/Screenshots`.
-    pub fn from_env() -> Result<Self> {
+    /// Captures are cached in `cache`, else the settings', else
+    /// `$XDG_CACHE_HOME/hearth/screenshots`, and saved to `saved`, else the
+    /// settings', else `$XDG_PICTURES_DIR/Screenshots`.
+    pub fn resolve(
+        cache: Option<PathBuf>,
+        saved: Option<PathBuf>,
+        settings: &crate::config::Settings,
+    ) -> Result<Self> {
         let home = std::env::var_os("HOME").context("HOME is unavailable")?;
         let nonempty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-        let cache = nonempty("HEARTH_SCREENSHOT_CACHE")
-            .map(PathBuf::from)
+        let cache = cache
+            .or_else(|| settings.screenshot_cache.clone())
             .unwrap_or_else(|| {
                 nonempty("XDG_CACHE_HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(&home).join(".cache"))
                     .join("hearth/screenshots")
             });
-        let saved = nonempty("HEARTH_SCREENSHOT_DIR")
-            .map(PathBuf::from)
+        let saved = saved
+            .or_else(|| settings.screenshot_dir.clone())
             .unwrap_or_else(|| {
                 nonempty("XDG_PICTURES_DIR")
                     .map(PathBuf::from)

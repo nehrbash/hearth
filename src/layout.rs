@@ -189,7 +189,9 @@ impl Anchor {
         let axis = |i: usize| {
             let start = self.within[i];
             let end = start + self.within[i + 2] - size[i];
+            // A centred odd size would land on a half pixel and blur the frame's edges.
             (self.point[i] - self.align[i] * size[i])
+                .round()
                 .min(end)
                 .max(start)
         };

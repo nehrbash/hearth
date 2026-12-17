@@ -11,48 +11,25 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{config::Config, wayland::Shutdown, window_host};
+use crate::{
+    config::Config,
+    wayland::{Edge, Shutdown},
+    window_host,
+};
 
 pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive]] [-- ARGS...]";
 pub const BAR_USAGE: &str = "hearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]";
 
 const BAR_SCRIPT: &str = "bar.scm";
 const DEFAULT_BAR_THICKNESS: u32 = 60;
+/// A layer controller that stays silent this long is killed and its surface dimmed.
+const STALL_TIMEOUT: &str = "2s";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     Window,
     Overlay,
     Layer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl Edge {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Edge::Left => "left",
-            Edge::Right => "right",
-            Edge::Top => "top",
-            Edge::Bottom => "bottom",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        Ok(match value {
-            "left" => Edge::Left,
-            "right" => Edge::Right,
-            "top" => Edge::Top,
-            "bottom" => Edge::Bottom,
-            other => bail!("Unknown edge: {other}"),
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +170,7 @@ impl RunSpec {
                 if layer.exclusive {
                     out.push("--exclusive".into());
                 }
+                out.extend(["--stall-timeout", STALL_TIMEOUT].map(OsString::from));
             }
             (Surface::Overlay, _) => {
                 out.extend(["--stage", "--stage-visible", "--stage-exit-on-hide"].map(Into::into));
@@ -224,13 +202,7 @@ impl RunSpec {
             out.push("--stage-control".into());
             out.push(control.into());
         }
-        out.extend(self.config.child_args());
-        if let Some(assets) = self.config.assets_dir() {
-            out.extend(["--asset-root".into(), assets.into_os_string()]);
-        }
-        if let Some(shaders) = self.config.shaders_dir() {
-            out.extend(["--shader-root".into(), shaders.into_os_string()]);
-        }
+        out.extend(self.config.renderer_args());
         out
     }
 
@@ -279,16 +251,38 @@ pub fn run(spec: &RunSpec) -> Result<()> {
         "Cannot start renderer",
     )?;
     let controller = window_host::Process::spawn(
-        Command::new("guile")
-            .arg("--no-auto-compile")
+        window_host::guile_command(&modules, &spec.config)?
             .arg(&spec.script)
             .args(spec.controller_args(&socket, &control, bin))
-            .envs(spec.config.guile_env(&modules))
             .stdin(Stdio::null()),
         Duration::from_secs(3),
         "Cannot start controller",
     )?;
     window_host::supervise(vec![renderer, controller], &shutdown, "Run")
+}
+
+/// Loads the root as a panel controller does and fails when `panels.json`
+/// names a panel that `config.scm` never registers. A neutral config has
+/// nothing to check.
+pub fn check_registry(config: &Config) -> Result<()> {
+    let Some(root) = config.root() else {
+        return Ok(());
+    };
+    let executable = std::env::current_exe()?;
+    let modules = window_host::scheme_directory(&executable)?;
+    let output = window_host::guile_command(&modules, config)?
+        .arg(modules.join("hearth/check-main.scm"))
+        .arg(root)
+        .stdin(Stdio::null())
+        .output()
+        .context("Cannot run guile to check the config")?;
+    ensure!(
+        output.status.success(),
+        "Config {} does not load: {}",
+        root.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 /// `hearth bar`: the config's bar controller on a layer surface.
@@ -383,6 +377,8 @@ mod tests {
                 "--thickness",
                 "32",
                 "--exclusive",
+                "--stall-timeout",
+                "2s",
                 "--monitor",
                 "DP-1",
                 "--channel",

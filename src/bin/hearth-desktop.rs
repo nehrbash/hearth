@@ -19,7 +19,6 @@ const MAX_KEYBINDS_FILE: usize = 512 * 1024;
 const MAX_KEYBINDS_ENTRIES: usize = 1024;
 const TASK_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-// Same commands as Burl's session config defaults; suspend has no Burl command.
 // elogind provides power actions on Guix; there is no systemctl or logout executable.
 const SESSION_ACTIONS: &[(&str, &[&str])] = &[
     ("lock", &["loginctl", "lock-session"]),
@@ -34,8 +33,10 @@ const MAX_TASK_ACTIONS_FILE: usize = 64 * 1024;
 /// point derives from the config root.
 #[derive(Default)]
 struct Sources {
+    config: Option<PathBuf>,
     keybinds: Option<PathBuf>,
     task_actions: Option<PathBuf>,
+    inline_task_actions: std::collections::BTreeMap<String, String>,
 }
 
 static SOURCES: OnceLock<Sources> = OnceLock::new();
@@ -49,9 +50,12 @@ fn parse_sources(arguments: &[String]) -> Result<Sources> {
     let mut rest = arguments.iter();
     while let Some(flag) = rest.next() {
         let slot = match flag.as_str() {
+            "--config" => &mut sources.config,
             "--keybinds" => &mut sources.keybinds,
             "--task-actions" => &mut sources.task_actions,
-            _ => anyhow::bail!("Usage: hearth-desktop [--keybinds FILE] [--task-actions FILE]"),
+            _ => anyhow::bail!(
+                "Usage: hearth-desktop [--config DIR] [--keybinds FILE] [--task-actions FILE]"
+            ),
         };
         *slot = Some(PathBuf::from(
             rest.next()
@@ -61,10 +65,28 @@ fn parse_sources(arguments: &[String]) -> Result<Sources> {
     Ok(sources)
 }
 
+/// Fills what the flags left unset from the config root's settings.
+fn with_settings(mut sources: Sources) -> Result<Sources> {
+    let settings = hearth::config::Config::resolve(sources.config.as_deref())?.settings()?;
+    sources.keybinds = sources.keybinds.or(settings.keybinds);
+    if sources.task_actions.is_none() {
+        sources.task_actions = settings.task_actions;
+        sources.inline_task_actions = settings.inline_task_actions;
+    }
+    Ok(sources)
+}
+
 /// Maps an action name to the Emacs expression the file binds it to; the panel
 /// only names an action and never sends Lisp.
-fn task_expression(file: Option<&PathBuf>, action: &str) -> Result<String> {
-    let file = file.context("No task actions are configured")?;
+fn task_expression(
+    file: Option<&PathBuf>,
+    inline: &std::collections::BTreeMap<String, String>,
+    action: &str,
+) -> Result<String> {
+    let Some(file) = file else {
+        ensure!(!inline.is_empty(), "No task actions are configured");
+        return inline.get(action).cloned().context("Unknown task action");
+    };
     let handle = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -396,7 +418,11 @@ fn run_session_action(action: &str) -> Result<Value> {
 }
 
 fn run_task_action(action: &str) -> Result<Value> {
-    let expression = task_expression(sources().task_actions.as_ref(), action)?;
+    let expression = task_expression(
+        sources().task_actions.as_ref(),
+        &sources().inline_task_actions,
+        action,
+    )?;
     let mut child = Command::new("emacsclient")
         .args(["--timeout=5", "-e", &expression])
         .stdin(Stdio::null())
@@ -518,7 +544,7 @@ fn main() {
         }
         return;
     }
-    match parse_sources(&arguments) {
+    match parse_sources(&arguments).and_then(with_settings) {
         Ok(parsed) => {
             let _ = SOURCES.set(parsed);
         }
@@ -566,20 +592,20 @@ mod tests {
         let file = directory.join("tasks.json");
         std::fs::write(&file, r#"{"stop":"(my/stop)"}"#).expect("write");
         assert_eq!(
-            task_expression(Some(&file), "stop").expect("known"),
+            task_expression(Some(&file), &Default::default(), "stop").expect("known"),
             "(my/stop)"
         );
-        assert!(task_expression(Some(&file), "other").is_err());
-        assert!(task_expression(None, "stop").is_err());
+        assert!(task_expression(Some(&file), &Default::default(), "other").is_err());
+        assert!(task_expression(None, &Default::default(), "stop").is_err());
         std::fs::write(&file, "[1]").expect("write");
-        assert!(task_expression(Some(&file), "stop").is_err());
+        assert!(task_expression(Some(&file), &Default::default(), "stop").is_err());
         let padded = format!(
             r#"{{"stop":"(my/stop)"}}{}"#,
             " ".repeat(MAX_TASK_ACTIONS_FILE)
         );
         std::fs::write(&file, padded).expect("write");
-        assert!(task_expression(Some(&file), "stop").is_err());
-        assert!(task_expression(Some(&directory), "stop").is_err());
+        assert!(task_expression(Some(&file), &Default::default(), "stop").is_err());
+        assert!(task_expression(Some(&directory), &Default::default(), "stop").is_err());
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

@@ -32,7 +32,32 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 
-const USAGE: &str = "hearth-wallpaper [run] | set IMAGE | get | serve";
+const USAGE: &str =
+    "hearth-wallpaper [--config DIR] [--fallback-selection FILE] [run] | set IMAGE | get | serve";
+
+static FALLBACK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+fn current(file: &Path) -> Option<PathBuf> {
+    wallpaper::current_selection(file, FALLBACK.get().and_then(|path| path.as_deref()))
+}
+
+/// Removes the config flags from `arguments` and records the fallback selection.
+fn configure(arguments: &mut Vec<String>) -> Result<()> {
+    let mut take = |flag: &str| -> Result<Option<PathBuf>> {
+        let Some(at) = arguments.iter().position(|argument| argument == flag) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(at + 1 < arguments.len(), "{flag} needs a value");
+        let value = arguments.remove(at + 1);
+        arguments.remove(at);
+        Ok(Some(value.into()))
+    };
+    let config = take("--config")?;
+    let fallback = take("--fallback-selection")?;
+    let settings = hearth::config::Config::resolve(config.as_deref())?.settings()?;
+    let _ = FALLBACK.set(fallback.or(settings.wallpaper_fallback));
+    Ok(())
+}
 /// How often the selection file is re-read.
 const POLL_MS: i32 = 1000;
 
@@ -291,7 +316,7 @@ fn run(selection_file: &Path) -> Result<()> {
         shm,
         pool,
         surfaces: Vec::new(),
-        selection: wallpaper::current_selection(selection_file),
+        selection: current(selection_file),
     };
     events.roundtrip(&mut state)?;
     let outputs: Vec<_> = state.outputs.outputs().collect();
@@ -300,7 +325,7 @@ fn run(selection_file: &Path) -> Result<()> {
     }
     loop {
         events.dispatch_pending(&mut state)?;
-        let selection = wallpaper::current_selection(selection_file);
+        let selection = current(selection_file);
         if selection != state.selection {
             state.selection = selection;
             state.draw_all();
@@ -337,7 +362,7 @@ fn emit(value: &serde_json::Value) -> Result<()> {
 }
 
 fn listing(file: &Path, count: usize, truncated: bool, status: &str) -> serde_json::Value {
-    let current = wallpaper::current_selection(file).map(|path| path.display().to_string());
+    let current = current(file).map(|path| path.display().to_string());
     serde_json::json!({"type": "listing", "current": current, "count": count,
                        "truncated": truncated, "status": status})
 }
@@ -410,27 +435,29 @@ fn serve(file: &Path) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let result = wallpaper::selection_file().and_then(|file| {
-        match arguments
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [] | ["run"] => run(&file),
-            ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
-            ["serve"] => serve(&file),
-            ["get"] => {
-                match wallpaper::current_selection(&file) {
-                    Some(path) => println!("{}", path.display()),
-                    None => bail!("No wallpaper selected"),
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    let result = configure(&mut arguments)
+        .and_then(|()| wallpaper::selection_file())
+        .and_then(|file| {
+            match arguments
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [] | ["run"] => run(&file),
+                ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
+                ["serve"] => serve(&file),
+                ["get"] => {
+                    match current(&file) {
+                        Some(path) => println!("{}", path.display()),
+                        None => bail!("No wallpaper selected"),
+                    }
+                    Ok(())
                 }
-                Ok(())
+                _ => bail!("Usage: {USAGE}"),
             }
-            _ => bail!("Usage: {USAGE}"),
-        }
-    });
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -74,7 +74,16 @@ pub enum Edge {
 }
 
 impl Edge {
-    fn parse(value: &str) -> Result<Self> {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
         match value {
             "left" => Ok(Self::Left),
             "right" => Ok(Self::Right),
@@ -252,7 +261,12 @@ fn apply_with_overlay(
             Err(error) => eprintln!("liveness: overlay dropped: {error}"),
         }
     }
-    interactive.apply(base).map(|_| ())
+    // The base scene passed channel validation, so a failure here is a resource
+    // problem (an asset that changed on disk); the last frame stays up.
+    if let Err(error) = interactive.apply(base) {
+        eprintln!("scene not applied, keeping the last frame: {error:#}");
+    }
+    Ok(())
 }
 
 /// Pixel rectangles `[x, y, w, h]` rounded outward so the region never clips a control.
@@ -292,6 +306,7 @@ pub struct SurfaceOptions {
     pub snapshot: Option<Snapshot>,
     pub listen: Option<PathBuf>,
     pub layer: Option<LayerOptions>,
+    pub assets: Option<Arc<crate::resources::AssetRoots>>,
 }
 
 impl Default for SurfaceOptions {
@@ -313,6 +328,7 @@ impl Default for SurfaceOptions {
             snapshot: None,
             listen: None,
             layer: None,
+            assets: None,
         }
     }
 }
@@ -437,10 +453,20 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         .as_ref()
         .map(SnapshotListener::bind)
         .transpose()?;
+    let heartbeat = Arc::new(Heartbeat::new());
     let channel_listener = options
         .channel_socket
         .as_ref()
-        .map(crate::channels::ChannelListener::bind)
+        .map(|path| {
+            crate::channels::ChannelListener::bind_with(
+                path,
+                options.assets.clone(),
+                options
+                    .layer
+                    .is_some()
+                    .then(|| (heartbeat.clone(), options.channel.clone())),
+            )
+        })
         .transpose()?;
     let channel_mode = channel_listener.is_some();
     let mut snapshots = SnapshotStore::default();
@@ -566,7 +592,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         liveness: layer_mode
             .then(|| options.layer.as_ref().and_then(|layer| layer.stall_timeout))
             .map(|timeout| Liveness::new(timeout, Instant::now())),
-        heartbeat: Arc::new(Heartbeat::new()),
+        heartbeat,
         appearance: if layer_mode {
             Appearance::NoBaseline { message: false }
         } else {
@@ -579,7 +605,8 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         layer_output: target.clone(),
         selected_channel: options.channel,
         channel_state: None,
-        interactive: channel_mode.then(crate::interactive::InteractiveScene::new),
+        interactive: channel_mode
+            .then(|| crate::interactive::InteractiveScene::with_assets(options.assets.clone())),
         workspace_mode,
         workspace_feed,
         workspace_actions,
@@ -1908,8 +1935,8 @@ impl PointerHandler for App {
                                 {
                                     let anchor = self
                                         .tray_item_at(event.position)
-                                        .map(|item| item.bounds.y + item.bounds.height / 2.0)
-                                        .and_then(|y| self.panel_anchor(y));
+                                        .map(|item| (item.bounds.y, item.bounds.height))
+                                        .and_then(|(y, height)| self.panel_anchor(y, height));
                                     self.spawn_panel(
                                         "tray",
                                         Some(format!("{}\n{}", request.service, request.path)),
@@ -2175,20 +2202,30 @@ impl App {
             .workspace_controls
             .iter()
             .find(|control| control.kind == kind)
-            .and_then(|control| self.panel_anchor(control.bounds.y + control.bounds.height / 2.0));
+            .and_then(|control| self.panel_anchor(control.bounds.y, control.bounds.height));
         self.spawn_panel(name, None, anchor);
     }
 
-    /// "OUTPUT BAR_WIDTH Y": the bar's output, its width, and the bar-local
-    /// height a popout centres on, for `hearth panel` to open beside the bar.
-    fn panel_anchor(&self, y: f32) -> Option<String> {
+    /// `hearth panel --anchor` values: the bar's output, its right edge, and
+    /// the control's rectangle (the bar's full width at the control's height).
+    fn panel_anchor(&self, y: f32, height: f32) -> Option<Vec<String>> {
         let output = self.layer_output.as_ref()?;
-        let name = self.outputs.info(output)?.name?;
-        Some(format!("{name} {} {}", self.config.width, y.round()))
+        let info = self.outputs.info(output)?;
+        let name = info.name?;
+        let bar = self.config.width as i32;
+        let output_width = info.logical_size.map_or(bar, |(width, _)| width);
+        Some(vec![
+            name,
+            "right".to_owned(),
+            (output_width - bar).max(0).to_string(),
+            y.to_string(),
+            bar.to_string(),
+            height.to_string(),
+        ])
     }
 
     /// `tray_menu` is "SERVICE\nPATH" of an item whose menu the tray panel opens.
-    fn spawn_panel(&mut self, name: &str, tray_menu: Option<String>, anchor: Option<String>) {
+    fn spawn_panel(&mut self, name: &str, tray_menu: Option<String>, anchor: Option<Vec<String>>) {
         self.reap_panel_children();
         if self.panel_children.len() >= MAX_PANEL_CHILDREN {
             eprintln!("Panel launch limit reached");
@@ -2202,10 +2239,10 @@ impl App {
                 if let Some(menu) = &tray_menu {
                     command.env("HEARTH_TRAY_MENU", menu);
                 }
-                match &anchor {
-                    Some(anchor) => command.env("HEARTH_PANEL_ANCHOR", anchor),
-                    None => command.env_remove("HEARTH_PANEL_ANCHOR"),
-                };
+                if let Some(anchor) = &anchor {
+                    command.arg("--anchor").args(anchor);
+                }
+                command.env_remove("HEARTH_PANEL_ANCHOR");
                 command.spawn().map_err(anyhow::Error::from)
             });
         match result {

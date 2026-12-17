@@ -10,13 +10,48 @@ use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-const USAGE: &str = "hearth-guix serve | run ID";
+const USAGE: &str = "hearth-guix [--config DIR] [--defaults FILE] serve | run ID";
+
+/// The defaults file for this process and the runners it starts.
+static DEFAULTS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+/// The config flags a runner needs to load the same actions as its server.
+static RUNNER_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn defaults() -> Option<&'static Path> {
+    DEFAULTS.get().and_then(|path| path.as_deref())
+}
+
+/// Removes `--config DIR` and `--defaults FILE` and records the defaults file.
+fn configure(arguments: &mut Vec<String>) -> Result<()> {
+    let mut take = |flag: &str| -> Result<Option<PathBuf>> {
+        let Some(at) = arguments.iter().position(|argument| argument == flag) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(at + 1 < arguments.len(), "{flag} needs a value");
+        let value = arguments.remove(at + 1);
+        arguments.remove(at);
+        Ok(Some(value.into()))
+    };
+    let config = take("--config")?;
+    let flag = take("--defaults")?;
+    let mut forwarded = Vec::new();
+    for (name, value) in [("--config", &config), ("--defaults", &flag)] {
+        if let Some(value) = value {
+            forwarded.push(name.to_owned());
+            forwarded.push(value.to_string_lossy().into_owned());
+        }
+    }
+    let _ = RUNNER_ARGS.set(forwarded);
+    let settings = hearth::config::Config::resolve(config.as_deref())?.settings()?;
+    let _ = DEFAULTS.set(flag.or(settings.guix_defaults));
+    Ok(())
+}
 const POLL: Duration = Duration::from_millis(500);
 
 fn emit(value: &Value) -> Result<()> {
@@ -35,7 +70,7 @@ fn run(id: &str) -> Result<()> {
     let env = &process_env;
     let dir = state_dir(env)?;
     fs::create_dir_all(&dir)?;
-    let (actions, _) = guix_actions::load_actions(env, guix_system())?;
+    let (actions, _) = guix_actions::load_actions(env, guix_system(), defaults())?;
     let action = actions
         .iter()
         .find(|action| action.id == id)
@@ -126,6 +161,7 @@ fn running_status(dir: &Path) -> Option<Status> {
 
 fn spawn_runner(id: &str) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
+    command.args(RUNNER_ARGS.get().into_iter().flatten());
     command
         .args(["run", id])
         .stdin(Stdio::null())
@@ -197,7 +233,7 @@ fn handle(
 fn serve() -> Result<()> {
     let env = &process_env;
     let dir = state_dir(env)?;
-    let known = match guix_actions::load_actions(env, guix_system()) {
+    let known = match guix_actions::load_actions(env, guix_system(), defaults()) {
         Ok((actions, file)) => {
             if actions.is_empty() {
                 emit(&json!({"type": "actions", "actions": [],
@@ -241,17 +277,19 @@ fn serve() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let result = match arguments
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["serve"] => serve(),
-        ["run", id] => run(id),
-        _ => Err(anyhow::anyhow!("Usage: {USAGE}")),
-    };
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    let result = configure(&mut arguments).and_then(|()| {
+        match arguments
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["serve"] => serve(),
+            ["run", id] => run(id),
+            _ => Err(anyhow::anyhow!("Usage: {USAGE}")),
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

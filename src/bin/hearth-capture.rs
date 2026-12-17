@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use hearth::{
     capture::{CaptureAgent, CapturePaths, CaptureResult, SystemCommandRunner},
+    config::Config,
     services::ServiceEnvelope,
     stage_overlay,
 };
@@ -314,17 +315,30 @@ fn read_line(stdin: i32, stop_fd: i32, pending: &mut Vec<u8>) -> Result<Option<V
 }
 
 fn run() -> Result<()> {
+    const USAGE: &str = "Usage: hearth-capture [--once] [--config DIR] [--cache DIR] [--saved DIR]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
-        println!("Usage: hearth-capture [--once]");
+        println!("{USAGE}");
         return Ok(());
     }
-    ensure!(
-        args.is_empty() || args == ["--once"],
-        "Usage: hearth-capture [--once]"
-    );
-    let once = args == ["--once"];
-    let paths = CapturePaths::from_env()?;
+    let (mut once, mut config, mut cache, mut saved) = (false, None, None, None::<PathBuf>);
+    let mut rest = args.into_iter();
+    while let Some(flag) = rest.next() {
+        let mut value = |what: &str| {
+            rest.next()
+                .map(PathBuf::from)
+                .with_context(|| format!("{flag} needs {what}\n{USAGE}"))
+        };
+        match flag.as_str() {
+            "--once" => once = true,
+            "--config" => config = Some(value("a directory")?),
+            "--cache" => cache = Some(value("a directory")?),
+            "--saved" => saved = Some(value("a directory")?),
+            _ => anyhow::bail!("{USAGE}"),
+        }
+    }
+    let settings = Config::resolve(config.as_deref())?.settings()?;
+    let paths = CapturePaths::resolve(cache, saved, &settings)?;
     let mut agent = CaptureAgent::new(paths, SystemCommandRunner);
     let (signal_read, signal_write) = UnixStream::pair()?;
     let mut handlers = Vec::new();

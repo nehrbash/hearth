@@ -11,11 +11,13 @@ whatever surface it gets.
 | audio, bluetooth, notifications, tray, media, network, display, capture, dashboard | Popout beside the bar when the bar opens them; otherwise a window |
 | cheatsheet, reminders, session, share | Window |
 
-The bar opens a popout by setting `HEARTH_PANEL_ANCHOR` to
-`OUTPUT BAR_WIDTH Y`: the bar's output, its width, and the vertical centre of
-the clicked control. The panel then renders as a transparent overlay on that
-output at three-quarter scale, to the left of the right-edge bar and centred
-on `Y`, clamped 8 px inside the output. A click outside the card or Escape
+The bar opens a popout with `hearth panel NAME --anchor OUTPUT EDGE X Y W H`:
+the bar's output and edge (`left|right|top|bottom`) and the activating
+control's rectangle in output logical pixels. With a config root whose
+`panels.json` exists, the panel host places the popout on the side away from
+the edge. The built-in panels (`desktop-ui.scm`) place only beside a
+right-edge bar, through a legacy bridge that passes the bar width and the
+control's vertical centre; other edges get a centred panel. A click outside the card or Escape
 closes it. Without a valid anchor the same panel opens as an ordinary window.
 
 A panel whose root node carries `layout` (see [the protocol](protocol.md#layout))

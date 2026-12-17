@@ -1,0 +1,537 @@
+%%%% Starting test conversation-window-lifecycle
+Group begin: conversation-window-lifecycle
+Test begin:
+  test-name: "launch returns before readiness"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 50
+  source-form: (test-equal "launch returns before readiness" (quote started) (launch! st "one" "origin" "session" launcher))
+Test end:
+  result-kind: pass
+  actual-value: started
+  expected-value: started
+Test begin:
+  test-name: "missing readiness does not block polling"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 55
+  source-form: (test-assert "missing readiness does not block polling" (< (- (clock) start) 0.75))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "pending host remains registered"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 56
+  source-form: (test-assert "pending host remains registered" (and (= 1 (length (windows st))) (not (control entry))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "repeated pending click keeps same host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 57
+  source-form: (test-equal "repeated pending click keeps same host" (quote retained) (launch! st "one" "origin" "session" launcher))
+Test end:
+  result-kind: pass
+  actual-value: retained
+  expected-value: retained
+Test begin:
+  test-name: "pending click does not spawn"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 58
+  source-form: (test-equal "pending click does not spawn" 1 launches)
+Test end:
+  result-kind: pass
+  actual-value: 1
+  expected-value: 1
+Test begin:
+  test-name: "partial readiness stays pending"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 61
+  source-form: (test-assert "partial readiness stays pending" (not (control entry)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "completed readiness dirties scene"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 63
+  source-form: (test-assert "completed readiness dirties scene" (poll! st))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "readiness retains private control endpoint"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 64
+  source-form: (test-equal "readiness retains private control endpoint" socket-path (control entry))
+Test end:
+  result-kind: pass
+  actual-value: "/tmp/hcw-czXEqZ/hearth/conversations/mock/ctl.sock"
+  expected-value: "/tmp/hcw-czXEqZ/hearth/conversations/mock/ctl.sock"
+Test begin:
+  test-name: "hidden busy draft remains registered"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 67
+  source-form: (test-assert "hidden busy draft remains registered" (and (eq? entry (car (windows st))) (not (assoc-ref (flags entry) "visible")) (assoc-ref (flags entry) "busy") (assoc-ref (flags entry) "draft")))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "sidebar exposes the retained window identity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 74
+  source-form: (test-assert "sidebar exposes the retained window identity" (any (lambda (action) (equal? (cdr action) (quote (conversation window "one" "origin" "session")))) actions))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "sidebar surfaces permission attention"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 76
+  source-form: (test-assert "sidebar surfaces permission attention" (any (lambda (node) (equal? (ui-field node "text") "Chat needs you")) (vector->list nodes)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "hidden host click reuses retained identity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 78
+  source-form: (test-equal "hidden host click reuses retained identity" (quote retained) (launch! st "one" "origin" "session" launcher))
+Test end:
+  result-kind: pass
+  actual-value: retained
+  expected-value: retained
+Test begin:
+  test-name: "show does not spawn another controller"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 79
+  source-form: (test-equal "show does not spawn another controller" 1 launches)
+Test end:
+  result-kind: pass
+  actual-value: 1
+  expected-value: 1
+Test begin:
+  test-name: "show connects to advertised socket"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 80
+  source-form: (test-assert "show connects to advertised socket" (pair? (car (select (list listener) (quote ()) (quote ()) 0))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "show uses native control protocol"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 83
+  source-form: (test-equal "show uses native control protocol" "show" (ui-field (ui-read-json wire 0) "command"))
+Test end:
+  result-kind: pass
+  actual-value: "show"
+  expected-value: "show"
+Test begin:
+  test-name: "missing show reply does not block stage"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 85
+  source-form: (test-assert "missing show reply does not block stage" (< (- (clock) start) 0.75))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "show acknowledgement closes temporary socket"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 88
+  source-form: (test-assert "show acknowledgement closes temporary socket" (not ((@@ (stage-ui) chat-window-show-port) entry)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "show state updates retained entry"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 92
+  source-form: (test-assert "show state updates retained entry" (assoc-ref (flags entry) "visible"))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "show timeout keeps controller and draft host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 96
+  source-form: (test-assert "show timeout keeps controller and draft host" (memq entry (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: (#<<chat-window> pid: 22937 key: ("one" "origin" "session") port: #<input-output: socket 16> wire: #<<wire> port: #<input-output: socket 16> pending: #vu8()> started: 29064291/125000000 control: "/tmp/hcw-czXEqZ/hearth/conversations/mock/ctl.sock" state: (("busy" . #t) ("draft" . #t) ("attention" . #f) ("visible" . #t)) show-port: #f show-wire: #f show-sent: #f show-start: -691010659/250000000>)
+Test begin:
+  test-name: "show timeout closes temporary socket"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 97
+  source-form: (test-assert "show timeout closes temporary socket" (not ((@@ (stage-ui) chat-window-show-port) entry)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "show timeout does not attach modal"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 99
+  source-form: (test-assert "show timeout does not attach modal" (not (conversation-open? (stage-conversation st))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "different session gets its own host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 103
+  source-form: (test-equal "different session gets its own host" (quote started) (launch! st "one" "origin" "other" launcher))
+Test end:
+  result-kind: pass
+  actual-value: started
+  expected-value: started
+Test begin:
+  test-name: "different origin gets its own host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 104
+  source-form: (test-equal "different origin gets its own host" (quote started) (launch! st "one" "other" "session" launcher))
+Test end:
+  result-kind: pass
+  actual-value: started
+  expected-value: started
+Test begin:
+  test-name: "fourth pending host fits capacity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 105
+  source-form: (test-equal "fourth pending host fits capacity" (quote started) (launch! st "four" "origin" #f launcher))
+Test end:
+  result-kind: pass
+  actual-value: started
+  expected-value: started
+Test begin:
+  test-name: "capacity includes pending and retained hosts"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 106
+  source-form: (test-equal "capacity includes pending and retained hosts" (quote full) (launch! st "five" "origin" #f launcher))
+Test end:
+  result-kind: pass
+  actual-value: full
+  expected-value: full
+Test begin:
+  test-name: "capacity refusal does not spawn"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 107
+  source-form: (test-equal "capacity refusal does not spawn" 4 launches)
+Test end:
+  result-kind: pass
+  actual-value: 4
+  expected-value: 4
+Test begin:
+  test-name: "capacity dispatch reports refusal"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 109
+  source-form: (test-assert "capacity dispatch reports refusal" (string-contains (stage-notice st) "Four chats"))
+Test end:
+  result-kind: pass
+  actual-value: 0
+Test begin:
+  test-name: "capacity dispatch keeps all retained identities"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 110
+  source-form: (test-equal "capacity dispatch keeps all retained identities" 4 (length (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: 4
+  expected-value: 4
+Test begin:
+  test-name: "capacity refusal does not open a duplicate modal"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 111
+  source-form: (test-assert "capacity refusal does not open a duplicate modal" (not (conversation-open? (stage-conversation st))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "EOF changes scene"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 113
+  source-form: (test-assert "EOF changes scene" (poll! st))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "EOF retains the announced host within capacity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 114
+  source-form: (test-equal "EOF retains the announced host within capacity" 4 (length (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: 4
+  expected-value: 4
+Test begin:
+  test-name: "EOF closes lifecycle FD"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 115
+  source-form: (test-assert "EOF closes lifecycle FD" (port-closed? ((@@ (stage-ui) chat-window-port) entry)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "EOF preserves cached draft and control metadata"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 116
+  source-form: (test-assert "EOF preserves cached draft and control metadata" (and (equal? socket-path (control entry)) (assoc-ref (flags entry) "draft") (assoc-ref (flags entry) "busy")))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "EOF keeps host process alive"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 119
+  source-form: (test-assert "EOF keeps host process alive" (not (throws? (lambda () (kill ((@@ (stage-ui) chat-window-pid) entry) 0)))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "EOF reports unavailable status"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 121
+  source-form: (test-assert "EOF reports unavailable status" (string-contains (stage-notice st) "status connection was lost"))
+Test end:
+  result-kind: pass
+  actual-value: 5
+Test begin:
+  test-name: "EOF host still occupies its capacity slot"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 122
+  source-form: (test-equal "EOF host still occupies its capacity slot" (quote full) (launch! st "five" "origin" #f launcher))
+Test end:
+  result-kind: pass
+  actual-value: full
+  expected-value: full
+Test begin:
+  test-name: "EOF host reopens through its retained control identity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 123
+  source-form: (test-equal "EOF host reopens through its retained control identity" (quote retained) (launch! st "one" "origin" "session" launcher))
+Test end:
+  result-kind: pass
+  actual-value: retained
+  expected-value: retained
+Test begin:
+  test-name: "EOF host receives native show request"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 127
+  source-form: (test-equal "EOF host receives native show request" "show" (ui-field (ui-read-json wire 0) "command"))
+Test end:
+  result-kind: pass
+  actual-value: "show"
+  expected-value: "show"
+Test begin:
+  test-name: "EOF reopen does not spawn another host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 130
+  source-form: (test-equal "EOF reopen does not spawn another host" 4 launches)
+Test end:
+  result-kind: pass
+  actual-value: 4
+  expected-value: 4
+Test begin:
+  test-name: "child exit removes exactly its registry entry"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 138
+  source-form: (test-equal "child exit removes exactly its registry entry" 3 (length (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: 3
+  expected-value: 3
+Test begin:
+  test-name: "child exit is reaped by registry"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 139
+  source-form: (test-assert "child exit is reaped by registry" (catch (quote system-error) (lambda () (waitpid pid WNOHANG) #f) (lambda (key . args) (= ECHILD (system-error-errno (cons key args))))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "valid runtime path accepted"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 142
+  source-form: (test-assert "valid runtime path accepted" ((@@ (stage-ui) chat-control-path?) socket-path))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "symlink control directory rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 146
+  source-form: (test-assert "symlink control directory rejected" (not ((@@ (stage-ui) chat-control-path?) (string-append alias "/ctl.sock"))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "unsafe control path rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 150
+  source-form: (test-assert "unsafe control path rejected" (not ((@@ (stage-ui) chat-control-path?) path)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "unsafe control path rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 150
+  source-form: (test-assert "unsafe control path rejected" (not ((@@ (stage-ui) chat-control-path?) path)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "unsafe control path rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 150
+  source-form: (test-assert "unsafe control path rejected" (not ((@@ (stage-ui) chat-control-path?) path)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "unsafe control path rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 150
+  source-form: (test-assert "unsafe control path rejected" (not ((@@ (stage-ui) chat-control-path?) path)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "incomplete metadata rejected"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 154
+  source-form: (test-assert "incomplete metadata rejected" (throws? (lambda () ((@@ (stage-ui) chat-window-flags) (quote ((busy . #f)))))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "generation replacement clears workspace UI"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 176
+  source-form: (test-assert "generation replacement clears workspace UI" (not (assq (quote workspace-only) (stage-ui st))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "generation replacement preserves registered host objects"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 177
+  source-form: (test-assert "generation replacement preserves registered host objects" (eq? registered (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "generation replacement preserves reaper tracking"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 178
+  source-form: (test-assert "generation replacement preserves reaper tracking" (eq? reapers (stage-chat-reapers st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "generation replacement preserves hidden draft and controller metadata"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 179
+  source-form: (test-assert "generation replacement preserves hidden draft and controller metadata" (and (memq retained (windows st)) (assoc-ref (flags retained) "draft") (assoc-ref (flags retained) "busy") (not (assoc-ref (flags retained) "visible")) (equal? ((@@ (stage-ui) chat-window-key) retained) (quote ("retained" "origin" "exact-session")))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "generation replacement retains pending and reaping capacity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 183
+  source-form: (test-equal "generation replacement retains pending and reaping capacity" (quote full) (launch! st "overflow" "origin" #f launcher))
+Test end:
+  result-kind: pass
+  actual-value: full
+  expected-value: full
+Test begin:
+  test-name: "generation replacement cannot spawn past capacity"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 185
+  source-form: (test-equal "generation replacement cannot spawn past capacity" count launches)
+Test end:
+  result-kind: pass
+  actual-value: 8
+  expected-value: 8
+Test begin:
+  test-name: "invalid status update retains announced host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 193
+  source-form: (test-assert "invalid status update retains announced host" (memq entry (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: (#<<chat-window> pid: 22945 key: ("bad-update" "origin" #f) port: #<closed: file 7fb842990690> wire: #<<wire> port: #<closed: file 7fb842990690> pending: #vu8()> started: 30103911/125000000 control: "/tmp/hcw-czXEqZ/hearth/conversations/mock/ctl.sock" state: (("busy" . #t) ("draft" . #t) ("attention" . #f) ("visible" . #f)) show-port: #f show-wire: #f show-sent: #f show-start: #f>)
+Test begin:
+  test-name: "invalid status update disables its reader"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 194
+  source-form: (test-assert "invalid status update disables its reader" (port-closed? ((@@ (stage-ui) chat-window-port) entry)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "invalid status update preserves prior metadata"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 196
+  source-form: (test-assert "invalid status update preserves prior metadata" (assoc-ref (flags entry) "busy"))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "disabled reader does not repeat dirty notifications"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 197
+  source-form: (test-assert "disabled reader does not repeat dirty notifications" (not (poll! st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "startup EOF clears pending entry"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 202
+  source-form: (test-assert "startup EOF clears pending entry" (null? (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "startup EOF opens modal fallback"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 203
+  source-form: (test-assert "startup EOF opens modal fallback" (conversation-open? (stage-conversation st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "startup timeout clears partial-frame host"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 216
+  source-form: (test-assert "startup timeout clears partial-frame host" (null? (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "startup timeout opens modal fallback"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 217
+  source-form: (test-assert "startup timeout opens modal fallback" (conversation-open? (stage-conversation st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "invalid startup endpoint removed"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 222
+  source-form: (test-assert "invalid startup endpoint removed" (null? (windows st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "startup failure preserves modal fallback"
+  source-file: "conversation_window_lifecycle.scm"
+  source-line: 223
+  source-form: (test-assert "startup failure preserves modal fallback" (conversation-open? (stage-conversation st)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Group end: conversation-window-lifecycle
+# of expected passes      64

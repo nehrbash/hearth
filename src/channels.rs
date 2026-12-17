@@ -1,5 +1,6 @@
 use crate::{
     interactive::Validated,
+    liveness::{Heartbeat, ProducerHandle},
     resources::{AssetRoots, Waker},
     scene::ImageAsset,
 };
@@ -145,6 +146,16 @@ impl ChannelListener {
         path: impl AsRef<Path>,
         assets: Option<Arc<AssetRoots>>,
     ) -> io::Result<Self> {
+        Self::bind_with(path, assets, None)
+    }
+    /// Like [`Self::bind_with_assets`]. With `watch`, the owner of the named channel keeps
+    /// the heartbeat alive with `ping` or any update, and its baseline names the process
+    /// the renderer may kill when the beats stop.
+    pub fn bind_with(
+        path: impl AsRef<Path>,
+        assets: Option<Arc<AssetRoots>>,
+        watch: Option<(Arc<Heartbeat>, String)>,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let parent = path
             .parent()
@@ -188,7 +199,7 @@ impl ChannelListener {
                     notify,
                     &stopped,
                     &shared,
-                    assets,
+                    Extras { assets, watch },
                     waker,
                 )
             })?;
@@ -650,15 +661,52 @@ fn publish(store: &BTreeMap<String, Stored>, mailbox: &Mutex<Mailbox>, notify: &
     let _ = notify.write(&[1]);
 }
 
+/// Beats for an update its owner committed to the watched channel; a baseline also
+/// names the process to kill when the beats stop. Held updates commit late, so both
+/// commit paths call this.
+fn note_committed(
+    watch: Option<&(Arc<Heartbeat>, String)>,
+    store: &BTreeMap<String, Stored>,
+    channel: &str,
+    kind: &str,
+    client: u64,
+    socket: &UnixStream,
+) {
+    let Some((heartbeat, selected)) = watch else {
+        return;
+    };
+    if channel != selected
+        || !store
+            .get(channel)
+            .is_some_and(|stored| stored.owner == Some(client))
+    {
+        return;
+    }
+    heartbeat.beat();
+    if kind == "baseline" {
+        match ProducerHandle::from_peer(socket) {
+            Ok(handle) => heartbeat.adopt(handle),
+            Err(error) => eprintln!("liveness: cannot track producer: {error}"),
+        }
+    }
+}
+
+/// What a listener adds to the plain channel protocol.
+struct Extras {
+    assets: Option<Arc<AssetRoots>>,
+    watch: Option<(Arc<Heartbeat>, String)>,
+}
+
 fn run(
     listener: UnixListener,
     wake: UnixStream,
     notify: UnixStream,
     stop: &AtomicBool,
     mailbox: &Mutex<Mailbox>,
-    assets: Option<Arc<AssetRoots>>,
+    extras: Extras,
     waker: Waker,
 ) {
+    let Extras { assets, watch } = extras;
     let session_id = format!(
         "{}-{}",
         std::process::id(),
@@ -894,6 +942,14 @@ fn run(
                             };
                             match outcome {
                                 Applied::Done(channel) => {
+                                    note_committed(
+                                        watch.as_ref(),
+                                        &store,
+                                        &channel,
+                                        kind,
+                                        client.id,
+                                        &client.socket,
+                                    );
                                     changed.insert(channel);
                                     client.queue(ack(&value, None), None)?;
                                 }
@@ -936,6 +992,15 @@ fn run(
                             } else {
                                 client
                                     .queue(json!({"type":"subscribed","channel":channel}), None)?;
+                            }
+                        }
+                        "ping" => {
+                            if let Some((heartbeat, selected)) = &watch
+                                && store
+                                    .get(selected)
+                                    .is_some_and(|stored| stored.owner == Some(client.id))
+                            {
+                                heartbeat.beat();
                             }
                         }
                         _ => anyhow::bail!("Unsupported message type"),
@@ -985,6 +1050,20 @@ fn run(
                         continue;
                     }
                     Ok(Applied::Done(channel)) => {
+                        if let Some(client) = clients.iter().find(|c| c.id == entry.client) {
+                            note_committed(
+                                watch.as_ref(),
+                                &store,
+                                &channel,
+                                entry
+                                    .value
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                client.id,
+                                &client.socket,
+                            );
+                        }
                         changed.insert(channel);
                         ack(&entry.value, None)
                     }

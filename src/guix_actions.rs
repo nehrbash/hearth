@@ -103,10 +103,6 @@ fn nonempty(env: Env, name: &str) -> Option<String> {
     env(name).filter(|value| !value.is_empty())
 }
 
-/// Read after `HEARTH_DEFAULTS_FILE` so a desktop that still exports it keeps
-/// its actions.
-const LEGACY_DEFAULTS_ENV: &str = "BURL_DEFAULTS_FILE";
-
 pub fn config_file(env: Env) -> Result<PathBuf> {
     let base = match nonempty(env, "XDG_CONFIG_HOME") {
         Some(dir) => PathBuf::from(dir),
@@ -138,13 +134,15 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 /// The configured actions and the config path to name when there are none.
-pub fn load_actions(env: Env, guix_system: bool) -> Result<(Vec<Action>, PathBuf)> {
+pub fn load_actions(
+    env: Env,
+    guix_system: bool,
+    defaults_file: Option<&Path>,
+) -> Result<(Vec<Action>, PathBuf)> {
     let file = config_file(env)?;
     let own = read_optional(&file)?;
-    let defaults_file =
-        nonempty(env, "HEARTH_DEFAULTS_FILE").or_else(|| nonempty(env, LEGACY_DEFAULTS_ENV));
     let defaults = match (&own, defaults_file) {
-        (None, Some(path)) => read_optional(Path::new(&path))?,
+        (None, Some(path)) => read_optional(path)?,
         _ => None,
     };
     let actions = actions_from_texts(own.as_deref(), defaults.as_deref(), guix_system)?;
@@ -426,41 +424,23 @@ mod tests {
     }
 
     #[test]
-    fn defaults_file_is_found_by_either_environment_name() {
+    fn defaults_file_is_read_only_without_an_own_config() {
         let root =
             std::env::temp_dir().join(format!("hearth-guix-defaults-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create root");
-        let write = |name: &str, id: &str| {
-            let path = root.join(name);
-            fs::write(
-                &path,
-                format!(
-                    r#"{{"guix":{{"actions":[{{"id":"{id}","label":"L","command":["x"]}}]}}}}"#
-                ),
-            )
-            .expect("write defaults");
-            path.display().to_string()
-        };
-        let (new, legacy) = (write("new.json", "new"), write("legacy.json", "legacy"));
+        let defaults = root.join("defaults.json");
+        fs::write(
+            &defaults,
+            r#"{"guix":{"actions":[{"id":"d","label":"L","command":["x"]}]}}"#,
+        )
+        .expect("write defaults");
         let home = root.display().to_string();
-        let load = |new: Option<&str>, legacy: Option<&str>| {
-            let (new, legacy, home) = (
-                new.map(String::from),
-                legacy.map(String::from),
-                home.clone(),
-            );
-            let env = move |name: &str| match name {
-                "HOME" => Some(home.clone()),
-                "HEARTH_DEFAULTS_FILE" => new.clone(),
-                "BURL_DEFAULTS_FILE" => legacy.clone(),
-                _ => None,
-            };
-            load_actions(&env, true).map(|(actions, _)| actions)
-        };
-        assert_eq!(load(Some(&new), Some(&legacy)).expect("both")[0].id, "new");
-        assert_eq!(load(None, Some(&legacy)).expect("legacy")[0].id, "legacy");
-        assert!(load(None, None).expect("neither").is_empty());
+        let env = move |name: &str| (name == "HOME").then(|| home.clone());
+        let (actions, _) = load_actions(&env, true, Some(&defaults)).expect("defaults");
+        assert_eq!(actions[0].id, "d");
+        let (none, _) = load_actions(&env, true, None).expect("none");
+        assert!(none.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

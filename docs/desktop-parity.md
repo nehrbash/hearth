@@ -54,9 +54,10 @@ existing conversation and launcher models. Clipboard history uses `cliphist`;
 emoji search uses Burl's catalog. Window startup, shutdown and permission-target
 identity remain part of their integration gate.
 
-The keybind cheatsheet reads `$XDG_STATE_HOME/burl/keybinds.json`, which the
-compositor configuration generates, since Lua callbacks do not retain
-descriptions in `hyprctl binds`. It never executes a binding.
+The keybind cheatsheet reads the file named by `--keybinds FILE` (or `keybinds`
+in the config root's `settings.json`; `$XDG_STATE_HOME/hearth/keybinds.json`
+otherwise), which the compositor configuration generates, since Lua callbacks
+do not retain descriptions in `hyprctl binds`. It never executes a binding.
 
 The reminders panel renders the Emacs task observer (`hearth-tasks --observe`)
 and offers four actions, each a fixed `emacsclient -e` call into the Emacs task

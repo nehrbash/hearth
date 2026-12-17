@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use hearth::{
@@ -7,10 +7,8 @@ use hearth::{
     gpu::Gpu,
     panel,
     protocol::Snapshot,
-    render,
-    runner::Edge,
-    scene,
-    wayland::{SurfaceOptions, run},
+    render, scene,
+    wayland::{LayerOptions, SurfaceOptions, run},
     workspace_panel,
     workspaces::{Instance, WorkspaceSnapshot},
 };
@@ -113,14 +111,14 @@ fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
 }
 
 /// Accepts only an optional `--config DIR` and resolves it.
-// TODO: panel and conversation entry points take the Config once
-// desktop_panel and conversation_window do; until then it is validated only.
 fn resolve_trailing_config(args: impl Iterator<Item = String>, usage: &str) -> Result<Config> {
     let mut rest = args.collect::<Vec<_>>();
     let config = take_config(&mut rest)?;
     anyhow::ensure!(rest.is_empty(), "{usage}");
     Config::resolve(config.as_deref())
 }
+
+const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom).\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive]] [-- ARGS...]\n  Starts a renderer and a Guile controller together.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
@@ -131,7 +129,9 @@ fn main() -> Result<()> {
     if raw.peek().is_some_and(|first| first == "check") {
         raw.next();
         let config = resolve_trailing_config(raw, "hearth check [--config DIR]")?;
-        println!("{}", config.check()?);
+        let report = config.check()?;
+        hearth::runner::check_registry(&config)?;
+        println!("{report}");
         return Ok(());
     }
     if raw.peek().is_some_and(|first| first == "run") {
@@ -161,8 +161,13 @@ fn main() -> Result<()> {
             rest.next().is_none(),
             "conversation-window accepts participant, origin, and optional session"
         );
-        Config::resolve(config.as_deref())?;
-        return hearth::conversation_window::run(&participant, &origin, session.as_deref());
+        let config = Config::resolve(config.as_deref())?;
+        return hearth::conversation_window::run(
+            &participant,
+            &origin,
+            session.as_deref(),
+            &config,
+        );
     }
     if raw.peek().is_some_and(|first| first == "text-layout") {
         anyhow::ensure!(
@@ -199,11 +204,8 @@ fn main() -> Result<()> {
     let mut config_root: Option<PathBuf> = None;
     let mut asset_root: Option<PathBuf> = None;
     let mut shader_root: Option<PathBuf> = None;
-    let mut layer = false;
-    let mut layer_edge: Option<Edge> = None;
-    let mut layer_thickness: Option<u32> = None;
-    let mut layer_exclusive = false;
-    let mut args = std::env::args().skip(1);
+    let all_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = all_args.iter().cloned();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" | "--ui-socket" => {
@@ -295,20 +297,11 @@ fn main() -> Result<()> {
                         .into(),
                 )
             }
-            "--layer" => layer = true,
-            "--edge" => {
-                layer_edge = Some(Edge::parse(
-                    &args.next().context("--edge requires a side")?,
-                )?)
+            "--layer" | "--exclusive" => {}
+            "--edge" | "--thickness" | "--stall-timeout" => {
+                args.next()
+                    .with_context(|| format!("{arg} requires a value"))?;
             }
-            "--thickness" => {
-                layer_thickness = Some(
-                    args.next()
-                        .context("--thickness requires pixels")?
-                        .parse()?,
-                )
-            }
-            "--exclusive" => layer_exclusive = true,
             "--owner-controls" => options.owner_controls = true,
             "--stage" => stage = true,
             "--window" => {
@@ -336,19 +329,16 @@ fn main() -> Result<()> {
                 )
             }
             "--help" | "-h" => {
-                println!(
-                    "hearth [--scene | --animate | --state FILE] [--view zones|activity|owner|scene] [--owner-controls] [--listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nDesktop panels: hearth panel apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|clipboard|emoji.\nWorkspace bar: --workspaces [--monitor NAME] [--hyprland-instance SIG], or --workspace-state FILE --snapshot PNG [--monitor NAME].\nInteractive: --listen SOCKET [--channel NAME] [--size WIDTHxHEIGHT] (--ui-socket is an alias). Legacy snapshots: --legacy-listen SOCKET.\nText layout: hearth text-layout < REQUEST.json (batch wrap/measure with the native fonts).\nStage overlay: --stage [--ui-socket SOCKET] [--channel NAME] [--stage-control SOCKET] [--monitor NAME] [--stage-visible] [--stage-exit-on-hide]; control it with `hearth stage ...` (see `hearth stage`).\nConversation window: hearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR].\nConfig: --config DIR names the config root (default $XDG_CONFIG_HOME/hearth/active); `hearth check [--config DIR]` validates it; `hearth run SCRIPT --surface window|overlay|layer` and `hearth bar --monitor OUT` launch a renderer with a Guile controller.\nOrdinary window: --window TITLE [--size WIDTHxHEIGHT] [--min-size WIDTHxHEIGHT] with the same channel and control sockets; compositor placement and resizing.\nRender a layer-shell surface or a headless PNG. COUNT enables a finite render benchmark. --zones is an alias for --state."
-                );
+                println!("{HELP}");
                 return Ok(());
             }
             _ => bail!("Unknown argument: {arg}"),
         }
     }
-    let config = if config_root.is_some() || layer {
-        Config::resolve(config_root.as_deref())?
-    } else {
-        Config::neutral()
-    };
+    options.layer = LayerOptions::from_args(&all_args)?;
+    if config_root.is_some() || options.layer.is_some() {
+        Config::resolve(config_root.as_deref())?;
+    }
     for (flag, root) in [
         ("--asset-root", &asset_root),
         ("--shader-root", &shader_root),
@@ -362,19 +352,13 @@ fn main() -> Result<()> {
         }
     }
     anyhow::ensure!(
-        layer || (layer_edge.is_none() && layer_thickness.is_none() && !layer_exclusive),
-        "--edge, --thickness and --exclusive require --layer"
+        options.layer.is_none() || !stage,
+        "--layer cannot be combined with --stage or --window"
     );
-    if layer {
-        anyhow::ensure!(
-            layer_edge.is_some() && layer_thickness.is_some_and(|t| (1..=4096).contains(&t)),
-            "--layer requires --edge and --thickness 1..4096"
-        );
-        // TODO: present on a layer surface once wayland.rs can; asset and
-        // shader roots (explicit flags, else the config's) go with it.
-        let _ = (&config, &asset_root, &shader_root);
-        bail!("--layer is not supported by this renderer yet");
-    }
+    let assets = asset_root
+        .map(|root| hearth::resources::AssetRoots::open(&[root]).map(Arc::new))
+        .transpose()?;
+    options.assets = assets.clone();
     anyhow::ensure!(
         window_min_size.is_none() || window_title.is_some(),
         "--min-size requires --window"
@@ -422,6 +406,7 @@ fn main() -> Result<()> {
                 },
                 None => hearth::stage_overlay::Presentation::Overlay,
             },
+            assets,
         });
     }
     anyhow::ensure!(
@@ -474,8 +459,8 @@ fn main() -> Result<()> {
         "Workspace bar cannot be combined with Weft or scene modes"
     );
     anyhow::ensure!(
-        monitor.is_none() || workspace_mode,
-        "--monitor requires a workspace bar"
+        monitor.is_none() || workspace_mode || options.layer.is_some(),
+        "--monitor requires a workspace bar or a layer surface"
     );
     anyhow::ensure!(
         options.hyprland_instance.is_none() || options.workspaces,

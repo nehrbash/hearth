@@ -137,6 +137,19 @@ impl Config {
         }
     }
 
+    /// Flags for a renderer child: the root itself, then the asset and shader
+    /// roots it holds, the only places a renderer reads art from.
+    pub fn renderer_args(&self) -> Vec<OsString> {
+        let mut args = self.child_args();
+        if let Some(assets) = self.assets_dir() {
+            args.extend(["--asset-root".into(), assets.into_os_string()]);
+        }
+        if let Some(shaders) = self.shaders_dir() {
+            args.extend(["--shader-root".into(), shaders.into_os_string()]);
+        }
+        args
+    }
+
     /// Guile search paths for a child: the config's modules shadow the
     /// toolkit's, which shadow anything inherited.
     pub fn guile_env(&self, toolkit_modules: &Path) -> Vec<(OsString, OsString)> {
@@ -192,13 +205,30 @@ impl Config {
         Ok(table)
     }
 
+    pub fn settings_file(&self) -> Option<PathBuf> {
+        self.file("settings.json")
+    }
+
+    /// Paths the generic workers read. A root without `settings.json` has
+    /// none, so each worker uses its Hearth-named default; only the absence
+    /// of any root selects the legacy defaults.
+    pub fn settings(&self) -> Result<Settings> {
+        let Some(root) = &self.root else {
+            return Ok(crate::legacy::deployed_settings());
+        };
+        let Some(path) = self.settings_file() else {
+            return Ok(Settings::default());
+        };
+        let raw: RawSettings = read_json(&path)?;
+        raw.resolve(root, std::env::var_os("HOME").as_deref())
+    }
+
     /// Validates the data files without starting a session.
     pub fn check(&self) -> Result<CheckReport> {
         let panels = self.panels()?;
         let tokens = self.tokens()?;
         let workers = self.workers()?;
-        // TODO: cross-check the panel manifest against `define-panel`
-        // registrations once the Scheme registry exists.
+        self.settings()?;
         Ok(CheckReport {
             root: self.root.clone(),
             panels: panels.0.len(),
@@ -241,7 +271,7 @@ impl std::fmt::Display for CheckReport {
 }
 
 fn default_root(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let base = match xdg_config_home.filter(|value| !value.is_empty()) {
+    let base = match xdg_config_home.filter(|value| Path::new(value).is_absolute()) {
         Some(base) => PathBuf::from(base),
         None => PathBuf::from(home.filter(|value| !value.is_empty())?).join(".config"),
     };
@@ -290,12 +320,26 @@ pub enum PanelSurface {
     Overlay,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PanelSpec {
     pub surface: PanelSurface,
     pub max_width: u32,
     pub max_height: u32,
+    /// Window minimum; the smaller of the maximum and 744x784 when absent.
+    #[serde(default)]
+    pub min_width: Option<u32>,
+    #[serde(default)]
+    pub min_height: Option<u32>,
+}
+
+impl PanelSpec {
+    pub fn minimum(&self) -> (u32, u32) {
+        (
+            self.min_width.unwrap_or(self.max_width.min(744)),
+            self.min_height.unwrap_or(self.max_height.min(784)),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -306,9 +350,14 @@ impl PanelManifest {
     fn validate(&self) -> Result<()> {
         for (name, panel) in &self.0 {
             entry_name(name, "panel")?;
+            let sides = [panel.max_width, panel.max_height]
+                .into_iter()
+                .chain(panel.min_width)
+                .chain(panel.min_height);
             ensure!(
-                (1..=MAX_SURFACE_SIDE).contains(&panel.max_width)
-                    && (1..=MAX_SURFACE_SIDE).contains(&panel.max_height),
+                sides
+                    .into_iter()
+                    .all(|side| (1..=MAX_SURFACE_SIDE).contains(&side)),
                 "Panel {name} size must be 1..{MAX_SURFACE_SIDE} pixels per side"
             );
         }
@@ -401,5 +450,61 @@ impl WorkerTable {
             );
         }
         Ok(())
+    }
+}
+
+/// File locations the generic workers read, derived from `settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub keybinds: Option<PathBuf>,
+    pub task_actions: Option<PathBuf>,
+    /// Task actions compiled in for the legacy defaults, used when `task_actions` is `None`.
+    pub inline_task_actions: BTreeMap<String, String>,
+    pub screenshot_cache: Option<PathBuf>,
+    pub screenshot_dir: Option<PathBuf>,
+    pub wallpaper_fallback: Option<PathBuf>,
+    pub guix_defaults: Option<PathBuf>,
+}
+
+/// `settings.json`: each value is a path that is absolute, `~/…`, or relative
+/// to the config root.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    keybinds: Option<String>,
+    task_actions: Option<String>,
+    screenshot_cache: Option<String>,
+    screenshot_dir: Option<String>,
+    wallpaper_fallback: Option<String>,
+    guix_defaults: Option<String>,
+}
+
+impl RawSettings {
+    fn resolve(self, root: &Path, home: Option<&std::ffi::OsStr>) -> Result<Settings> {
+        let path = |name: &str, value: Option<String>| -> Result<Option<PathBuf>> {
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            ensure!(
+                !value.is_empty() && !value.contains('\0') && value.len() <= 1024,
+                "settings {name} is not a path"
+            );
+            if let Some(rest) = value.strip_prefix("~/") {
+                let home = home
+                    .filter(|home| Path::new(home).is_absolute())
+                    .with_context(|| format!("settings {name} needs HOME"))?;
+                return Ok(Some(Path::new(home).join(rest)));
+            }
+            Ok(Some(root.join(value)))
+        };
+        Ok(Settings {
+            keybinds: path("keybinds", self.keybinds)?,
+            task_actions: path("task_actions", self.task_actions)?,
+            inline_task_actions: BTreeMap::new(),
+            screenshot_cache: path("screenshot_cache", self.screenshot_cache)?,
+            screenshot_dir: path("screenshot_dir", self.screenshot_dir)?,
+            wallpaper_fallback: path("wallpaper_fallback", self.wallpaper_fallback)?,
+            guix_defaults: path("guix_defaults", self.guix_defaults)?,
+        })
     }
 }

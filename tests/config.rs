@@ -208,3 +208,75 @@ fn tokens_need_the_core_set_and_valid_colours() {
     );
     assert!(config.tokens().is_err());
 }
+
+#[test]
+fn renderer_args_carry_the_root_and_its_art_roots() {
+    let dir = Dir::valid();
+    fs::create_dir(dir.0.join("assets")).expect("assets");
+    fs::create_dir(dir.0.join("shaders")).expect("shaders");
+    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
+    let root = fs::canonicalize(&dir.0).expect("canon");
+    let args: Vec<String> = config
+        .renderer_args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let at = |name: &str| root.join(name).display().to_string();
+    assert_eq!(
+        args,
+        [
+            "--config".to_owned(),
+            root.display().to_string(),
+            "--asset-root".to_owned(),
+            at("assets"),
+            "--shader-root".to_owned(),
+            at("shaders"),
+        ]
+    );
+    assert!(Config::neutral().renderer_args().is_empty());
+}
+
+#[test]
+fn a_relative_xdg_config_home_is_ignored() {
+    let dir = Dir::new();
+    let neutral = Config::resolve_with(
+        None,
+        Some(OsString::from("relative")),
+        Some(OsString::from(&dir.0)),
+    )
+    .expect("home fallback");
+    assert_eq!(neutral, Config::neutral());
+}
+
+#[test]
+fn settings_resolve_against_the_root_and_home() {
+    let dir = Dir::valid();
+    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
+    assert_eq!(config.settings().expect("none"), Default::default());
+    dir.write(
+        "settings.json",
+        r#"{"task_actions":"tasks.json","keybinds":"/abs/keys.json","screenshot_cache":"cache"}"#,
+    );
+    let settings = config.settings().expect("settings");
+    let root = config.root().expect("root");
+    assert_eq!(settings.task_actions, Some(root.join("tasks.json")));
+    assert_eq!(settings.keybinds, Some(PathBuf::from("/abs/keys.json")));
+    assert_eq!(settings.screenshot_cache, Some(root.join("cache")));
+    assert!(settings.inline_task_actions.is_empty());
+    assert!(settings.wallpaper_fallback.is_none());
+    dir.write("settings.json", r#"{"bogus":"x"}"#);
+    assert!(config.settings().is_err());
+    dir.write("settings.json", r#"{"keybinds":""}"#);
+    assert!(config.settings().is_err());
+}
+
+#[test]
+fn only_a_missing_root_selects_the_legacy_settings() {
+    let legacy = Config::neutral().settings().expect("legacy");
+    assert_eq!(legacy.inline_task_actions.len(), 4);
+    let dir = Dir::valid();
+    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
+    let configured = config.settings().expect("configured");
+    assert!(configured.inline_task_actions.is_empty());
+    assert!(configured.keybinds.is_none() && configured.wallpaper_fallback.is_none());
+}

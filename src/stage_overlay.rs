@@ -107,6 +107,7 @@ pub struct StageOptions {
     pub start_visible: bool,
     pub exit_on_hide: bool,
     pub presentation: Presentation,
+    pub assets: Option<std::sync::Arc<crate::resources::AssetRoots>>,
 }
 
 fn runtime_directory() -> Result<PathBuf> {
@@ -2587,7 +2588,8 @@ impl ShmHandler for Stage {
 pub fn run(options: StageOptions) -> Result<()> {
     prepare_socket(&options.channel_socket)?;
     let shutdown = Shutdown::new()?;
-    let channel_listener = ChannelListener::bind(&options.channel_socket)?;
+    let channel_listener =
+        ChannelListener::bind_with_assets(&options.channel_socket, options.assets.clone())?;
     let control = ControlServer::bind(&options.control_socket)?;
     let conn = Connection::connect_to_env().context("Cannot connect to Wayland")?;
     let (globals, mut events) = registry_queue_init(&conn)?;
@@ -2651,7 +2653,7 @@ pub fn run(options: StageOptions) -> Result<()> {
     drop(probe_surface);
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
-    let mut interactive = InteractiveScene::new();
+    let mut interactive = InteractiveScene::with_assets(options.assets.clone());
     interactive.enable_focus();
     let (inspection_wake, inspection_notify) = UnixStream::pair()?;
     inspection_wake.set_nonblocking(true)?;

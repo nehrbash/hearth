@@ -185,15 +185,16 @@ emit(row("renderer cold start to first frame (no producer)", times[1:]))
 
 # End to end: the real spawn path, the first frame that carries panel content.
 for panel in panels:
-    env = dict(os.environ, HEARTH_PANEL_ANCHOR=f"{output} 64 120")
+    env = dict(os.environ)
+    anchor = ["--anchor", output, "right", "1856", "108", "64", "24"]
     times = []
     for _ in range(runs + 1):
-        times.append(until_presented([hearth, "panel", panel], env, control,
+        times.append(until_presented([hearth, "panel", panel, *anchor], env, control,
                                      lambda r: r.get("visible") and r.get("presented")))
     emit(row(f"end-to-end hearth panel {panel} (popout)", times[1:]))
 
     peak = []
-    proc = subprocess.Popen([hearth, "panel", panel], env=env, start_new_session=True,
+    proc = subprocess.Popen([hearth, "panel", panel, *anchor], env=env, start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.time() + 20

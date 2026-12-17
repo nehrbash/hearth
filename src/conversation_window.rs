@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{wayland::Shutdown, window_host};
+use crate::{config::Config, wayland::Shutdown, window_host};
 
 fn identity(value: &str, name: &str, limit: usize) -> Result<()> {
     ensure!(
@@ -24,7 +24,7 @@ fn identity(value: &str, name: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn run(participant: &str, origin: &str, session: Option<&str>) -> Result<()> {
+pub fn run(participant: &str, origin: &str, session: Option<&str>, config: &Config) -> Result<()> {
     identity(participant, "participant", 128)?;
     identity(origin, "origin", 128)?;
     if let Some(session) = session {
@@ -95,6 +95,7 @@ pub fn run(participant: &str, origin: &str, session: Option<&str>) -> Result<()>
             .arg(&socket)
             .arg("--stage-control")
             .arg(&control)
+            .args(config.renderer_args())
             .stdin(Stdio::null())
             .stdout(Stdio::null()),
         Duration::from_secs(3),
@@ -107,7 +108,7 @@ pub fn run(participant: &str, origin: &str, session: Option<&str>) -> Result<()>
             "Cannot pass conversation ready descriptor"
         );
     }
-    let mut controller_command = Command::new("guile");
+    let mut controller_command = window_host::guile_command(&modules, config)?;
     controller_command.env_remove("HEARTH_CONVERSATION_READY_FD");
     if let Some(ready) = &ready {
         controller_command.env(
@@ -117,8 +118,6 @@ pub fn run(participant: &str, origin: &str, session: Option<&str>) -> Result<()>
     }
     let controller = window_host::Process::spawn(
         controller_command
-            .args(["--no-auto-compile", "-L"])
-            .arg(&modules)
             .arg(modules.join("conversation-host.scm"))
             .arg(&socket)
             .arg(participant)

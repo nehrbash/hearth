@@ -12,9 +12,10 @@ hearth-wallpaper                           # paint, following the selection
 
 The selection is one absolute path in
 `$XDG_STATE_HOME/hearth/wallpaper/path.txt` (`HEARTH_WALLPAPER_STATE`
-overrides it). While that file does not exist, Burl's
-`$XDG_STATE_HOME/burl/wallpaper/path.txt` is used, so switching shells keeps
-the current wallpaper. The painter re-reads the selection every second.
+overrides it). While that file does not exist, the file named by
+`--fallback-selection FILE` (or `wallpaper_fallback` in the config root's
+`settings.json`) is used, so switching shells keeps the current wallpaper. The
+painter re-reads the selection every second.
 
 ImageMagick's `convert` (`HEARTH_CONVERT` overrides it) decodes and scales the
 first frame, so any format it reads works, including SVG. An unreadable image

@@ -1,0 +1,177 @@
+%%%% Starting test controls
+Group begin: controls
+Test begin:
+  test-name: "Return activates"
+  source-file: "controls.scm"
+  source-line: 4
+  source-form: (test-assert "Return activates" (control-key-activate? (quote ((event . "keypress") (name . "Return")))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "Space activates"
+  source-file: "controls.scm"
+  source-line: 5
+  source-form: (test-assert "Space activates" (control-key-activate? (quote ((event . "keypress") (name . "space") (modifiers . #())))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "held key does not repeat actions"
+  source-file: "controls.scm"
+  source-line: 6
+  source-form: (test-assert "held key does not repeat actions" (not (control-key-activate? (quote ((event . "keypress") (name . "Return") (repeat . #t))))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "modified Enter is not activation"
+  source-file: "controls.scm"
+  source-line: 8
+  source-form: (test-assert "modified Enter is not activation" (not (control-key-activate? (quote ((event . "keypress") (name . "Return") (modifiers . #("ctrl")))))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "typed space is not activation"
+  source-file: "controls.scm"
+  source-line: 10
+  source-form: (test-assert "typed space is not activation" (not (control-key-activate? (quote ((event . "text") (text . " "))))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "scroll container marks its layout"
+  source-file: "controls.scm"
+  source-line: 17
+  source-form: (test-equal "scroll container marks its layout" "scroll" (assq-ref layout (quote overflow)))
+Test end:
+  result-kind: pass
+  actual-value: "scroll"
+  expected-value: "scroll"
+Test begin:
+  test-name: "scroll container is a column"
+  source-file: "controls.scm"
+  source-line: 18
+  source-form: (test-equal "scroll container is a column" "column" (assq-ref layout (quote direction)))
+Test end:
+  result-kind: pass
+  actual-value: "column"
+  expected-value: "column"
+Test begin:
+  test-name: "scroll container keeps caller style"
+  source-file: "controls.scm"
+  source-line: 19
+  source-form: (test-equal "scroll container keeps caller style" 1 (assq-ref layout (quote grow)))
+Test end:
+  result-kind: pass
+  actual-value: 1
+  expected-value: 1
+Test begin:
+  test-name: "scroll container adopts children"
+  source-file: "controls.scm"
+  source-line: 20
+  source-form: (test-equal "scroll container adopts children" "list" (assq-ref (cadr nodes) (quote parent)))
+Test end:
+  result-kind: pass
+  actual-value: "list"
+  expected-value: "list"
+Test begin:
+  test-name: "image is an image node"
+  source-file: "controls.scm"
+  source-line: 23
+  source-form: (test-equal "image is an image node" "image" (assq-ref node (quote kind)))
+Test end:
+  result-kind: pass
+  actual-value: "image"
+  expected-value: "image"
+Test begin:
+  test-name: "image carries its layout"
+  source-file: "controls.scm"
+  source-line: 24
+  source-form: (test-equal "image carries its layout" 96 (assq-ref (assq-ref node (quote layout)) (quote width)))
+Test end:
+  result-kind: pass
+  actual-value: 96
+  expected-value: 96
+Test begin:
+  test-name: "image needs no bounds"
+  source-file: "controls.scm"
+  source-line: 25
+  source-form: (test-assert "image needs no bounds" (not (assq (quote bounds) node)))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "scroll hint lands on the container"
+  source-file: "controls.scm"
+  source-line: 28
+  source-form: (test-equal "scroll hint lands on the container" 40 (assq-ref (assq-ref (car hinted) (quote scroll)) (quote pixels)))
+Test end:
+  result-kind: pass
+  actual-value: 40
+  expected-value: 40
+Test begin:
+  test-name: "scroll hint keeps the children"
+  source-file: "controls.scm"
+  source-line: 30
+  source-form: (test-equal "scroll hint keeps the children" 2 (length hinted))
+Test end:
+  result-kind: pass
+  actual-value: 2
+  expected-value: 2
+Test begin:
+  test-name: "container lists flow child roots in order, not backgrounds or unstyled nodes"
+  source-file: "controls.scm"
+  source-line: 38
+  source-form: (test-equal "container lists flow child roots in order, not backgrounds or unstyled nodes" #("a" "b") children)
+Test end:
+  result-kind: pass
+  actual-value: #("a" "b")
+  expected-value: #("a" "b")
+Test begin:
+  test-name: "leaf nodes carry no children"
+  source-file: "controls.scm"
+  source-line: 40
+  source-form: (test-assert "leaf nodes carry no children" (not (assq (quote children) (cadr nodes))))
+Test end:
+  result-kind: pass
+  actual-value: #t
+Test begin:
+  test-name: "nested container lists its own child"
+  source-file: "controls.scm"
+  source-line: 41
+  source-form: (test-equal "nested container lists its own child" #("b-t") (assq-ref (list-ref nodes 2) (quote children)))
+Test end:
+  result-kind: pass
+  actual-value: #("b-t")
+  expected-value: #("b-t")
+Test begin:
+  test-name: "scroll and row emit children too"
+  source-file: "controls.scm"
+  source-line: 43
+  source-form: (test-equal "scroll and row emit children too" #("r") (assq-ref (car (layout-scroll "s" (quote ()) (layout-text "r" "r"))) (quote children)))
+Test end:
+  result-kind: pass
+  actual-value: #("r")
+  expected-value: #("r")
+Test begin:
+  test-name: "empty container lists none"
+  source-file: "controls.scm"
+  source-line: 45
+  source-form: (test-equal "empty container lists none" #() (assq-ref (car (layout-row "e" (quote ()))) (quote children)))
+Test end:
+  result-kind: pass
+  actual-value: #()
+  expected-value: #()
+Test begin:
+  test-name: "every adopted flow root of a multi-root child is listed"
+  source-file: "controls.scm"
+  source-line: 47
+  source-form: (test-equal "every adopted flow root of a multi-root child is listed" #("m1" "m2" "c") (assq-ref (car (layout-column "multi" (quote ()) (append (layout-text "m1" "1") (layout-text "m2" "2")) (layout-text "c" "3"))) (quote children)))
+Test end:
+  result-kind: pass
+  actual-value: #("m1" "m2" "c")
+  expected-value: #("m1" "m2" "c")
+Group end: controls
+# of expected passes      20

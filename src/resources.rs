@@ -102,10 +102,11 @@ struct OpenHow {
 
 fn open_root(dir: &Path) -> Result<OwnedFd> {
     let path = CString::new(dir.as_os_str().as_bytes()).context("asset root contains NUL")?;
+    // A symlinked root would make art from outside the package addressable.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     ensure!(
@@ -307,6 +308,14 @@ pub struct AssetRoots {
     roots: Vec<Root>,
     shared: Arc<Shared>,
     jobs: mpsc::Sender<Job>,
+}
+
+impl std::fmt::Debug for AssetRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssetRoots")
+            .field("roots", &self.roots.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AssetRoots {
@@ -644,6 +653,9 @@ mod tests {
         ] {
             assert!(roots.resolve(bad).is_err(), "followed {bad}");
         }
+        let linked = dir.0.join("linked-root");
+        symlink(dir.root(), &linked)?;
+        assert!(AssetRoots::open(&[linked]).is_err());
         Ok(())
     }
 

@@ -30,14 +30,6 @@ pub fn selection_file() -> Result<PathBuf> {
         .join("hearth/wallpaper/path.txt"))
 }
 
-/// Another desktop's selection file, from `HEARTH_WALLPAPER_FALLBACK`, read
-/// while Hearth has none of its own so switching shells keeps the wallpaper.
-pub fn fallback_selection_file() -> Option<PathBuf> {
-    std::env::var_os("HEARTH_WALLPAPER_FALLBACK")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 /// The absolute path a selection file names, if it names one.
 pub fn parse_selection(text: &str) -> Option<PathBuf> {
     let line = text.lines().next()?.trim();
@@ -45,7 +37,9 @@ pub fn parse_selection(text: &str) -> Option<PathBuf> {
     (path.is_absolute() && !line.contains('\0')).then(|| path.to_path_buf())
 }
 
-pub fn current_selection(file: &Path) -> Option<PathBuf> {
+/// The selection in `file`; while Hearth has none of its own, the one in
+/// `fallback` (another desktop's) so switching shells keeps the wallpaper.
+pub fn current_selection(file: &Path, fallback: Option<&Path>) -> Option<PathBuf> {
     let read = |path: &Path| {
         fs::read_to_string(path)
             .ok()
@@ -54,7 +48,7 @@ pub fn current_selection(file: &Path) -> Option<PathBuf> {
     if file.exists() {
         return read(file);
     }
-    fallback_selection_file().and_then(|other| read(&other))
+    fallback.and_then(read)
 }
 
 pub fn write_selection(file: &Path, image: &Path) -> Result<()> {
@@ -278,7 +272,12 @@ mod tests {
         fs::write(&image, b"x")?;
         let file = directory.join("state/path.txt");
         write_selection(&file, &image)?;
-        assert_eq!(current_selection(&file), Some(image.canonicalize()?));
+        assert_eq!(current_selection(&file, None), Some(image.canonicalize()?));
+        let other = directory.join("other.txt");
+        fs::write(&other, format!("{}\n", image.display()))?;
+        let unset = directory.join("unset/path.txt");
+        assert_eq!(current_selection(&unset, Some(&other)), Some(image.clone()));
+        assert_eq!(current_selection(&unset, None), None);
         assert!(write_selection(&file, &directory.join("missing.png")).is_err());
         fs::remove_dir_all(&directory)?;
         Ok(())

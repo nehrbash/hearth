@@ -238,7 +238,8 @@ seconds and after each action.
 ## Guix maintenance
 
 `hearth panel guix` runs the actions in `$XDG_CONFIG_HOME/hearth/guix.json`,
-or, without that file, the `guix` object of Burl's `$BURL_DEFAULTS_FILE`:
+or, without that file, the `guix` object of the file named by `--defaults FILE`
+(or `guix_defaults` in the config root's `settings.json`):
 
 ```json
 {"actions": [{"id": "home", "label": "Rebuild home",

@@ -440,18 +440,20 @@ struct Options {
     config: Option<PathBuf>,
 }
 
-/// `$XDG_CONFIG_HOME/hearth/active`, the config root used without `--config`.
-fn default_config_root() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("hearth/active"))
+/// A broken config root costs the lock its theme, never its password field.
+fn config_root(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
+    match hearth::config::Config::resolve(explicit) {
+        Ok(config) => config.root().map(std::path::Path::to_owned),
+        Err(error) => {
+            eprintln!("hearth-lock: {error:#}; using default colours");
+            None
+        }
+    }
 }
 
 fn options() -> Result<Options> {
     let mut service = None;
-    let mut config = None;
+    let mut config: Option<PathBuf> = None;
     let mut config_dir = None;
     let mut attempt = false;
     let mut wallpaper = None;
@@ -482,7 +484,7 @@ fn options() -> Result<Options> {
         },
         attempt,
         wallpaper,
-        config: config.or_else(default_config_root),
+        config: config_root(config.as_deref()),
     })
 }
 

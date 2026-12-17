@@ -304,7 +304,7 @@ the owner's live session remains a manual check.
 
 `tests/bench-panel-open.sh [--runs N]` (N >= 10, default 15) re-runs itself
 inside `tests/nested-hyprland.sh` and times the Tailscale and audio popouts on
-the real spawn path (`hearth panel NAME` with `HEARTH_PANEL_ANCHOR` set, so the
+the real spawn path (`hearth panel NAME --anchor OUTPUT right X Y W H`, so the
 panel pops out). Click-to-first-presented is measured from just before the spawn
 to the first stage `status` reply that reports a presented frame with panel
 content, polled over the control socket every millisecond. It reads Scheme from

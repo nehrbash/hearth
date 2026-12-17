@@ -1,47 +1,24 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs::OpenOptions,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
 
-use crate::{stage_overlay, wayland::Shutdown, window_host};
+use crate::{
+    config::Config,
+    stage_overlay,
+    wayland::{Edge, Shutdown},
+    window_host,
+};
 
-/// How a panel is presented.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Surface {
-    /// Beside the activating bar control; an ordinary window without an anchor.
-    Popout,
-    Window,
-    Overlay,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub struct PanelEntry {
-    pub surface: Surface,
-    pub max_width: u32,
-    pub max_height: u32,
-    /// Window minimum; the smaller of the maximum and 744x784 when absent.
-    #[serde(default)]
-    pub min_width: Option<u32>,
-    #[serde(default)]
-    pub min_height: Option<u32>,
-}
-
-impl PanelEntry {
-    fn minimum(&self) -> (u32, u32) {
-        (
-            self.min_width.unwrap_or(self.max_width.min(744)),
-            self.min_height.unwrap_or(self.max_height.min(784)),
-        )
-    }
-}
+pub use crate::config::PanelSpec as PanelEntry;
+pub use crate::config::PanelSurface as Surface;
 
 /// The panel manifest: panel name to presentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,13 +48,6 @@ const BUILTIN_PANELS: [(&str, Surface, u32, u32); 21] = [
     ("guix", Surface::Window, 744, 784),
 ];
 
-fn valid_panel_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-}
-
 impl Manifest {
     /// The panels deployed before manifests existed.
     pub fn builtin() -> Self {
@@ -100,30 +70,12 @@ impl Manifest {
         )
     }
 
-    pub fn parse(text: &str) -> Result<Self> {
-        let entries: BTreeMap<String, PanelEntry> =
-            serde_json::from_str(text).context("Invalid panel manifest")?;
-        for (name, entry) in &entries {
-            ensure!(valid_panel_name(name), "Invalid panel name {name:?}");
-            ensure!(
-                entry.max_width > 0 && entry.max_height > 0,
-                "Panel {name} needs a positive max_width and max_height"
-            );
-        }
-        Ok(Self(entries))
-    }
-
-    /// `<config>/panels.json`; the built-in list when the file is absent. A
-    /// present but broken file is an error.
-    pub fn load(config: Option<&Path>) -> Result<Self> {
-        let Some(config) = config else {
+    /// The config's `panels.json`; the built-in list when the root has none.
+    pub fn from_config(config: &Config) -> Result<Self> {
+        if config.panels_file().is_none() {
             return Ok(Self::builtin());
-        };
-        match std::fs::read_to_string(config.join("panels.json")) {
-            Ok(text) => Self::parse(&text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::builtin()),
-            Err(error) => Err(error).context("Cannot read panels.json"),
         }
+        Ok(Self(config.panels()?.0))
     }
 
     pub fn get(&self, name: &str) -> Option<&PanelEntry> {
@@ -132,26 +84,6 @@ impl Manifest {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl Edge {
-    fn parse(text: &str) -> Option<Self> {
-        match text {
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
-            _ => None,
-        }
     }
 }
 
@@ -187,7 +119,7 @@ impl Anchor {
         (valid_output(output) && width >= 0.0 && height >= 0.0).then_some(())?;
         Some(Self {
             output: (*output).to_owned(),
-            edge: Edge::parse(edge)?,
+            edge: Edge::parse(edge).ok()?,
             x: finite(x)?,
             y: finite(y)?,
             width,
@@ -195,30 +127,30 @@ impl Anchor {
         })
     }
 
-    /// From the legacy `HEARTH_PANEL_ANCHOR` ("OUTPUT BAR_WIDTH Y"), which
-    /// always describes a right-edge bar.
-    pub fn from_legacy(text: &str) -> Option<Self> {
-        let fields: Vec<&str> = text.split(' ').collect();
-        let [output, width, y] = fields.as_slice() else {
-            return None;
-        };
-        let width = width.parse::<u32>().ok()?;
-        valid_output(output).then_some(())?;
-        Some(Self {
-            output: (*output).to_owned(),
-            edge: Edge::Right,
-            x: 0.0,
-            y: finite(y)?,
-            width: f64::from(width),
-            height: 0.0,
-        })
+    /// The `--anchor` values the panel controller takes.
+    fn fields(&self) -> [String; 6] {
+        [
+            self.output.clone(),
+            self.edge.as_str().to_owned(),
+            self.x.to_string(),
+            self.y.to_string(),
+            self.width.to_string(),
+            self.height.to_string(),
+        ]
     }
 
-    /// `HEARTH_PANEL_ANCHOR` for `desktop-ui.scm`, which places only beside a
-    /// right-edge bar; other edges get `None` and a centred panel.
+    /// `HEARTH_PANEL_ANCHOR` ("OUTPUT BAR_WIDTH Y", Y the control's centre) for
+    /// `desktop-ui.scm`, which places only beside a right-edge bar whose width
+    /// is the anchor's; other edges get `None` and a centred panel.
     fn legacy_field(&self) -> Option<String> {
-        (self.edge == Edge::Right)
-            .then(|| format!("{} {} {}", self.output, self.width.round() as u32, self.y))
+        (self.edge == Edge::Right).then(|| {
+            format!(
+                "{} {} {}",
+                self.output,
+                self.width.round() as u32,
+                (self.y + self.height / 2.0).round()
+            )
+        })
     }
 }
 
@@ -262,37 +194,6 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PanelArgs> {
     })
 }
 
-/// `$XDG_CONFIG_HOME/hearth/active` (or `~/.config/hearth/active`) when that
-/// name exists, even as a dangling link, so a broken link is an error rather
-/// than a silent fallback.
-fn default_config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    let active = base.join("hearth/active");
-    active.symlink_metadata().is_ok().then_some(active)
-}
-
-fn canonical_config(dir: &Path) -> Result<PathBuf> {
-    let canonical = dir
-        .canonicalize()
-        .with_context(|| format!("Cannot open config {}", dir.display()))?;
-    ensure!(
-        canonical.is_dir(),
-        "Config {} is not a directory",
-        dir.display()
-    );
-    Ok(canonical)
-}
-
-fn resolve_config(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
-    explicit
-        .or_else(default_config_dir)
-        .map(|dir| canonical_config(&dir))
-        .transpose()
-}
-
 /// The output a popout opens on; `None` opens an ordinary window.
 pub fn popout_output(entry: &PanelEntry, anchor: Option<&Anchor>) -> Option<String> {
     (entry.surface == Surface::Popout)
@@ -302,19 +203,13 @@ pub fn popout_output(entry: &PanelEntry, anchor: Option<&Anchor>) -> Option<Stri
 
 pub fn run_from_args(args: impl Iterator<Item = String>) -> Result<()> {
     let args = parse_args(args)?;
-    let anchor = match args.anchor {
-        Some(anchor) => Some(anchor),
-        None => std::env::var("HEARTH_PANEL_ANCHOR")
-            .ok()
-            .and_then(|value| Anchor::from_legacy(&value)),
-    };
-    run(&args.name, anchor.as_ref(), args.config)
+    run(&args.name, args.anchor.as_ref(), args.config)
 }
 
 /// Opens one transient desktop panel; another invocation dismisses the active panel.
 pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Result<()> {
-    let config = resolve_config(config)?;
-    let manifest = Manifest::load(config.as_deref())?;
+    let config = Config::resolve(config.as_deref())?;
+    let manifest = Manifest::from_config(&config)?;
     let Some(entry) = manifest.get(name).copied() else {
         bail!(
             "Unknown panel; choose {}",
@@ -389,24 +284,40 @@ pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Resu
             .arg(&socket)
             .arg("--stage-control")
             .arg(&control)
+            .args(config.renderer_args())
             .stdin(Stdio::null()),
         Duration::from_secs(18),
         "Cannot start panel renderer",
     )?;
-    let mut controller_command = window_host::guile_command(&modules, config.as_deref());
-    match anchor
-        .filter(|_| popout.is_some())
-        .and_then(Anchor::legacy_field)
-    {
-        Some(legacy) => controller_command.env("HEARTH_PANEL_ANCHOR", legacy),
-        None => controller_command.env_remove("HEARTH_PANEL_ANCHOR"),
-    };
-    let controller = window_host::Process::spawn(
+    let mut controller_command = window_host::guile_command(&modules, &config)?;
+    let popout_anchor = anchor.filter(|_| popout.is_some());
+    if config.panels_file().is_some() {
+        controller_command
+            .arg(modules.join("hearth/panel-main.scm"))
+            .arg(&socket)
+            .arg(name)
+            .arg("--bin")
+            .arg(bin)
+            .args(config.child_args())
+            .env_remove("HEARTH_PANEL_ANCHOR");
+        if let Some(anchor) = popout_anchor {
+            controller_command
+                .arg("--anchor")
+                .args(anchor.fields().map(OsString::from));
+        }
+    } else {
+        match popout_anchor.and_then(Anchor::legacy_field) {
+            Some(legacy) => controller_command.env("HEARTH_PANEL_ANCHOR", legacy),
+            None => controller_command.env_remove("HEARTH_PANEL_ANCHOR"),
+        };
         controller_command
             .arg(modules.join("desktop-ui.scm"))
             .arg(&socket)
             .arg(name)
-            .arg(bin)
+            .arg(bin);
+    }
+    let controller = window_host::Process::spawn(
+        controller_command
             .env("HEARTH_PANEL_CONTROL", &control)
             .stdin(Stdio::null()),
         Duration::from_secs(18),
@@ -446,64 +357,42 @@ mod tests {
     fn missing_manifest_falls_back_and_broken_one_fails() {
         let dir = std::env::temp_dir().join(format!("hearth-panels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(Manifest::load(Some(&dir)).unwrap(), Manifest::builtin());
-        assert_eq!(Manifest::load(None).unwrap(), Manifest::builtin());
+        std::fs::write(dir.join("config.scm"), "").unwrap();
+        let config = Config::resolve(Some(&dir)).unwrap();
+        assert_eq!(Manifest::from_config(&config).unwrap(), Manifest::builtin());
+        assert_eq!(
+            Manifest::from_config(&Config::neutral()).unwrap(),
+            Manifest::builtin()
+        );
         std::fs::write(dir.join("panels.json"), "{").unwrap();
-        assert!(Manifest::load(Some(&dir)).is_err());
+        assert!(Manifest::from_config(&config).is_err());
         std::fs::write(
             dir.join("panels.json"),
             r#"{"hud":{"surface":"popout","max_width":400,"max_height":300}}"#,
         )
         .unwrap();
-        let manifest = Manifest::load(Some(&dir)).unwrap();
+        let manifest = Manifest::from_config(&config).unwrap();
         assert_eq!(manifest.names().collect::<Vec<_>>(), ["hud"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn manifest_rejects_bad_entries() {
-        assert!(
-            Manifest::parse(r#"{"a b":{"surface":"window","max_width":1,"max_height":1}}"#)
-                .is_err()
-        );
-        assert!(
-            Manifest::parse(r#"{"a":{"surface":"dock","max_width":1,"max_height":1}}"#).is_err()
-        );
-        assert!(
-            Manifest::parse(r#"{"a":{"surface":"window","max_width":0,"max_height":1}}"#).is_err()
-        );
-    }
-
-    #[test]
-    fn config_root_must_be_an_existing_directory() {
-        let dir = std::env::temp_dir().join(format!("hearth-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("file");
-        std::fs::write(&file, "").unwrap();
-        let dangling = dir.join("dangling");
-        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
-        assert_eq!(canonical_config(&dir).unwrap(), dir.canonicalize().unwrap());
-        assert!(canonical_config(&file).is_err());
-        assert!(canonical_config(&dangling).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn anchor_parses_rectangle_and_legacy_forms() {
+    fn anchor_parses_rectangle_and_bridges_the_legacy_form() {
         let anchor = Anchor::from_fields(&["DP-1", "left", "0", "412.5", "64", "32"]).unwrap();
         assert_eq!(anchor.edge, Edge::Left);
         assert_eq!((anchor.y, anchor.width, anchor.height), (412.5, 64.0, 32.0));
+        assert_eq!(
+            anchor.fields(),
+            ["DP-1", "left", "0", "412.5", "64", "32"].map(String::from)
+        );
         assert!(Anchor::from_fields(&["DP-1", "middle", "0", "0", "1", "1"]).is_none());
         assert!(Anchor::from_fields(&["bad/name", "top", "0", "0", "1", "1"]).is_none());
         assert!(Anchor::from_fields(&["DP-1", "top", "0", "NaN", "1", "1"]).is_none());
         assert!(Anchor::from_fields(&["DP-1", "top", "0", "0", "-1", "1"]).is_none());
         assert!(Anchor::from_fields(&["DP-1", "top", "0", "0", "1"]).is_none());
-        let legacy = Anchor::from_legacy("DP-1 64 412").unwrap();
-        assert_eq!((legacy.edge, legacy.output.as_str()), (Edge::Right, "DP-1"));
-        assert_eq!(legacy.legacy_field().as_deref(), Some("DP-1 64 412"));
         assert_eq!(anchor.legacy_field(), None);
-        assert!(Anchor::from_legacy("DP-1 64").is_none());
-        assert!(Anchor::from_legacy("DP-1 64 NaN").is_none());
+        let right = Anchor::from_fields(&["DP-1", "right", "1856", "400", "64", "24"]).unwrap();
+        assert_eq!(right.legacy_field().as_deref(), Some("DP-1 64 412"));
     }
 
     #[test]
@@ -524,7 +413,7 @@ mod tests {
     #[test]
     fn only_popout_panels_with_an_anchor_pop_out() {
         let manifest = Manifest::builtin();
-        let anchor = Anchor::from_legacy("DP-1 64 412").unwrap();
+        let anchor = Anchor::from_fields(&["DP-1", "right", "1856", "400", "64", "24"]).unwrap();
         let audio = manifest.get("audio").unwrap();
         assert_eq!(popout_output(audio, Some(&anchor)).as_deref(), Some("DP-1"));
         assert_eq!(popout_output(audio, None), None);
