@@ -62,9 +62,19 @@
                      nodes))
               (filter pair? children)))
 
+(define (flow-root? node)
+  (and (not (assq 'parent node))
+       (let ((layout (assq-ref node 'layout)))
+         (and layout (not (equal? (assq-ref layout 'position) "absolute"))))))
+
+;; `children` lists the flow child roots (laid out, not absolute) in order; the renderer rejects a
+;; list that disagrees with the group's actual flow children, so a changed child set resends it.
+;; Every parentless node is adopted, not just each list's head, so every one is listed.
 (define (layout-container key direction style children)
-  (cons `((key . ,key) (kind . "group") (layout . ((direction . ,direction) ,@style)))
-        (adopt key children)))
+  (let ((roots (filter flow-root? (append-map identity (filter pair? children)))))
+    (cons `((key . ,key) (kind . "group") (layout . ((direction . ,direction) ,@style))
+            (children . ,(list->vector (map (lambda (node) (assq-ref node 'key)) roots))))
+          (adopt key children))))
 
 (define (layout-row key style . children) (layout-container key "row" style children))
 (define (layout-column key style . children) (layout-container key "column" style children))

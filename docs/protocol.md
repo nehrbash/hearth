@@ -20,7 +20,8 @@ A connection begins with:
 ```
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
-and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`.
+and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
+`path`, `layout`, `flow_order`.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
 an optional advertisement; unknown entries there do not reject the handshake.
@@ -90,6 +91,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `transitions` | Optional per-property durations: `color` and `offset` |
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
+| `children` | Optional flow order of a laid-out group's children; see Flow order. Requires the `flow_order` capability |
 
 ### Layout
 
@@ -102,8 +104,8 @@ fills, and zero sizes that axis to its content. Text leaves are measured with th
 shaping that draws them, honouring `overflow`; ellipsized text may shrink below
 its content width. An absolute child with all four insets at 0 fills its
 container, which is how a laid-out group gets a background. Layout runs when a patch commits, never per
-frame; an invalid style rejects the patch. Items flow in array order;
-`order` changes painting only. `offset` and state offsets apply after
+frame; an invalid style rejects the patch. Items flow in array order unless the
+group carries `children` (see Flow order); `order` changes painting only. `offset` and state offsets apply after
 layout and never move siblings.
 
 | Field | Meaning and default |
@@ -121,6 +123,22 @@ layout and never move siblings.
 | `position` | `flow` (default) or `absolute`, placed by `left`, `top`, `right`, `bottom` |
 | `anchor` | Roots only: `{"point":[x,y],"align":[fx,fy],"within":[x,y,w,h]}` puts the root's point at fractions `align` of its resolved size on `point`, then moves it inside `within` |
 | `overflow` | `visible` (default) or `scroll`; see Scrolling |
+
+#### Flow order
+
+A laid-out group may carry `"children":[key,...]`, which fixes the order its children flow
+in, whatever their array positions. The list names every flow child of the group exactly once:
+a child with `layout` whose `position` is `flow`. Absolute children (backgrounds, frames) and
+children without `layout` stay out of it. A key listed twice, a key that is not a flow child
+of the group, or a flow child missing from the list rejects the patch.
+
+The check runs on the channel after each patch is applied, so a patch that adds, removes,
+reparents or restyles a flow child must resend its parent with the new list. Reordering rows
+resends only the parent. Painting ties and Tab order between siblings of equal `order` follow
+flow order. A group without `children` flows in array order.
+
+A producer that sends `children` must list `flow_order` in `required_capabilities`: a renderer
+without it would ignore the field and flow in array order.
 
 #### Scrolling
 

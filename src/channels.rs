@@ -32,7 +32,26 @@ const CAPABILITIES: &[&str] = &[
     "subscribe",
     "path",
     "layout",
+    "flow_order",
 ];
+
+#[derive(serde::Serialize)]
+struct Encoded<'a> {
+    nodes: &'a [Value],
+    data: &'a Option<Value>,
+}
+
+/// Sizes a channel's encoding without allocating it.
+struct ByteCount(usize);
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn validate_required_capabilities(value: &Value) -> Result<()> {
     let Some(required) = value.get("required_capabilities") else {
@@ -508,7 +527,15 @@ fn apply(
         _ => anyhow::bail!("Unknown update type"),
     };
     crate::interactive::validate_nodes(&nodes)?;
-    let bytes = serde_json::to_vec(&json!({"nodes":nodes,"data":data}))?.len();
+    let mut counter = ByteCount(0);
+    serde_json::to_writer(
+        &mut counter,
+        &Encoded {
+            nodes: &nodes,
+            data: &data,
+        },
+    )?;
+    let bytes = counter.0;
     ensure!(
         bytes <= MAX_LINE - 1024,
         "Channel state exceeds message budget"

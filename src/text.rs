@@ -213,11 +213,39 @@ fn shape_ellipsis(font_system: &mut FontSystem, label: &Label) -> Buffer {
     best
 }
 
-type MeasureKey = (String, u32, bool, Option<u32>);
+type Shape = (u32, bool, Option<u32>);
+
+/// Text is the inner key so a hit borrows `&str` instead of allocating a key.
+#[derive(Default)]
+struct MeasureCache {
+    sizes: std::collections::HashMap<Shape, std::collections::HashMap<String, [f32; 2]>>,
+    len: usize,
+}
+impl MeasureCache {
+    const LIMIT: usize = 4096;
+    fn get(&self, text: &str, shape: Shape) -> Option<[f32; 2]> {
+        self.sizes.get(&shape)?.get(text).copied()
+    }
+    fn insert(&mut self, text: &str, shape: Shape, size: [f32; 2]) {
+        if self.len >= Self::LIMIT {
+            self.sizes.clear();
+            self.len = 0;
+        }
+        if self
+            .sizes
+            .entry(shape)
+            .or_default()
+            .insert(text.to_owned(), size)
+            .is_none()
+        {
+            self.len += 1;
+        }
+    }
+}
 
 /// Measuring at commit time must not reload fonts; the cache spares re-shaping when layout
 /// asks for the same leaf under the same width several times in one pass.
-type Measurer = (FontSystem, std::collections::HashMap<MeasureKey, [f32; 2]>);
+type Measurer = (FontSystem, MeasureCache);
 static MEASURER: std::sync::LazyLock<std::sync::Mutex<Measurer>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new((font_system(false), Default::default())));
 
@@ -235,18 +263,13 @@ pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32
         return [0.0, line.max(0.0)];
     }
     let width = width.filter(|w| wrap && w.is_finite()).map(|w| w.max(1.0));
-    let key = (
-        text.to_owned(),
-        font_size.to_bits(),
-        wrap,
-        width.map(f32::to_bits),
-    );
+    let shape = (font_size.to_bits(), wrap, width.map(f32::to_bits));
     let Ok(mut guard) = MEASURER.lock() else {
         return [0.0, line];
     };
     let (fonts, cache) = &mut *guard;
-    if let Some(size) = cache.get(&key) {
-        return *size;
+    if let Some(size) = cache.get(text, shape) {
+        return size;
     }
     let mut label = Label::new(
         text,
@@ -262,10 +285,7 @@ pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32
         .layout_runs()
         .fold((0.0_f32, 0_u32), |(w, n), run| (w.max(run.line_w), n + 1));
     let size = [widest.ceil(), line * lines.max(1) as f32];
-    if cache.len() >= 4096 {
-        cache.clear();
-    }
-    cache.insert(key, size);
+    cache.insert(text, shape, size);
     size
 }
 

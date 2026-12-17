@@ -348,15 +348,15 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         assert_eq!(client.reader.read_line(&mut String::new())?, 0);
     }
     let mut client = Client::raw(&path)?;
-    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout"]}))?;
+    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(8));
-    assert!(
-        reply["capabilities"]
-            .as_array()
-            .is_some_and(|c| c.contains(&json!("path")) && c.contains(&json!("layout")))
-    );
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(9));
+    assert!(reply["capabilities"].as_array().is_some_and(|c| {
+        ["path", "layout", "flow_order"]
+            .iter()
+            .all(|name| c.contains(&json!(name)))
+    }));
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
     Ok(())
 }
@@ -470,5 +470,114 @@ fn path_scene_budgets_are_refused_before_the_ack_and_keep_the_committed_scene() 
         "applied",
         "the refused seq was not consumed"
     );
+    Ok(())
+}
+fn flow_row(key: &str) -> Value {
+    json!({"key":key,"kind":"rect","parent":"list","layout":{"height":10}})
+}
+fn flow_list(keys: &[&str]) -> Value {
+    json!({"key":"list","kind":"group","bounds":[0,0,100,0],"layout":{},"children":keys})
+}
+#[test]
+fn children_lists_must_match_the_flow_children_after_every_patch() -> Result<()> {
+    let directory = Directory::new()?;
+    let socket = directory.0.join("socket");
+    let listener = ChannelListener::bind(&socket)?;
+    let mut client = Client::connect(&socket)?;
+    client.send(json!({"type":"baseline","channel":"ui","epoch":1,"seq":1,
+        "nodes":[flow_list(&["a","b"]), flow_row("a"), flow_row("b")],"data":{}}))?;
+    assert_eq!(client.read()?["status"], "applied");
+    // A new child without its parent's list is stale by construction.
+    client.send(json!({"type":"patch","channel":"ui","epoch":1,"seq":2,
+        "upsert":[flow_row("mid")],"remove":[]}))?;
+    let reply = client.read()?;
+    assert_eq!(reply["status"], "rejected");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("lists 2 of its 3 flow children")),
+        "{reply}"
+    );
+    client.send(json!({"type":"patch","channel":"ui","epoch":1,"seq":2,
+        "upsert":[flow_list(&["a","mid","b"]), flow_row("mid")],"remove":[]}))?;
+    assert_eq!(client.read()?["status"], "applied");
+    // Removing a child without resending the list is rejected too.
+    client.send(json!({"type":"patch","channel":"ui","epoch":1,"seq":3,
+        "upsert":[],"remove":["a"]}))?;
+    assert_eq!(client.read()?["status"], "rejected");
+    client.send(json!({"type":"patch","channel":"ui","epoch":1,"seq":3,
+        "upsert":[flow_list(&["b","mid"])],"remove":["a"]}))?;
+    assert_eq!(client.read()?["status"], "applied");
+    let state = latest(&listener, |state| state.channels["ui"].seq == 3)?;
+    assert_eq!(state.channels["ui"].nodes.len(), 3);
+    Ok(())
+}
+fn noise_png(key: &str, seed: u32) -> Value {
+    let side = 120u32;
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+    let data: Vec<u8> = (0..side * side * 3)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, side, side);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&data))
+        .expect("encode");
+    json!({"key":key,"kind":"image","bounds":[0,0,8,8],
+        "image":{"width":side,"height":side,"png":hearth::image_data::base64_encode(&png)}})
+}
+/// `cargo test --release --test channels validation_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn validation_timing() -> Result<()> {
+    let directory = Directory::new()?;
+    let socket = directory.0.join("socket");
+    let listener = ChannelListener::bind(&socket)?;
+    let mut client = Client::connect(&socket)?;
+    for images in [0usize, 12] {
+        let channel = format!("big{images}");
+        let mut nodes = vec![flow_list(&[])];
+        let mut keys = Vec::new();
+        for i in 0..125 {
+            for part in ["row", "icon", "name", "state"] {
+                keys.push(format!("{part}{i}"));
+            }
+        }
+        for key in &keys {
+            nodes.push(flow_row(key));
+        }
+        nodes[0] = flow_list(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        nodes.extend((0..images).map(|i| noise_png(&format!("photo{i}"), i as u32)));
+        client.send(
+            json!({"type":"baseline","channel":channel,"epoch":1,"seq":1,
+            "nodes":nodes,"data":{}}),
+        )?;
+        assert_eq!(client.read()?["status"], "applied");
+        let mut samples = Vec::new();
+        for seq in 2..102u64 {
+            let mut row = flow_row("row0");
+            row["layout"]["height"] = json!(10 + seq % 7);
+            client.send(json!({"type":"patch","channel":channel,"epoch":1,"seq":seq,
+                "upsert":[row],"remove":[]}))?;
+            assert_eq!(client.read()?["status"], "applied");
+            let state = latest(&listener, |state| state.channels[&channel].seq == seq)?;
+            samples.push(state.channels[&channel].validation_us);
+        }
+        samples.sort_unstable();
+        println!(
+            "{} nodes, {images} PNGs: one-node patch validation_us p50 {} p99 {}",
+            nodes.len(),
+            samples[samples.len() / 2],
+            samples[samples.len() * 99 / 100]
+        );
+    }
     Ok(())
 }

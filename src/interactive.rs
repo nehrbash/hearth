@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc, LazyLock, Mutex,
@@ -80,9 +81,104 @@ impl ImageDefinition {
             ImageSource::Rgba(rgba) => {
                 ImageAsset::from_rgba(self.width, self.height, rgba.to_vec())
             }
-            ImageSource::Png(png) => image_data::decode_cached(png, self.width, self.height),
+            ImageSource::Png(png) => decoded_png(png, self.width, self.height),
         }
     }
+}
+
+/// Decoded PNGs keyed by a fast content hash. Every patch revalidates the whole channel with
+/// fresh copies of each payload, and `image_data`'s own cache would SipHash all of it again.
+#[derive(Default)]
+struct DecodedPngs {
+    entries: HashMap<u64, DecodedPng>,
+    bytes: usize,
+    rgba: usize,
+    tick: u64,
+}
+struct DecodedPng {
+    png: Box<str>,
+    size: (u32, u32),
+    asset: ImageAsset,
+    used: u64,
+}
+impl DecodedPngs {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    /// Entries share pixels with `image_data`'s cache, so without this bound they would keep
+    /// alive pixels its RGBA limit already evicted.
+    const MAX_RGBA: usize = 2 * image_data::MAX_PNG_SCENE_RGBA;
+    const MAX_ENTRIES: usize = 256;
+    fn rgba_of(asset: &ImageAsset) -> usize {
+        asset.width() as usize * asset.height() as usize * 4
+    }
+    fn insert(&mut self, hash: u64, png: &str, size: (u32, u32), asset: &ImageAsset) {
+        self.tick += 1;
+        let entry = DecodedPng {
+            png: png.into(),
+            size,
+            asset: asset.clone(),
+            used: self.tick,
+        };
+        self.bytes += png.len();
+        self.rgba += Self::rgba_of(asset);
+        if let Some(old) = self.entries.insert(hash, entry) {
+            self.bytes -= old.png.len();
+            self.rgba -= Self::rgba_of(&old.asset);
+        }
+        while self.bytes > Self::MAX_BYTES
+            || self.rgba > Self::MAX_RGBA
+            || self.entries.len() > Self::MAX_ENTRIES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(key, _)| **key != hash)
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.png.len();
+                self.rgba -= Self::rgba_of(&old.asset);
+            }
+        }
+    }
+}
+static DECODED_PNGS: LazyLock<Mutex<DecodedPngs>> = LazyLock::new(Mutex::default);
+
+/// FxHash over 8-byte words; collisions are caught by comparing the payload.
+fn content_hash(text: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    let hash = words
+        .iter()
+        .fold(0, |hash, word| mix(hash, u64::from_le_bytes(*word)));
+    let tail = rest
+        .iter()
+        .fold(0u64, |tail, byte| tail << 8 | u64::from(*byte));
+    mix(mix(hash, tail), text.len() as u64)
+}
+
+fn decoded_png(png: &str, width: u32, height: u32) -> Result<ImageAsset> {
+    let hash = content_hash(png);
+    if let Ok(mut memo) = DECODED_PNGS.lock() {
+        memo.tick += 1;
+        let tick = memo.tick;
+        if let Some(hit) = memo
+            .entries
+            .get_mut(&hash)
+            .filter(|hit| hit.size == (width, height) && *hit.png == *png)
+        {
+            hit.used = tick;
+            return Ok(hit.asset.clone());
+        }
+    }
+    let asset = image_data::decode_cached(png, width, height)?;
+    if let Ok(mut memo) = DECODED_PNGS.lock() {
+        memo.insert(hash, png, (width, height), &asset);
+    }
+    Ok(asset)
 }
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 struct Style {
@@ -441,6 +537,9 @@ struct Definition {
     overflow: TextOverflow,
     #[serde(default)]
     layout: Option<layout::Style>,
+    /// Flow order of this group's children; must list exactly its flow children.
+    #[serde(default)]
+    children: Option<Vec<String>>,
     #[serde(default)]
     scroll: Option<ScrollHint>,
     #[serde(default)]
@@ -474,7 +573,6 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
     ensure!(values.len() <= 4096, "Interactive scene exceeds 4096 nodes");
     let nodes: Vec<Definition> = values
         .iter()
-        .cloned()
         .map(|value| {
             let path_key = (value.get("kind").and_then(Value::as_str) == Some("path")).then(|| {
                 value
@@ -483,7 +581,7 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                     .unwrap_or("?")
                     .to_owned()
             });
-            serde_json::from_value(value).map_err(|error| match path_key {
+            Definition::deserialize(value).map_err(|error| match path_key {
                 Some(key) => anyhow::anyhow!("path node {key}: {error}"),
                 None => anyhow::Error::from(error),
             })
@@ -701,7 +799,97 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
             ensure!(cursor.key != node.key, "Cyclic hierarchy");
         }
     }
+    validate_children(&nodes, &keys)?;
     Ok(nodes)
+}
+
+/// Absolute and unstyled children sit outside the flow, so panels can add backgrounds and
+/// frames without resending their parent.
+fn flows(node: &Definition) -> bool {
+    node.layout
+        .as_ref()
+        .is_some_and(|style| style.position == layout::Placement::Flow)
+}
+
+fn flow_children<D: Borrow<Definition>>(nodes: &[D]) -> HashMap<&str, Vec<usize>> {
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let node = node.borrow();
+        if let Some(parent) = node.parent.as_deref().filter(|_| flows(node)) {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    children
+}
+
+/// A `children` list must name each flow child of its group exactly once, so flow order
+/// never depends on the order patches arrived in.
+fn validate_children(nodes: &[Definition], keys: &HashMap<&str, usize>) -> Result<()> {
+    if nodes.iter().all(|node| node.children.is_none()) {
+        return Ok(());
+    }
+    let actual = flow_children(nodes);
+    for node in nodes {
+        let Some(listed) = &node.children else {
+            continue;
+        };
+        ensure!(
+            node.kind == Kind::Group && node.layout.is_some(),
+            "node {}: children needs a laid-out group",
+            node.key
+        );
+        let expected = actual.get(node.key.as_str()).map_or(0, Vec::len);
+        let mut seen = HashSet::with_capacity(listed.len());
+        for key in listed {
+            let child = keys.get(key.as_str()).map(|index| &nodes[*index]);
+            ensure!(
+                child.is_some_and(
+                    |child| flows(child) && child.parent.as_deref() == Some(node.key.as_str())
+                ),
+                "node {}: children lists {key}, which is not one of its flow children",
+                node.key
+            );
+            ensure!(
+                seen.insert(key.as_str()),
+                "node {}: children lists {key} twice",
+                node.key
+            );
+        }
+        ensure!(
+            listed.len() == expected,
+            "node {}: children lists {} of its {expected} flow children",
+            node.key,
+            listed.len()
+        );
+    }
+    Ok(())
+}
+
+/// Node indices in layout flow order: each group's flow children take the array slots
+/// they already occupy, reordered to match its `children` list.
+fn flow_order<D: Borrow<Definition>>(nodes: &[D]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    if nodes.iter().all(|node| node.borrow().children.is_none()) {
+        return order;
+    }
+    let index_of: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.borrow().key.as_str(), index))
+        .collect();
+    let slots = flow_children(nodes);
+    for node in nodes {
+        let node = node.borrow();
+        let (Some(listed), Some(slots)) = (&node.children, slots.get(node.key.as_str())) else {
+            continue;
+        };
+        for (slot, key) in slots.iter().zip(listed) {
+            if let Some(index) = index_of.get(key.as_str()) {
+                order[*slot] = *index;
+            }
+        }
+    }
+    order
 }
 pub fn validate_nodes(nodes: &[Value]) -> Result<()> {
     parse(nodes).map(|_| ())
@@ -715,6 +903,11 @@ struct Retained {
     color: Prop<Rgba>,
     x: Prop<f64>,
     y: Prop<f64>,
+}
+impl Borrow<Definition> for Retained {
+    fn borrow(&self) -> &Definition {
+        &self.definition
+    }
 }
 impl Retained {
     fn new(definition: Definition, image: Option<ImageAsset>) -> Result<Self> {
@@ -913,25 +1106,36 @@ impl InteractiveScene {
             };
             retained.push(node);
         }
+        let flow = flow_order(&retained);
         let mut tree: HashMap<String, Vec<usize>> = HashMap::new();
-        for (index, node) in retained.iter().enumerate() {
-            tree.entry(node.definition.parent.clone().unwrap_or_default())
-                .or_default()
-                .push(index);
+        for index in flow.iter().copied() {
+            tree.entry(
+                retained[index]
+                    .definition
+                    .parent
+                    .clone()
+                    .unwrap_or_default(),
+            )
+            .or_default()
+            .push(index);
         }
         for children in tree.values_mut() {
             children.sort_by_key(|index| retained[*index].definition.order);
         }
         let (resolved, scroll_max) = {
+            let mut slot_of = vec![0; flow.len()];
+            for (slot, index) in flow.iter().enumerate() {
+                slot_of[*index] = slot;
+            }
             let index_of: HashMap<&str, usize> = retained
                 .iter()
                 .enumerate()
-                .map(|(index, node)| (node.definition.key.as_str(), index))
+                .map(|(index, node)| (node.definition.key.as_str(), slot_of[index]))
                 .collect();
-            let items: Vec<layout::Item> = retained
+            let items: Vec<layout::Item> = flow
                 .iter()
-                .map(|node| {
-                    let d = &node.definition;
+                .map(|index| {
+                    let d = &retained[*index].definition;
                     layout::Item {
                         parent: d.parent.as_deref().and_then(|p| index_of.get(p).copied()),
                         group: d.kind == Kind::Group,
@@ -949,7 +1153,10 @@ impl InteractiveScene {
                     }
                 })
                 .collect();
-            layout::resolve_scrolling(&items)?
+            let (by_slot, extent) = layout::resolve_scrolling(&items)?;
+            let resolved: layout::Resolved = slot_of.iter().map(|slot| by_slot[*slot]).collect();
+            let extent: Vec<f32> = slot_of.iter().map(|slot| extent[*slot]).collect();
+            (resolved, extent)
         };
         changed |= resolved != self.resolved;
         let scrolled: HashMap<String, f32> = retained
@@ -2065,6 +2272,119 @@ mod tests {
             "rejected patch keeps the tree"
         );
         Ok(())
+    }
+    #[test]
+    fn decoded_png_memo_is_bounded_and_content_hash_sees_every_byte() -> Result<()> {
+        let asset = ImageAsset::from_rgba(1, 1, vec![0; 4])?;
+        let mut memo = DecodedPngs::default();
+        for i in 0..DecodedPngs::MAX_ENTRIES + 10 {
+            memo.insert(i as u64, "abcd", (1, 1), &asset);
+        }
+        assert_eq!(memo.entries.len(), DecodedPngs::MAX_ENTRIES);
+        assert_eq!(memo.bytes, 4 * DecodedPngs::MAX_ENTRIES);
+        let big = "x".repeat(DecodedPngs::MAX_BYTES / 2 + 1);
+        memo.insert(u64::MAX, &big, (1, 1), &asset);
+        memo.insert(u64::MAX - 1, &big, (1, 1), &asset);
+        assert!(memo.bytes <= DecodedPngs::MAX_BYTES);
+        assert!(memo.entries.contains_key(&(u64::MAX - 1)));
+        let mut memo = DecodedPngs::default();
+        let large = ImageAsset::from_rgba(1024, 1024, vec![0; 1024 * 1024 * 4])?;
+        for i in 0..8 {
+            memo.insert(i, "tiny", (1024, 1024), &large);
+        }
+        assert!(memo.rgba <= DecodedPngs::MAX_RGBA, "{}", memo.rgba);
+        assert!(memo.entries.contains_key(&7));
+        let hashes: HashSet<u64> = ["", "a", "abcdefgh", "abcdefgi", "abcdefgh1", "1abcdefgh"]
+            .iter()
+            .map(|text| content_hash(text))
+            .collect();
+        assert_eq!(hashes.len(), 6);
+        Ok(())
+    }
+    fn flow_list(keys: &[&str]) -> Vec<Value> {
+        let mut nodes = vec![
+            json!({"key":"panel","kind":"group","bounds":[0,0,100,0],"layout":{"gap":2},
+                   "children":keys}),
+            json!({"key":"bg","kind":"rect","parent":"panel","order":-1,
+                   "layout":{"position":"absolute","left":0,"top":0,"right":0,"bottom":0}}),
+        ];
+        nodes.extend(keys.iter().map(|key| {
+            json!({"key":key,"kind":"rect","parent":"panel","input":true,"layout":{"height":10}})
+        }));
+        nodes
+    }
+    fn row_tops(scene: &InteractiveScene, keys: &[&str]) -> Vec<f32> {
+        keys.iter()
+            .map(|key| {
+                let index = scene.nodes.iter().position(|n| n.definition.key == *key);
+                index.map_or(f32::NAN, |index| scene.geometry(index)[1])
+            })
+            .collect()
+    }
+    #[test]
+    fn children_list_sets_flow_order_for_inserts_and_resorts() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&flow_list(&["a", "b", "c"]))?;
+        assert_eq!(row_tops(&scene, &["a", "b", "c"]), [0.0, 12.0, 24.0]);
+        // Appended to the array, listed second: it flows second.
+        let mut inserted = flow_list(&["a", "b", "c"]);
+        inserted[0]["children"] = json!(["a", "new", "b", "c"]);
+        inserted.push(
+            json!({"key":"new","kind":"rect","parent":"panel","input":true,
+                             "layout":{"height":10}}),
+        );
+        scene.apply(&inserted)?;
+        assert_eq!(
+            row_tops(&scene, &["a", "new", "b", "c"]),
+            [0.0, 12.0, 24.0, 36.0]
+        );
+        // Same array, reversed list: rows re-sort without touching the leaves.
+        inserted[0]["children"] = json!(["c", "b", "new", "a"]);
+        scene.apply(&inserted)?;
+        assert_eq!(
+            row_tops(&scene, &["c", "b", "new", "a"]),
+            [0.0, 12.0, 24.0, 36.0]
+        );
+        assert_eq!(
+            scene.input_keys(),
+            ["c", "b", "new", "a"],
+            "Tab follows flow order"
+        );
+        Ok(())
+    }
+    #[test]
+    fn children_list_must_match_the_flow_children_exactly() {
+        let mut scene = InteractiveScene::new();
+        let reject = |scene: &mut InteractiveScene, nodes: Vec<Value>, needle: &str| {
+            let error = scene.apply(&nodes).expect_err("rejected").to_string();
+            assert!(error.contains(needle), "{error}");
+        };
+        let mut missing = flow_list(&["a", "b"]);
+        missing[0]["children"] = json!(["a"]);
+        reject(&mut scene, missing, "lists 1 of its 2");
+        let mut extra = flow_list(&["a", "b"]);
+        extra[0]["children"] = json!(["a", "b", "ghost"]);
+        reject(&mut scene, extra, "not one of its flow children");
+        let mut twice = flow_list(&["a", "b"]);
+        twice[0]["children"] = json!(["a", "a"]);
+        reject(&mut scene, twice, "twice");
+        let mut background = flow_list(&["a"]);
+        background[0]["children"] = json!(["a", "bg"]);
+        reject(&mut scene, background, "not one of its flow children");
+        let mut grown = flow_list(&["a", "b"]);
+        grown.push(json!({"key":"c","kind":"rect","parent":"panel","layout":{"height":10}}));
+        reject(&mut scene, grown, "lists 2 of its 3");
+        let mut stranger = flow_list(&["a"]);
+        stranger.push(json!({"key":"x","kind":"rect","bounds":[0,0,5,5]}));
+        stranger[0]["children"] = json!(["a", "x"]);
+        reject(&mut scene, stranger, "not one of its flow children");
+        let mut unstyled = flow_list(&[]);
+        unstyled[0]["layout"] = Value::Null;
+        reject(&mut scene, unstyled, "needs a laid-out group");
+        assert!(
+            scene.apply(&flow_list(&["a", "b"])).is_ok(),
+            "absolute backgrounds stay out of the list"
+        );
     }
     fn scroll_panel(rows: usize, hint: Option<Value>) -> Vec<Value> {
         let mut list = json!({"key":"list","kind":"group","parent":"panel",
