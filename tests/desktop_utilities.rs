@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Mutex, MutexGuard},
     sync::mpsc::{self, Receiver},
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -22,7 +22,9 @@ struct Fixture(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
 impl Fixture {
     fn new() -> Self {
         static SERIAL: Mutex<()> = Mutex::new(());
-        let serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
