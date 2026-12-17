@@ -85,10 +85,6 @@ impl WorkspaceSnapshot {
             "Compositor reply exceeds 1 MiB"
         );
         #[derive(Deserialize)]
-        struct WorkspaceRef {
-            id: i64,
-        }
-        #[derive(Deserialize)]
         struct RawMonitor {
             name: String,
             focused: bool,
@@ -97,24 +93,77 @@ impl WorkspaceSnapshot {
             #[serde(rename = "specialWorkspace")]
             special: WorkspaceRef,
         }
+        #[derive(Deserialize)]
+        struct RawWorkspace {
+            id: Option<i64>,
+            name: String,
+            monitor: String,
+            windows: u32,
+        }
         let raw: Vec<RawMonitor> = serde_json::from_slice(monitors)?;
+        let raw_workspaces: Vec<RawWorkspace> = serde_json::from_slice(workspaces)?;
         let mut result = Self {
             instance: instance.into(),
             monitors: raw
                 .into_iter()
-                .map(|m| Monitor {
-                    name: m.name,
-                    focused: m.focused,
-                    active_workspace: m.active.id,
-                    special_workspace: (m.special.id != 0).then_some(m.special.id),
+                .map(|m| {
+                    Ok(Monitor {
+                        name: m.name,
+                        focused: m.focused,
+                        active_workspace: m
+                            .active
+                            .id
+                            .context("Monitor active workspace has no id")?,
+                        special_workspace: special_ref_id(&m.special),
+                    })
                 })
-                .collect(),
-            workspaces: serde_json::from_slice(workspaces)?,
+                .collect::<Result<_>>()?,
+            workspaces: raw_workspaces
+                .into_iter()
+                .map(|w| {
+                    let id = match w.id {
+                        Some(id) => id,
+                        None => special_name_id(&w.name).with_context(|| {
+                            format!("Workspace {:?} has no id and is not special", w.name)
+                        })?,
+                    };
+                    Ok(Workspace {
+                        id,
+                        name: w.name,
+                        monitor: w.monitor,
+                        windows: w.windows,
+                    })
+                })
+                .collect::<Result<_>>()?,
         };
         result.monitors.sort_by(|a, b| a.name.cmp(&b.name));
         result.workspaces.sort_by_key(|w| w.id);
         result.validate()?;
         Ok(result)
+    }
+}
+
+// Hyprland >= 0.57 sends null ids for special workspaces; consumers expect a stable negative id.
+fn special_name_id(name: &str) -> Option<i64> {
+    name.starts_with("special:").then(|| {
+        let hash = name.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        -(1_000_000 + (hash % 1_000_000_000) as i64)
+    })
+}
+
+#[derive(Deserialize)]
+struct WorkspaceRef {
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+}
+
+fn special_ref_id(special: &WorkspaceRef) -> Option<i64> {
+    match special.id {
+        Some(id) if id != 0 => Some(id),
+        _ => special_name_id(&special.name),
     }
 }
 
@@ -767,6 +816,62 @@ mod tests {
         assert!(snapshot.validate().is_err());
         assert!(WorkspaceSnapshot::from_hyprland("../other", MONITORS, WORKSPACES).is_err());
         assert!(WorkspaceSnapshot::from_hyprland("current", b"[]", b"bad").is_err());
+    }
+
+    const NEW_MONITORS: &[u8] = br#"[{"name":"DP-3","focused":true,"activeWorkspace":{"address":"5","id":5,"type":"normal","name":"5"},"specialWorkspace":{"address":"special:mini","type":"special","name":"special:mini"}},{"name":"DP-4","focused":false,"activeWorkspace":{"address":"6","id":6,"type":"normal","name":"6"},"specialWorkspace":{"address":"","type":"","name":""}}]"#;
+    const NEW_WORKSPACES: &[u8] = br#"[{"id":5,"name":"5","monitor":"DP-3","windows":1},{"id":null,"name":"special:mini","monitor":"DP-3","windows":1},{"id":6,"name":"6","monitor":"DP-4","windows":0}]"#;
+
+    fn assert_special_mini(snapshot: &WorkspaceSnapshot, monitor: &str) -> i64 {
+        let special = snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.name == "special:mini")
+            .expect("special workspace");
+        assert!(special.id < 0);
+        let entry = snapshot
+            .monitors
+            .iter()
+            .find(|m| m.name == monitor)
+            .expect("monitor");
+        assert_eq!(entry.special_workspace, Some(special.id));
+        let action = WorkspaceAction::capture(snapshot, monitor, special.id).expect("action");
+        assert_eq!(
+            action.command(snapshot).expect("command"),
+            [
+                Dispatch::FocusMonitor(monitor.into()),
+                Dispatch::ToggleSpecial("mini".into())
+            ]
+        );
+        special.id
+    }
+
+    #[test]
+    fn null_special_ids_get_stable_synthetic_negative_ids() {
+        let first = WorkspaceSnapshot::from_hyprland("current", NEW_MONITORS, NEW_WORKSPACES)
+            .expect("snapshot");
+        let second = WorkspaceSnapshot::from_hyprland("current", NEW_MONITORS, NEW_WORKSPACES)
+            .expect("snapshot");
+        let id = assert_special_mini(&first, "DP-3");
+        assert_eq!(id, assert_special_mini(&second, "DP-3"));
+        assert_eq!(first.monitors[1].special_workspace, None);
+        assert_eq!(first.monitors[0].active_workspace, 5);
+        assert!(
+            WorkspaceSnapshot::from_hyprland(
+                "current",
+                NEW_MONITORS,
+                br#"[{"id":null,"name":"plain","monitor":"DP-3","windows":0}]"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_special_shapes_keep_their_real_ids() {
+        let monitors = br#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":12,"name":"writing"},"specialWorkspace":{"id":-98,"name":"special:mini"}},{"name":"DP-2","focused":false,"activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":0,"name":""}}]"#;
+        let snapshot =
+            WorkspaceSnapshot::from_hyprland("current", monitors, WORKSPACES).expect("snapshot");
+        assert_eq!(assert_special_mini(&snapshot, "DP-1"), -98);
+        assert_eq!(snapshot.monitors[1].special_workspace, None);
     }
 
     #[test]
