@@ -21,7 +21,8 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `layout`, `flow_order`.
+`path`, `layout`, `flow_order`, `image_source`, and `asset` when the renderer has an
+asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
 an optional advertisement; unknown entries there do not reject the handshake.
@@ -91,6 +92,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `transitions` | Optional per-property durations: `color` and `offset` |
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
+| `source` | Optional `[x,y,w,h]` image-pixel crop of an image node; see Source rectangle. Requires the `image_source` capability |
 | `children` | Optional flow order of a laid-out group's children; see Flow order. Requires the `flow_order` capability |
 
 ### Layout
@@ -292,16 +294,65 @@ node text or semantic data. Pairing controllers use this for ephemeral prompts.
 
 ## Interactive images
 
-Image nodes require `image:{width,height,rgba:[...]}` containing RGBA8 bytes.
-Dimensions are 1–256 pixels with exactly `width * height * 4` bytes. Channels
-allow at most 1 MiB decoded pixels and 128 distinct image assets; the 1 MiB JSON
-message limit still applies. Unchanged pixel data reuses native texture identity.
+An image node's `image` names exactly one pixel source:
+
+| Source | Form | Limits |
+| --- | --- | --- |
+| Raw | `{width,height,rgba:[...]}` RGBA8 bytes | 1–256 px per side, exactly `width*height*4` bytes |
+| Inline PNG | `{width,height,png:"<base64>"}` | at most 94,208 bytes and 1024 px per side |
+| Asset | `{asset:"<name>"}` | see Asset roots; `width` and `height` must be absent |
+
 Bounds scale the image; parent offsets and sibling ordering apply. A laid-out image
-(one with `layout`) needs no `bounds`: it measures as its pixel size, an explicit `width`
-or `height` scales the other axis by the aspect ratio, and both stretch it. It does not
-stretch across its container's cross axis unless `self` says `stretch`. Color alpha
-sets opacity; RGB does not tint pixels. Validation and asset construction occur
-outside the frame loop. No node loads files or URLs.
+(one with `layout`) needs no `bounds`: it measures as its pixel size (the `source`
+rectangle's size when there is one), an explicit `width` or `height` scales the other
+axis by the aspect ratio, and both stretch it. It does not stretch across its
+container's cross axis unless `self` says `stretch`. Color alpha sets opacity; RGB does
+not tint pixels. Validation and decoding occur outside the frame loop. Unchanged pixel
+data reuses native texture identity.
+
+A channel's images together decode to at most 64 MiB and reference at most 128 distinct
+images, counted over its committed nodes plus the pending patch. Raw RGBA keeps its
+own 1 MiB budget and inline PNG its 8 MiB one inside that total; the 1 MiB JSON message
+limit still applies.
+
+### Source rectangle
+
+`source:[x,y,w,h]` on an image node, in image pixels, draws that part of the image into
+the node's bounds. It applies to every image source. `w` and `h` must be positive and
+the rectangle must lie inside the image (for an asset, the size in its PNG header);
+otherwise the patch is rejected. Without `source` the whole image is drawn. A node of
+another kind with `source` is rejected. Requires the `image_source` capability.
+
+### Asset roots
+
+An asset image names a PNG in an asset root, a directory the renderer was started with.
+This is the only place a node causes a file to be read; no node loads a URL or any other
+path. Requires the `asset` capability. A renderer started without an asset root does not
+advertise it, rejects asset nodes, and behaves as before for every other node.
+
+- Roots. Each root is one real directory, opened once and held as a descriptor, never
+  a union of directories. The first root is addressed by a bare name (`"frame.png"`,
+  `"cards/atlas.png"`); each further root by `"<directory name>:<name>"`.
+- Names. Each `/`-separated component matches `[A-Za-z0-9._-]+` and is not `.` or
+  `..`; no leading or empty component; at most 255 bytes and 8 components.
+- Containment. Every lookup is `openat2` beneath the root descriptor with symlinks and
+  magic links refused, so a symlink anywhere in the path, even one that stays inside
+  the root, fails. The target must be a regular file of at most 16 MiB.
+- Validation reads only the PNG signature and IHDR (33 bytes) and requires each side to
+  be 1–4096 px, then counts the decoded size against the channel caps. It does not
+  decode.
+- Decoding runs on a worker thread. A patch that needs assets still decoding is held:
+  it gets no ack, later updates to the same channel queue behind it, and other channels
+  keep applying. It is acked `applied` when its assets are ready, or `rejected` if a
+  decode fails or takes longer than 30 s. A held patch is never partly applied. A
+  client may have at most 32 updates held; further ones are rejected.
+- Cache. Decoded images are shared by every channel under `(root, name)` and replaced if
+  the file changes. A channel's committed state keeps its images alive; the renderer
+  evicts unreferenced ones, least recently used first, beyond 256 MiB.
+
+Producers using `asset` or `source` list `asset` or `image_source` in
+`required_capabilities`: a renderer without them rejects the hello instead of drawing
+nodes it would misread.
 
 ## Overlay suspension
 

@@ -27,6 +27,7 @@ pub mod capture;
 pub mod channels;
 pub mod interactive;
 pub mod layout;
+pub mod resources;
 pub mod service_stream;
 pub mod services;
 pub mod tasks;

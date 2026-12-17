@@ -2,6 +2,7 @@ use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
     image_data, layout,
     path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
+    resources::{AssetRef, AssetRoots, MAX_CHANNEL_BYTES, Waker},
     scene::{
         Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
     },
@@ -27,31 +28,40 @@ enum Kind {
     Image,
     Path,
 }
-/// `rgba` is raw pixels from Scheme; `png` is base64 PNG from a stage image zone.
+/// `rgba` is raw pixels from Scheme; `png` is base64 PNG from a stage image zone; `asset`
+/// names a PNG in the renderer's asset root and takes its size from the file.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 struct ImageDefinition {
+    #[serde(default)]
     width: u32,
+    #[serde(default)]
     height: u32,
     #[serde(default)]
     rgba: Option<Vec<u8>>,
     #[serde(default)]
     png: Option<String>,
+    #[serde(default)]
+    asset: Option<String>,
 }
 enum ImageSource<'a> {
     Rgba(&'a [u8]),
     Png(&'a str),
+    Asset(&'a str),
 }
 impl ImageDefinition {
     fn source(&self) -> Result<ImageSource<'_>> {
-        match (&self.rgba, &self.png) {
-            (Some(rgba), None) => Ok(ImageSource::Rgba(rgba)),
-            (None, Some(png)) => Ok(ImageSource::Png(png)),
-            _ => anyhow::bail!("image needs exactly one of rgba or png"),
+        match (&self.rgba, &self.png, &self.asset) {
+            (Some(rgba), None, None) => Ok(ImageSource::Rgba(rgba)),
+            (None, Some(png), None) => Ok(ImageSource::Png(png)),
+            (None, None, Some(asset)) => Ok(ImageSource::Asset(asset)),
+            _ => anyhow::bail!("image needs exactly one of rgba, png or asset"),
         }
     }
     /// Checks dimensions and encoded size without decoding; returns decoded RGBA bytes.
+    /// Asset images are sized by [`AssetRoots::resolve`] instead.
     fn validate(&self) -> Result<usize> {
         let side = match self.source()? {
+            ImageSource::Asset(_) => anyhow::bail!("asset images are validated by their root"),
             ImageSource::Rgba(_) => 256,
             ImageSource::Png(png) => {
                 ensure!(
@@ -76,12 +86,14 @@ impl ImageDefinition {
         }
         Ok(bytes)
     }
-    fn asset(&self) -> Result<ImageAsset> {
+    /// Decodes inline pixels; asset images load through their root instead.
+    fn decode(&self) -> Result<ImageAsset> {
         match self.source()? {
             ImageSource::Rgba(rgba) => {
                 ImageAsset::from_rgba(self.width, self.height, rgba.to_vec())
             }
             ImageSource::Png(png) => decoded_png(png, self.width, self.height),
+            ImageSource::Asset(_) => anyhow::bail!("asset images load through their root"),
         }
     }
 }
@@ -517,6 +529,9 @@ struct Definition {
     kind: Kind,
     #[serde(default)]
     image: Option<ImageDefinition>,
+    /// Image-pixel rectangle `[x, y, w, h]` drawn instead of the whole image.
+    #[serde(default)]
+    source: Option<[f32; 4]>,
     #[serde(default)]
     path: Option<PathShape>,
     #[serde(default)]
@@ -569,7 +584,7 @@ fn valid_color(color: &[f32; 4]) -> bool {
         .iter()
         .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
-fn parse(values: &[Value]) -> Result<Vec<Definition>> {
+fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
     ensure!(values.len() <= 4096, "Interactive scene exceeds 4096 nodes");
     let nodes: Vec<Definition> = values
         .iter()
@@ -593,8 +608,9 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
         "Only one node may request initial focus"
     );
     let (mut path_commands, mut path_vertices, mut path_indices) = (0usize, 0usize, 0usize);
-    let (mut rgba_bytes, mut png_bytes) = (0usize, 0usize);
+    let (mut rgba_bytes, mut png_bytes, mut asset_bytes) = (0usize, 0usize, 0usize);
     let mut unique_images = HashSet::new();
+    let mut assets: HashMap<String, AssetRef> = HashMap::new();
     let mut rendered = 0usize;
     for (index, node) in nodes.iter().enumerate() {
         ensure!(
@@ -633,7 +649,37 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                 .image
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("image node {} requires image data", node.key))?;
-            let bytes = image.validate().map_err(keyed)?;
+            let bytes = if let ImageSource::Asset(name) = image.source().map_err(keyed)? {
+                ensure!(
+                    image.width == 0 && image.height == 0,
+                    "image node {}: an asset image takes its size from the file",
+                    node.key
+                );
+                let roots = roots.ok_or_else(|| {
+                    anyhow::anyhow!("image node {}: no asset root is configured", node.key)
+                })?;
+                if !assets.contains_key(name) {
+                    assets.insert(
+                        name.to_owned(),
+                        roots.resolve(name).map_err(|error| {
+                            anyhow::anyhow!("image node {}: {error:#}", node.key)
+                        })?,
+                    );
+                }
+                assets[name].rgba_bytes()
+            } else {
+                image.validate().map_err(keyed)?
+            };
+            if let Some(source) = node.source {
+                let size = image_size(image, &assets).unwrap_or_default();
+                ensure!(
+                    valid_source(source, size),
+                    "image node {}: source rectangle must lie within the {}x{} image",
+                    node.key,
+                    size.0,
+                    size.1
+                );
+            }
             ensure!(
                 node.layout.is_some() || (node.bounds[2] > 0.0 && node.bounds[3] > 0.0),
                 "image node {}: display bounds must be positive",
@@ -645,7 +691,16 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                 "Interactive scene exceeds 128 unique images"
             );
             // Raw RGBA and PNG zones have separate budgets: the PNG one matches the host's.
-            if image.png.is_none() {
+            if image.asset.is_some() {
+                if first {
+                    asset_bytes += bytes;
+                    ensure!(
+                        asset_bytes + png_bytes + rgba_bytes <= MAX_CHANNEL_BYTES,
+                        "image node {}: images exceed the {MAX_CHANNEL_BYTES} byte decoded channel budget",
+                        node.key
+                    );
+                }
+            } else if image.png.is_none() {
                 rgba_bytes += bytes;
                 ensure!(
                     rgba_bytes <= 1024 * 1024,
@@ -665,6 +720,7 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                 values[index].get("image").is_none(),
                 "Image field requires image kind"
             );
+            ensure!(node.source.is_none(), "Source field requires image kind");
         }
         if node.kind == Kind::Path {
             let keyed = |message: String| anyhow::anyhow!("path node {}: {message}", node.key);
@@ -777,11 +833,15 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
             );
         }
     }
+    ensure!(
+        asset_bytes + png_bytes + rgba_bytes <= MAX_CHANNEL_BYTES,
+        "images exceed the {MAX_CHANNEL_BYTES} byte decoded channel budget"
+    );
     // Budgets are settled before any decode; decoding here makes a channel ack mean "decoded".
     for node in &nodes {
         if let Some(image) = node.image.as_ref().filter(|i| i.png.is_some()) {
             image
-                .asset()
+                .decode()
                 .map_err(|error| anyhow::anyhow!("image node {}: {error:#}", node.key))?;
         }
     }
@@ -800,7 +860,46 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
         }
     }
     validate_children(&nodes, &keys)?;
-    Ok(nodes)
+    Ok(Parsed {
+        definitions: nodes,
+        assets,
+    })
+}
+
+/// A parsed scene and the asset files its image nodes name, opened and header-checked.
+struct Parsed {
+    definitions: Vec<Definition>,
+    assets: HashMap<String, AssetRef>,
+}
+
+/// Whether a validated scene can be applied yet.
+pub enum Validated {
+    /// Every referenced asset is decoded; the handles keep them cached while the channel
+    /// state that references them lives.
+    Ready(Vec<ImageAsset>),
+    /// Valid, but an asset is still decoding. The waker fires when it finishes.
+    Held,
+}
+
+/// The image's pixel size: the node's declared size, or the header size of its asset.
+fn image_size(image: &ImageDefinition, assets: &HashMap<String, AssetRef>) -> Option<(u32, u32)> {
+    match &image.asset {
+        Some(name) => assets
+            .get(name)
+            .map(|asset| (asset.width(), asset.height())),
+        None => Some((image.width, image.height)),
+    }
+}
+
+fn valid_source(source: [f32; 4], (width, height): (u32, u32)) -> bool {
+    let [x, y, w, h] = source;
+    bounded(&source)
+        && x >= 0.0
+        && y >= 0.0
+        && w > 0.0
+        && h > 0.0
+        && x + w <= width as f32
+        && y + h <= height as f32
 }
 
 /// Absolute and unstyled children sit outside the flow, so panels can add backgrounds and
@@ -891,8 +990,35 @@ fn flow_order<D: Borrow<Definition>>(nodes: &[D]) -> Vec<usize> {
     }
     order
 }
+/// Validates a scene that cannot reference asset roots.
 pub fn validate_nodes(nodes: &[Value]) -> Result<()> {
-    parse(nodes).map(|_| ())
+    parse(nodes, None).map(|_| ())
+}
+
+/// Validates a scene against `roots` and starts decoding its assets. Nothing here waits for
+/// a decode: a scene whose assets are not ready is [`Validated::Held`] until `waker` fires.
+pub fn validate_nodes_with(
+    nodes: &[Value],
+    roots: Option<&AssetRoots>,
+    waker: &Waker,
+) -> Result<Validated> {
+    let parsed = parse(nodes, roots)?;
+    let Some(roots) = roots else {
+        return Ok(Validated::Ready(Vec::new()));
+    };
+    let mut ready = Vec::with_capacity(parsed.assets.len());
+    let mut pending = false;
+    for asset in parsed.assets.values() {
+        match roots.request(asset, waker)? {
+            Some(image) => ready.push(image),
+            None => pending = true,
+        }
+    }
+    Ok(if pending {
+        Validated::Held
+    } else {
+        Validated::Ready(ready)
+    })
 }
 
 #[derive(Clone)]
@@ -1047,13 +1173,25 @@ pub struct InteractiveScene {
     focus_enabled: bool,
     scale: f32,
     dirty: bool,
+    assets: Option<Arc<AssetRoots>>,
 }
 impl InteractiveScene {
     pub fn new() -> Self {
         Self::default()
     }
+    /// A scene whose image nodes may name files in `assets`. With `None`, asset images
+    /// are rejected and every other node behaves as in [`Self::new`].
+    pub fn with_assets(assets: Option<Arc<AssetRoots>>) -> Self {
+        Self {
+            assets,
+            ..Self::default()
+        }
+    }
     pub fn apply(&mut self, nodes: &[Value]) -> Result<bool> {
-        let definitions = parse(nodes)?;
+        let Parsed {
+            definitions,
+            assets,
+        } = parse(nodes, self.assets.as_deref())?;
         let interactive = |key: &String| definitions.iter().any(|n| n.key == *key && n.input);
         let hover = self.hover.as_ref().filter(|key| interactive(key)).cloned();
         let pressed = self
@@ -1079,12 +1217,21 @@ impl InteractiveScene {
                 if let Some(image) = images.get(data) {
                     Some(image.clone())
                 } else {
-                    let image = if let Some(old) = previous_images.get(data) {
+                    let keyed = |error: anyhow::Error| {
+                        anyhow::anyhow!("image node {}: {error:#}", definition.key)
+                    };
+                    let image = if let Some(name) = &data.asset {
+                        let (Some(file), Some(roots)) = (assets.get(name), &self.assets) else {
+                            anyhow::bail!(
+                                "image node {}: asset {name:?} unresolved",
+                                definition.key
+                            );
+                        };
+                        roots.load(file).map_err(keyed)?
+                    } else if let Some(old) = previous_images.get(data) {
                         (*old).clone()
                     } else {
-                        data.asset().map_err(|error| {
-                            anyhow::anyhow!("image node {}: {error:#}", definition.key)
-                        })?
+                        data.decode().map_err(keyed)?
                     };
                     images.insert(data.clone(), image.clone());
                     Some(image)
@@ -1095,7 +1242,7 @@ impl InteractiveScene {
             changed |= self
                 .nodes
                 .get(index)
-                .is_none_or(|n| n.definition != definition);
+                .is_none_or(|n| n.definition != definition || n.image != image);
             let node = if let Some(old) = previous.get(definition.key.as_str()) {
                 let mut node = (*old).clone();
                 node.definition = definition;
@@ -1146,10 +1293,13 @@ impl InteractiveScene {
                             font_size: d.font_size,
                             overflow: text_overflow(d.overflow),
                         }),
-                        image: d
-                            .image
-                            .as_ref()
-                            .map(|image| [image.width as f32, image.height as f32]),
+                        image: d.image.as_ref().map(|_| {
+                            let natural =
+                                retained[*index].image.as_ref().map_or([0.0; 2], |image| {
+                                    [image.width() as f32, image.height() as f32]
+                                });
+                            d.source.map_or(natural, |source| [source[2], source[3]])
+                        }),
                     }
                 })
                 .collect();
@@ -1553,11 +1703,16 @@ impl InteractiveScene {
                         output.push(Node::Image {
                             bounds: Bounds::new(x, y, width, height),
                             image: image.clone(),
-                            source: Bounds::new(
-                                0.0,
-                                0.0,
-                                image.width() as f32,
-                                image.height() as f32,
+                            source: definition.source.map_or_else(
+                                || {
+                                    Bounds::new(
+                                        0.0,
+                                        0.0,
+                                        image.width() as f32,
+                                        image.height() as f32,
+                                    )
+                                },
+                                |[x, y, w, h]| Bounds::new(x, y, w, h),
                             ),
                             opacity: color[3],
                         });

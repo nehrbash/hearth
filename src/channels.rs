@@ -1,3 +1,8 @@
+use crate::{
+    interactive::Validated,
+    resources::{AssetRoots, Waker},
+    scene::ImageAsset,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_CLIENTS: usize = 16;
@@ -33,7 +38,15 @@ const CAPABILITIES: &[&str] = &[
     "path",
     "layout",
     "flow_order",
+    "image_source",
 ];
+/// Advertised only by a listener with asset roots, so a producer that needs them is
+/// refused at hello rather than on every asset node.
+const ASSET_CAPABILITY: &str = "asset";
+/// How long a patch may wait for its assets to decode before it is rejected.
+const ASSET_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Updates one client may have waiting on asset decodes; each holds up to a 1 MiB message.
+const MAX_HELD_PER_CLIENT: usize = 32;
 
 #[derive(serde::Serialize)]
 struct Encoded<'a> {
@@ -53,7 +66,7 @@ impl Write for ByteCount {
     }
 }
 
-fn validate_required_capabilities(value: &Value) -> Result<()> {
+fn validate_required_capabilities(value: &Value, capabilities: &[&str]) -> Result<()> {
     let Some(required) = value.get("required_capabilities") else {
         return Ok(());
     };
@@ -70,7 +83,7 @@ fn validate_required_capabilities(value: &Value) -> Result<()> {
             "Invalid required capability length"
         );
         ensure!(
-            CAPABILITIES.contains(&capability),
+            capabilities.contains(&capability),
             "Unsupported required capability: {capability}"
         );
     }
@@ -88,6 +101,8 @@ pub struct ChannelSnapshot {
     pub data: Option<Value>,
     pub received_at: Instant,
     pub validation_us: u64,
+    /// Keeps this state's decoded assets cached for as long as a renderer holds the snapshot.
+    _pins: Vec<ImageAsset>,
 }
 impl ChannelSnapshot {
     pub fn sensitive(&self) -> bool {
@@ -122,6 +137,14 @@ pub struct ChannelListener {
 }
 impl ChannelListener {
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::bind_with_assets(path, None)
+    }
+    /// Like [`Self::bind`], with image nodes allowed to name files in `assets`. A patch whose
+    /// assets are still decoding is held without an ack while other channels keep applying.
+    pub fn bind_with_assets(
+        path: impl AsRef<Path>,
+        assets: Option<Arc<AssetRoots>>,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let parent = path
             .parent()
@@ -151,9 +174,24 @@ impl ChannelListener {
         notify.set_nonblocking(true)?;
         let shared = mailbox.clone();
         let stopped = stop.clone();
+        let signal = wake.try_clone()?;
+        let waker: Waker = Arc::new(move || {
+            let mut signal = &signal;
+            let _ = signal.write(&[1]);
+        });
         let worker = thread::Builder::new()
             .name("hearth-channels".into())
-            .spawn(move || run(listener, worker_wake, notify, &stopped, &shared))?;
+            .spawn(move || {
+                run(
+                    listener,
+                    worker_wake,
+                    notify,
+                    &stopped,
+                    &shared,
+                    assets,
+                    waker,
+                )
+            })?;
         Ok(Self {
             path,
             identity,
@@ -454,12 +492,27 @@ fn ack(value: &Value, error: Option<String>) -> Value {
     json!({"type":"ack","status":if error.is_none(){"applied"}else{"rejected"},"channel":value.get("channel"),"epoch":value.get("epoch"),"seq":value.get("seq"),"reason":error})
 }
 
+enum Applied {
+    Done(String),
+    /// Valid, but an asset is still decoding; nothing was stored.
+    Held,
+}
+
+struct Held {
+    client: u64,
+    channel: String,
+    value: Value,
+    received: Instant,
+}
+
 fn apply(
     value: &Value,
     client: u64,
     store: &mut BTreeMap<String, Stored>,
     received: Instant,
-) -> Result<String> {
+    assets: Option<&AssetRoots>,
+    waker: &Waker,
+) -> Result<Applied> {
     let channel = name(value, "channel")?;
     let epoch = number(value, "epoch")?;
     let seq = number(value, "seq")?;
@@ -526,7 +579,10 @@ fn apply(
         }
         _ => anyhow::bail!("Unknown update type"),
     };
-    crate::interactive::validate_nodes(&nodes)?;
+    let pins = match crate::interactive::validate_nodes_with(&nodes, assets, waker)? {
+        Validated::Ready(pins) => pins,
+        Validated::Held => return Ok(Applied::Held),
+    };
     let mut counter = ByteCount(0);
     serde_json::to_writer(
         &mut counter,
@@ -559,6 +615,7 @@ fn apply(
         data,
         received_at: received,
         validation_us: received.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        _pins: pins,
     });
     store.insert(
         channel.clone(),
@@ -568,7 +625,10 @@ fn apply(
             bytes,
         },
     );
-    Ok(channel)
+    if let Some(assets) = assets {
+        assets.trim();
+    }
+    Ok(Applied::Done(channel))
 }
 fn error(mailbox: &Mutex<Mailbox>, notify: &UnixStream, message: String) {
     if let Ok(mut m) = mailbox.lock() {
@@ -596,6 +656,8 @@ fn run(
     notify: UnixStream,
     stop: &AtomicBool,
     mailbox: &Mutex<Mailbox>,
+    assets: Option<Arc<AssetRoots>>,
+    waker: Waker,
 ) {
     let session_id = format!(
         "{}-{}",
@@ -608,6 +670,11 @@ fn run(
     let mut clients: Vec<Client> = Vec::new();
     let mut store = BTreeMap::<String, Stored>::new();
     let mut next_id = 0u64;
+    let mut held: Vec<Held> = Vec::new();
+    let mut capabilities = CAPABILITIES.to_vec();
+    if assets.is_some() {
+        capabilities.push(ASSET_CAPABILITY);
+    }
     while !stop.load(Ordering::Acquire) {
         let mut fds = vec![
             libc::pollfd {
@@ -638,7 +705,13 @@ fn run(
             libc::poll(
                 fds.as_mut_ptr(),
                 fds.len() as _,
-                if pending { 0 } else { -1 },
+                if pending {
+                    0
+                } else if held.is_empty() {
+                    -1
+                } else {
+                    1000
+                },
             )
         };
         if ready < 0 {
@@ -650,7 +723,8 @@ fn run(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if fds[1].revents != 0 {
+        let woken = fds[1].revents != 0;
+        if woken {
             let _ = drain(&wake);
         }
         let outbound = mailbox
@@ -788,18 +862,48 @@ fn run(
                             client.closing = true;
                             return client.queue(json!({"type":"hello","major":2,"status":"rejected","reason":"Unsupported major version"}),None);
                         }
-                        if let Err(error) = validate_required_capabilities(&value) {
+                        if let Err(error) = validate_required_capabilities(&value, &capabilities) {
                             client.closing = true;
                             return client.queue(json!({"type":"hello","major":2,"status":"rejected","reason":error.to_string()}), None);
                         }
                         client.hello = true;
-                        return client.queue(json!({"type":"hello","major":2,"session_id":session_id,"capabilities":CAPABILITIES}),None);
+                        return client.queue(json!({"type":"hello","major":2,"session_id":session_id,"capabilities":capabilities}),None);
                     }
                     match kind {
                         "baseline" | "patch" => {
-                            let channel = apply(&value, client.id, &mut store, received)?;
-                            changed.insert(channel);
-                            client.queue(ack(&value, None), None)?;
+                            let channel = name(&value, "channel")?;
+                            let behind = held.iter().any(|entry| entry.channel == channel);
+                            ensure!(
+                                held.iter()
+                                    .filter(|entry| entry.client == client.id)
+                                    .count()
+                                    < MAX_HELD_PER_CLIENT,
+                                "Too many updates awaiting asset decode"
+                            );
+                            let outcome = if behind {
+                                Applied::Held
+                            } else {
+                                apply(
+                                    &value,
+                                    client.id,
+                                    &mut store,
+                                    received,
+                                    assets.as_deref(),
+                                    &waker,
+                                )?
+                            };
+                            match outcome {
+                                Applied::Done(channel) => {
+                                    changed.insert(channel);
+                                    client.queue(ack(&value, None), None)?;
+                                }
+                                Applied::Held => held.push(Held {
+                                    client: client.id,
+                                    channel,
+                                    value: value.clone(),
+                                    received,
+                                }),
+                            }
                         }
                         "inspect" => {
                             let channel = name(&value, "channel")?;
@@ -852,6 +956,45 @@ fn run(
             if client.input.len() > MAX_LINE {
                 dead.insert(client.id);
                 error(mailbox, &notify, "Producer input exceeds 1 MiB".into());
+            }
+        }
+        if !held.is_empty() && (woken || ready == 0) {
+            let mut blocked = BTreeSet::new();
+            for entry in std::mem::take(&mut held) {
+                if dead.contains(&entry.client) || !clients.iter().any(|c| c.id == entry.client) {
+                    continue;
+                }
+                let outcome = if blocked.contains(&entry.channel) {
+                    Ok(Applied::Held)
+                } else if entry.received.elapsed() > ASSET_DECODE_TIMEOUT {
+                    Err(anyhow::anyhow!("Asset decode timed out"))
+                } else {
+                    apply(
+                        &entry.value,
+                        entry.client,
+                        &mut store,
+                        entry.received,
+                        assets.as_deref(),
+                        &waker,
+                    )
+                };
+                let reply = match outcome {
+                    Ok(Applied::Held) => {
+                        blocked.insert(entry.channel.clone());
+                        held.push(entry);
+                        continue;
+                    }
+                    Ok(Applied::Done(channel)) => {
+                        changed.insert(channel);
+                        ack(&entry.value, None)
+                    }
+                    Err(e) => ack(&entry.value, Some(e.to_string())),
+                };
+                if let Some(client) = clients.iter_mut().find(|c| c.id == entry.client)
+                    && client.queue(reply, None).is_err()
+                {
+                    dead.insert(client.id);
+                }
             }
         }
         if !changed.is_empty() {
@@ -956,6 +1099,7 @@ mod tests {
             data: Some(json!({"sensitive":true,"draft":"private draft"})),
             received_at: Instant::now(),
             validation_us: 0,
+            _pins: Vec::new(),
         };
         for kind in ["inspect", "channel_update"] {
             let response = payload(&snapshot, kind);

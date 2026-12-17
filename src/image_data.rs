@@ -112,12 +112,49 @@ pub fn decode_png_rgba(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>>
         (w, h) == (width, height),
         "PNG is {w}x{h} but the node declares {width}x{height}"
     );
+    decode_checked(bytes, w, h, 2 * 1024 * 1024)
+}
+
+pub const MAX_ASSET_SIDE: u32 = 4096;
+pub const MAX_ASSET_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Decoder-internal allocation bound for asset files; the RGBA output is bounded separately.
+const ASSET_DECODER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Dimensions of an asset PNG from its first 33 bytes, within the asset side limit.
+pub fn asset_dimensions(header: &[u8]) -> Result<(u32, u32)> {
+    let (w, h) = png_dimensions(header)?;
+    ensure!(
+        (1..=MAX_ASSET_SIDE).contains(&w) && (1..=MAX_ASSET_SIDE).contains(&h),
+        "PNG is {w}x{h}; each side must be 1..{MAX_ASSET_SIDE}"
+    );
+    Ok((w, h))
+}
+
+/// Decodes an asset-root PNG to RGBA8; `width` and `height` come from its already-checked IHDR.
+pub fn decode_asset_png(bytes: &[u8], width: u32, height: u32) -> Result<ImageAsset> {
+    ensure!(
+        bytes.len() as u64 <= MAX_ASSET_FILE_BYTES,
+        "PNG is {} bytes; limit is {MAX_ASSET_FILE_BYTES}",
+        bytes.len()
+    );
+    ensure!(
+        asset_dimensions(bytes)? == (width, height),
+        "PNG changed size after validation"
+    );
+    ImageAsset::from_rgba(
+        width,
+        height,
+        decode_checked(bytes, width, height, ASSET_DECODER_BYTES)?,
+    )
+}
+
+fn decode_checked(bytes: &[u8], w: u32, h: u32, buffer_limit: usize) -> Result<Vec<u8>> {
     let mut options = png::DecodeOptions::default();
     options.set_ignore_crc(false);
     options.set_ignore_adler32(false);
     let mut decoder = png::Decoder::new_with_options(std::io::Cursor::new(bytes), options);
     decoder.set_limits(png::Limits {
-        bytes: 2 * 1024 * 1024,
+        bytes: buffer_limit,
     });
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
