@@ -89,9 +89,14 @@
     (change (assq-ref available 'state) 'devices
       (list->vector (map (lambda (n) (change device 'path (format #f "/org/bluez/hci0/dev_~a" n))) (iota 7))))))
 (feed many)
-(check (string-contains (scm->json-string (nodes)) "4 more") "Overflow count missing")
-(click "next") (click "next")
-(check (string-contains (scm->json-string (nodes)) "7–7 of 7") "Last device page hidden")
+(check (string-contains (scm->json-string (nodes)) "Devices (7)") "Device count missing")
+(check (every (lambda (n) (string-contains (scm->json-string (nodes)) (format #f "\"device-~a-1\"" n))) (iota 7))
+       "Every device must be reachable in the scrolling list")
+(check (not (string-contains (scm->json-string (nodes)) "\"previous\"")) "Pager buttons must be gone")
+(click "device-6-1")
+(check (equal? "/org/bluez/hci0/dev_6" (ui-field (ui-field (car sent) "request") "path"))
+       "Last device action targeted the wrong device")
+(bluetooth-disconnected! model send)
 
 (define pair (pipe))
 (define reader ((@@ (bluetooth-ui) pipe-reader) (car pair)))

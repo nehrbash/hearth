@@ -78,8 +78,10 @@
 (click "outputs") (check (string-contains (scm->json-string (nodes)) "50%") "Unknown channelmap loses valid volume")
 (feed (change envelope 'state (change state 'nodes
   (list->vector (map (lambda (id) (change node 'id id)) (iota 4 1))))))
-(check (string-contains (scm->json-string (nodes)) "1 more") "Overflow count missing")
-(click "next") (check (string-contains (scm->json-string (nodes)) "4–4 of 4") "Last page inaccessible")
+(check (every (lambda (id) (string-contains (scm->json-string (nodes)) (format #f "\"~a-card\"" id))) (iota 4 1))
+       "Overflowing list must keep every node reachable in the scroll container")
+(check (string-contains (scm->json-string (nodes)) "\"overflow\":\"scroll\"") "List does not scroll")
+(check (not (string-contains (scm->json-string (nodes)) "\"bounds\":[0,0,720")) "Panel placed by coordinates")
 (feed '((version . 1) (service . "pipewire") (status . "unavailable") (observed_at_ms . 2) (state . null) (error . "Server stopped")))
 (check (equal? "unavailable" (ui-field (audio-data model) "status")) "Unavailable state hidden")
 (check (> (vector-length (nodes)) 0) "Unavailable audio cannot render")

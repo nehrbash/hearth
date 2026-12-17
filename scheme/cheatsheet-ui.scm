@@ -23,6 +23,13 @@
 (define row-height 34)
 (define group-gap 18)
 (define column-gap 24)
+(define panel-padding-top 18)
+(define panel-padding-bottom 24)
+(define panel-gap 10)
+(define title-height 40)
+(define search-height 40)
+(define status-height 24)
+(define footer-height 20)
 
 (define (field value key)
   (and (list? value) (ui-field value key)))
@@ -31,13 +38,14 @@
   (string-join (string-tokenize value) " "))
 
 (define-record-type <cheatsheet-ui>
-  (%make-cheatsheet-ui bindings editor selected scroll width height truncated malformed?
+  (%make-cheatsheet-ui bindings editor selected scroll scroll-seq width height truncated malformed?
                        status view closed?)
   cheatsheet-ui?
   (bindings bindings set-bindings!)
   (editor editor)
   (selected cheatsheet-selected set-selected!)
-  (scroll cheatsheet-scroll set-scroll!)
+  (scroll cheatsheet-scroll %set-scroll!)
+  (scroll-seq scroll-seq set-scroll-seq!)
   (width width set-width!)
   (height height set-height!)
   (truncated cheatsheet-truncated? set-truncated!)
@@ -47,8 +55,19 @@
   (closed? cheatsheet-closed? set-closed!))
 
 (define (make-cheatsheet-ui)
-  (%make-cheatsheet-ui '() (make-text-editor) #f 0 1200 800 #f #f
+  (%make-cheatsheet-ui '() (make-text-editor) #f 0 0 1200 800 #f #f
                        "Waiting for keybind inventory" 0 #t))
+
+;; Rust owns the wheel offset; the model's scroll is only the offset it last asked for,
+;; and a new sequence number makes Rust apply it again.
+(define (set-scroll! model value)
+  (unless (= value (cheatsheet-scroll model))
+    (%set-scroll! model value)
+    (set-scroll-seq! model (+ 1 (scroll-seq model)))))
+
+(define (reset-scroll! model)
+  (%set-scroll! model 0)
+  (set-scroll-seq! model (+ 1 (scroll-seq model))))
 
 (define (cheatsheet-query model)
   (editor-text (editor model)))
@@ -179,22 +198,19 @@
       groups)
     (values (reverse layouts) (apply max (vector->list heights)))))
 
-(define (panel-geometry model)
-  (let* ((vw (width model)) (vh (height model))
-         (pw (max 320 (min 1180 (- vw 32))))
-         (ph (max 280 (min 900 (- vh 32))))
-         (x (/ (- vw pw) 2)) (y (/ (- vh ph) 2))
-         (body-x (+ x 24)) (body-y (+ y 154))
-         (body-width (- pw 48)) (body-height (max 64 (- ph 222)))
-         (column-width (/ (- body-width (* column-gap 2)) 3)))
-    (values x y pw ph body-x body-y body-width body-height column-width)))
+(define (panel-width model) (max 320 (min 1180 (- (width model) 32))))
+(define (panel-height model) (max 280 (min 900 (- (height model) 32))))
+
+;; Height left for the list once the fixed-height header and footer rows and the gaps
+;; between all five rows are taken from the panel.
+(define (body-height model)
+  (max 64 (- (panel-height model) panel-padding-top panel-padding-bottom
+             title-height search-height status-height footer-height (* 4 panel-gap))))
 
 (define (maximum-scroll model)
   (call-with-values (lambda () (group-layout model))
     (lambda (_layouts content-height)
-      (call-with-values (lambda () (panel-geometry model))
-        (lambda (_x _y _pw _ph _bx _by _bw body-height _cw)
-          (max 0 (- content-height body-height)))))))
+      (max 0 (- content-height (body-height model))))))
 
 (define (clamp-scroll! model)
   (set-scroll! model (max 0 (min (cheatsheet-scroll model) (maximum-scroll model)))))
@@ -214,16 +230,15 @@
 (define (ensure-selection-visible! model)
   (let ((top (selected-position model)))
     (when top
-      (call-with-values (lambda () (panel-geometry model))
-        (lambda (_x _y _pw _ph _bx _by _bw body-height _cw)
-          (cond ((< top (cheatsheet-scroll model)) (set-scroll! model top))
-                ((> (+ top row-height) (+ (cheatsheet-scroll model) body-height))
-                 (set-scroll! model (- (+ top row-height) body-height)))))))
-  (clamp-scroll! model)))
+      (let ((visible (body-height model)))
+        (cond ((< top (cheatsheet-scroll model)) (set-scroll! model top))
+              ((> (+ top row-height) (+ (cheatsheet-scroll model) visible))
+               (set-scroll! model (- (+ top row-height) visible)))))))
+  (clamp-scroll! model))
 
-(define (select! model binding)
+(define* (select! model binding #:key reveal?)
   (set-selected! model (and binding (field binding "id")))
-  (ensure-selection-visible! model)
+  (when reveal? (ensure-selection-visible! model))
   (set-view! model (+ 1 (view model))))
 
 (define* (cheatsheet-inventory! model value #:optional (source-truncated? #f))
@@ -262,7 +277,7 @@
 
 (define (cheatsheet-open! model)
   (editor-set-text! (editor model) "")
-  (set-scroll! model 0)
+  (reset-scroll! model)
   (set-selected! model (and (pair? (bindings model)) (field (car (bindings model)) "id")))
   (set-closed! model #f)
   (set-view! model (+ 1 (view model))))
@@ -271,13 +286,14 @@
   (let* ((items (visible-bindings model))
          (index (list-index (lambda (item) (equal? (field item "id") (cheatsheet-selected model))) items)))
     (when (pair? items)
-      (select! model (list-ref items (modulo (+ (or index 0) delta) (length items)))))))
+      (select! model (list-ref items (modulo (+ (or index 0) delta) (length items)))
+               #:reveal? #t))))
 
 (define (update-query! model)
   (let* ((items (visible-bindings model))
          (current (find (lambda (item) (equal? (field item "id") (cheatsheet-selected model))) items)))
     (unless current (set-selected! model (and (pair? items) (field (car items) "id"))))
-    (set-scroll! model 0)
+    (reset-scroll! model)
     (ensure-selection-visible! model)
     (set-view! model (+ 1 (view model)))))
 
@@ -295,28 +311,30 @@
        (cond ((equal? name "Escape") (set-closed! model #t) #t)
              ((equal? name "Down") (move-selection! model 1) #t)
              ((equal? name "Up") (move-selection! model -1) #t)
-             ((equal? name "PageDown") (cheatsheet-pointer! model '((event . "scroll") (delta_y . 500))) #t)
-             ((equal? name "PageUp") (cheatsheet-pointer! model '((event . "scroll") (delta_y . -500))) #t)
+             ((equal? name "PageDown") (scroll-by! model 500) #t)
+             ((equal? name "PageUp") (scroll-by! model -500) #t)
              ((editor-key! (editor model) message) (update-query! model) #t)
              ((and (equal? name "Return") (cheatsheet-selected model)) #t)
              (else #f)))
       (else #f))))
 
 (define (cheatsheet-pointer! model message)
-  (let ((event (field message "event")) (key (field message "key"))
-        (delta (field message "delta_y")))
+  (let ((event (field message "event")) (key (field message "key")))
     (cond
       ((and (member event '("press" "activate")) (string? key))
        (let ((binding (find (lambda (item) (equal? key (field item "id")))
                             (visible-bindings model))))
          (and binding (begin (select! model binding) #t))))
-      ((and (equal? event "scroll") (number? delta))
-       (let ((old (cheatsheet-scroll model)))
-         (set-scroll! model (+ old delta))
-         (clamp-scroll! model)
-         (unless (= old (cheatsheet-scroll model)) (set-view! model (+ 1 (view model))))
-         (not (= old (cheatsheet-scroll model)))))
+      ;; Rust scrolls the list itself and forwards a wheel only when the list is already at
+      ;; an end; moving the estimate then would send an offset that jumps the list back.
       (else #f))))
+
+(define (scroll-by! model delta)
+  (let ((old (cheatsheet-scroll model)))
+    (set-scroll! model (+ old delta))
+    (clamp-scroll! model)
+    (unless (= old (cheatsheet-scroll model)) (set-view! model (+ 1 (view model))))
+    (not (= old (cheatsheet-scroll model)))))
 
 (define (display-key key)
   (string-join
@@ -329,96 +347,117 @@
          (string-tokenize key))
     " "))
 
-(define (bounded-label text limit)
-  (if (> (string-length text) limit)
-      (string-append (substring text 0 (max 0 (- limit 1))) "…")
-      text))
+(define absolute-fill
+  '((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)))
+
+(define (extend-root nodes . extra)
+  (cons (append (car nodes) extra) (cdr nodes)))
+
+(define (focus-ink nodes)
+  (extend-root nodes `(states . ((focus . ((color . ,(theme-color 'background))))))))
+
+(define (binding-row binding selected?)
+  (let ((key (field binding "id")) (small (assq-ref font-size 'small)))
+    (extend-root
+      (layout-row key '((height . 34) (shrink . 0) (align . "center") (gap . 8)
+                        (padding . #(0 6 0 6)))
+        (layout-fill (string-append key "-bg")
+                     (theme-color (if selected? 'primary-soft 'surface-raised))
+                     #:states `((focus . ((color . ,(theme-color 'accent))))))
+        (layout-row (string-append key "-keycap")
+                    '((min_width . 56) (max_width . 126) (shrink . 0) (justify . "center")
+                      (padding . #(4 8 4 8)))
+          (layout-fill (string-append key "-keycap-bg") (theme-color 'surface))
+          (focus-ink (layout-text (string-append key "-key") (display-key (field binding "key"))
+                                  #:size small #:overflow "clip")))
+        (focus-ink (layout-text (string-append key "-desc") (field binding "desc")
+                                #:style '((grow . 1) (min_width . 0)))))
+      '(input . #t) '(input_role . "button") '(transitions . ((offset . 80)))
+      `(states . ((hover . ((offset . #(0 -1)))) (pressed . ((offset . #(0 1)))))))))
+
+(define (group-nodes layout selected)
+  (let ((id (string-append "cheatsheet-" (field layout "id"))))
+    (apply layout-column id `((shrink . 0) (padding . #(0 0 ,group-gap 0)))
+           (layout-text (string-append id "-title") (field layout "name")
+                        #:size (assq-ref font-size 'larger) #:color (theme-color 'primary)
+                        #:style `((height . ,group-height) (shrink . 0)))
+           (map (lambda (binding)
+                  (binding-row binding (equal? selected (field binding "id"))))
+                (field layout "items")))))
+
+(define (body-nodes model layouts)
+  (let ((muted (theme-color 'text-muted)) (selected (cheatsheet-selected model)))
+    (with-scroll
+      (layout-scroll "cheatsheet-body" '((grow . 1) (shrink . 1) (min_height . 0))
+        (if (null? layouts)
+            (layout-text "cheatsheet-empty"
+                         (if (null? (bindings model))
+                             "No described keybinds"
+                             "No keybinds match this filter")
+                         #:size (assq-ref font-size 'large) #:color muted
+                         #:style '((padding . #(12 0 0 0))))
+            (apply layout-row "cheatsheet-columns" `((gap . ,column-gap))
+                   (map (lambda (column)
+                          (apply layout-column (format #f "cheatsheet-column-~a" column)
+                                 '((grow . 1) (basis . 0) (min_width . 0))
+                                 (map (lambda (layout) (group-nodes layout selected))
+                                      (filter (lambda (layout) (= column (field layout "column")))
+                                              layouts))))
+                        (iota 3)))))
+      "offset" (scroll-seq model) #:pixels (cheatsheet-scroll model))))
+
+(define (search-nodes model)
+  (let* ((query (cheatsheet-query model)) (empty? (string-null? query))
+         (selection (editor-selection (editor model))))
+    (layout-row "cheatsheet-search-box"
+                `((height . ,search-height) (shrink . 0) (align . "center")
+                  (padding . #(0 12 0 12)))
+      (extend-root (layout-fill "cheatsheet-search" (theme-color 'surface-raised) #:input? #t)
+                   '(autofocus . #t)
+                   `(clipboard_text . ,(if selection
+                                           (substring query (car selection) (cdr selection))
+                                           "")))
+      (layout-text "cheatsheet-query" (if empty? "Type to filter key or description…" query)
+                   #:size (assq-ref font-size 'larger)
+                   #:color (theme-color (if empty? 'text-muted 'text))))))
 
 (define (cheatsheet-nodes model)
-  (call-with-values (lambda () (panel-geometry model))
-    (lambda (x y pw ph body-x body-y body-width body-height column-width)
-      (call-with-values (lambda () (group-layout model))
-        (lambda (layouts _content-height)
-          (let ((nodes '()) (selected (cheatsheet-selected model))
-                (scroll (cheatsheet-scroll model))
-                (muted (theme-color 'text-muted)) (text-color (theme-color 'text)))
-            (define (add node) (set! nodes (cons node nodes)))
-            (define (label key bx by bw bh text size color)
-              (add `((key . ,key) (kind . "text") (order . 2)
-                     (bounds . ,(vector bx by bw bh)) (text . ,text)
-                     (font_size . ,size) (color . ,color))))
-            (add `((key . "cheatsheet-scrim") (kind . "rect")
-                   (bounds . ,(vector 0 0 (width model) (height model)))
-                   (color . ,(theme-color 'scrim))))
-            (add `((key . "cheatsheet-panel") (kind . "rect")
-                   (bounds . ,(vector x y pw ph)) (color . ,(theme-color 'surface))))
-            (for-each add (woodland-frame-nodes "cheatsheet-frame" x y pw ph))
-            (add `((key . "cheatsheet-cap") (kind . "rect")
-                   (bounds . ,(vector x y pw 5)) (color . ,(theme-color 'primary))))
-            (label "cheatsheet-title" (+ x 24) (+ y 18) (- pw 48) 36 "Keybinds"
-                   (assq-ref font-size 'extra-large) text-color)
-            (add `((key . "cheatsheet-search") (kind . "rect")
-                   (bounds . ,(vector (+ x 24) (+ y 68) (- pw 48) 40))
-                   (color . ,(theme-color 'surface-raised)) (input . #t) (autofocus . #t)
-                   (clipboard_text . ,(let ((selection (editor-selection (editor model))))
-                                        (if selection
-                                            (substring (cheatsheet-query model)
-                                                       (car selection) (cdr selection))
-                                            "")))))
-            (label "cheatsheet-query" (+ x 36) (+ y 75) (- pw 72) 28
-                   (if (string-null? (cheatsheet-query model))
-                       "Type to filter key or description…"
-                       (cheatsheet-query model))
-                   (assq-ref font-size 'larger)
-                   (if (string-null? (cheatsheet-query model)) muted text-color))
-            (label "cheatsheet-status" (+ x 24) (+ y 118) (- pw 48) 24
-                   (let ((matches (length (visible-bindings model))))
-                     (if (string-null? (cheatsheet-query model))
-                         (cheatsheet-status model)
-                         (format #f "~a matches · ~a" matches (cheatsheet-status model))))
-                   (assq-ref font-size 'normal) muted)
-            (when (null? (visible-bindings model))
-              (label "cheatsheet-empty" body-x (+ body-y 12) body-width 40
-                     (if (null? (bindings model)) "No described keybinds" "No keybinds match this filter")
-                     (assq-ref font-size 'large) muted))
-            (for-each
-              (lambda (layout)
-                (let* ((column (field layout "column"))
-                       (left (+ body-x (* column (+ column-width column-gap))))
-                       (top (- (+ body-y (field layout "top")) scroll))
-                       (items (field layout "items"))
-                       (group-key (string-append "cheatsheet-" (field layout "id"))))
-                  (when (<= body-y (+ top group-height) (+ body-y body-height))
-                    (label (string-append group-key "-title") left top column-width 24
-                           (field layout "name") (assq-ref font-size 'larger)
-                           (theme-color 'primary)))
-                  (for-each
-                    (lambda (binding index)
-                      (let* ((row-y (+ top group-height (* index row-height)))
-                             (row-key (field binding "id"))
-                             (selected? (equal? row-key selected))
-                             (key-label (bounded-label (display-key (field binding "key")) 18))
-                             (key-width (min 126 (max 56 (+ 16 (* 7 (string-length key-label))))))
-                             (description (bounded-label (field binding "desc")
-                                                         (max 8 (inexact->exact (floor (/ (- column-width key-width 28) 7))))))
-                             (row-visible? (and (<= body-y row-y)
-                                                (<= (+ row-y row-height) (+ body-y body-height)))))
-                        (when row-visible?
-                          (for-each add
-                            (take (scene-button-nodes row-key left row-y column-width row-height ""
-                                                      #t (if selected? 'primary-soft 'surface-raised)
-                                                      #:text-size 1)
-                                  2))
-                          (add `((key . ,(string-append row-key "-keycap")) (parent . ,row-key)
-                                 (kind . "rect") (bounds . ,(vector 6 5 key-width 24))
-                                 (color . ,(theme-color 'surface))))
-                          (label (string-append row-key "-key") (+ left 10) (+ row-y 8)
-                                 (- key-width 8) 18 key-label (assq-ref font-size 'small) text-color)
-                          (label (string-append row-key "-desc") (+ left key-width 18) (+ row-y 7)
-                                 (max 1 (- column-width key-width 28)) 20
-                                 description (assq-ref font-size 'normal) text-color))))
-                    items (iota (length items)))))
-              layouts)
-            (label "cheatsheet-footer" (+ x 24) (- (+ y ph) 30) (- pw 48) 20
-                   "↑ ↓ select · type to filter · wheel scroll · Esc close" (assq-ref font-size 'small) muted)
-            (list->vector (reverse nodes))))))))
+  (call-with-values (lambda () (group-layout model))
+    (lambda (layouts _content-height)
+      (let* ((vw (width model)) (vh (height model))
+             (pw (panel-width model)) (ph (panel-height model))
+             (muted (theme-color 'text-muted))
+             (matches (length (visible-bindings model)))
+             (fixed (lambda (height) `((height . ,height) (shrink . 0)))))
+        (list->vector
+          (cons
+            `((key . "cheatsheet-scrim") (kind . "rect") (bounds . ,(vector 0 0 vw vh))
+              (color . ,(theme-color 'scrim)))
+            (layout-column "cheatsheet-panel"
+                           `((width . ,pw) (height . ,ph) (gap . ,panel-gap)
+                             (padding . #(,panel-padding-top 24 ,panel-padding-bottom 24))
+                             (anchor . ((point . ,(vector (/ vw 2) (/ vh 2)))
+                                        (align . #(0.5 0.5))
+                                        (within . ,(vector 0 0 vw vh)))))
+              (layout-fill "cheatsheet-panel-bg" (theme-color 'surface))
+              (map (lambda (node)
+                     (acons 'layout `((position . "absolute") (left . 0) (top . 0)
+                                      (width . ,pw) (height . ,ph))
+                            node))
+                   (woodland-frame-nodes "cheatsheet-frame" 0 0 pw ph))
+              (list `((key . "cheatsheet-cap") (kind . "rect") (color . ,(theme-color 'primary))
+                      (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0)
+                                 (height . 5)))))
+              (layout-text "cheatsheet-title" "Keybinds" #:size (assq-ref font-size 'extra-large)
+                           #:style (fixed title-height))
+              (search-nodes model)
+              (layout-text "cheatsheet-status"
+                           (if (string-null? (cheatsheet-query model))
+                               (cheatsheet-status model)
+                               (format #f "~a matches · ~a" matches (cheatsheet-status model)))
+                           #:color muted #:style (fixed status-height))
+              (body-nodes model layouts)
+              (layout-text "cheatsheet-footer"
+                           "↑ ↓ select · type to filter · wheel scroll · Esc close"
+                           #:size (assq-ref font-size 'small) #:color muted
+                           #:style (fixed footer-height)))))))))

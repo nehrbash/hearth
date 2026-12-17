@@ -119,53 +119,63 @@
              (else #f)))
       (else #f))))
 
+;; Siblings paint by `order`, so the overlay outranks the panel's own children and the
+;; card outranks the scrim inside it.
+(define (with-order order nodes)
+  (cons (acons 'order order (alist-delete 'order (car nodes))) (cdr nodes)))
+
+(define (confirm-dialog id)
+  (let ((size (lambda (name) (assq-ref font-size name))))
+    (with-order 10
+      (layout-column "session-confirm-overlay"
+                     '((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)
+                       (align . "center") (justify . "center"))
+        (layout-fill "session-confirm-scrim" (theme-color 'scrim) #:input? #t #:order 0)
+        (with-order 1
+          (layout-column "session-confirm-card" '((width . 440) (padding . 24) (gap . 12))
+            (layout-fill "session-confirm-card-bg" (theme-color 'surface-raised))
+            (layout-text "session-confirm-title" (format #f "~a now?" (action-label id))
+                         #:size (size 'extra-large))
+            (layout-text "session-confirm-detail" (cadddr (action-entry id))
+                         #:size (size 'larger) #:color (theme-color 'text-muted)
+                         #:overflow "wrap")
+            (layout-row "session-confirm-buttons" '((gap . 12) (padding . #(8 0 0 0)))
+              (layout-button "session-confirm" "Confirm" #t 'primary
+                             #:text-size (size 'larger) #:layout '((grow . 1)))
+              (layout-button "session-cancel" "Cancel" #t 'surface
+                             #:text-size (size 'larger) #:layout '((grow . 1))))))))))
+
 (define (session-nodes model)
-  (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
-        (confirming (session-confirming model)))
-    (define (add node) (set! nodes (cons node nodes)))
-    (define (label key x y w h text size color)
-      (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
-    (define (button key caption x y w enabled? style)
-      (for-each add (scene-button-nodes key x y w 40 caption enabled? style
-                                        #:text-size (assq-ref font-size 'larger))))
-    (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
-           (color . ,(theme-color 'background))))
-    (add `((key . "session-focus") (kind . "rect") (bounds . #(0 0 1 1))
-           (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
-    (label "session-title" 24 18 672 38 "Session" (assq-ref font-size 'extra-large) text-color)
-    (label "session-status" 24 62 672 26 (session-status model) (assq-ref font-size 'larger) muted)
-    (for-each
-      (lambda (entry index)
-        (let* ((id (car entry)) (y (+ 112 (* index 72)))
-               (selected? (equal? id confirming)))
-          (add `((key . ,(string-append "session-card-" id)) (kind . "rect")
-                 (bounds . ,(vector 24 y 672 60))
-                 (color . ,(theme-color (if selected? 'primary-soft 'surface)))))
-          (label (string-append "session-name-" id) 40 (+ y 8) 300 26 (cadr entry)
-                 (assq-ref font-size 'large) text-color)
-          (label (string-append "session-desc-" id) 40 (+ y 34) 420 20 (cadddr entry)
-                 (assq-ref font-size 'normal) muted)
-          (button (string-append "session-action-" id)
-                  (if (caddr entry) "Choose…" "Run") 540 (+ y 10) 140
-                  (and (not confirming) (not (pending model))) 'primary-soft)))
-      session-actions (iota (length session-actions)))
-    (when confirming
-      (add `((key . "session-confirm-scrim") (kind . "rect") (order . 4)
-             (bounds . #(0 0 720 760)) (color . ,(theme-color 'scrim))))
-      (add `((key . "session-confirm-card") (kind . "rect") (order . 4)
-             (bounds . #(110 280 500 200)) (color . ,(theme-color 'surface-raised))))
-      (label "session-confirm-title" 134 300 452 34
-             (format #f "~a now?" (action-label confirming))
-             (assq-ref font-size 'extra-large) text-color)
-      (label "session-confirm-detail" 134 342 452 48 (cadddr (action-entry confirming))
-             (assq-ref font-size 'larger) muted)
-      (for-each (lambda (node) (add (acons 'order 5 (alist-delete 'order node))))
-                (scene-button-nodes "session-confirm" 134 410 200 44 "Confirm" #t 'primary
-                                    #:text-size (assq-ref font-size 'larger)))
-      (for-each (lambda (node) (add (acons 'order 5 (alist-delete 'order node))))
-                (scene-button-nodes "session-cancel" 386 410 200 44 "Cancel" #t 'surface
-                                    #:text-size (assq-ref font-size 'larger))))
-    (label "session-footer" 24 724 672 20
-           "Esc closes" (assq-ref font-size 'small) muted)
-    (list->vector (reverse nodes))))
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (confirming (session-confirming model))
+         (idle? (and (not confirming) (not (pending model))))
+         (card
+           (lambda (entry)
+             (let* ((id (car entry)) (suffix (string-append "-" id)))
+               (layout-row (string-append "session-card" suffix)
+                           '((align . "center") (gap . 12) (padding . #(10 16 10 16)))
+                 (layout-fill (string-append "session-card" suffix "-bg")
+                              (theme-color (if (equal? id confirming) 'primary-soft 'surface-raised)))
+                 (layout-column (string-append "session-info" suffix) '((grow . 1) (gap . 2))
+                   (layout-text (string-append "session-name" suffix) (cadr entry)
+                                #:size (size 'large))
+                   (layout-text (string-append "session-desc" suffix) (cadddr entry)
+                                #:color muted))
+                 (layout-button (string-append "session-action" suffix)
+                                (if (caddr entry) "Choose…" "Run") idle? 'primary-soft
+                                #:text-size (size 'larger) #:layout '((width . 120))))))))
+    (list->vector
+      (cons
+        `((key . "session-focus") (parent . "session-panel") (kind . "rect")
+          (bounds . #(0 0 1 1)) (color . ,(theme-color 'surface)) (input . #t)
+          (autofocus . #t))
+        (layout-column "session-panel" '((width . 560) (padding . 24) (gap . 12))
+          (layout-column "session-heading" '((gap . 4))
+            (layout-text "session-title" "Session" #:size (size 'extra-large))
+            (layout-text "session-status" (session-status model)
+                         #:size (size 'larger) #:color muted))
+          (apply layout-column "session-cards" '((gap . 12) (padding . #(8 0 0 0)))
+                 (map card session-actions))
+          (layout-text "session-footer" "Esc closes" #:size (size 'small) #:color muted)
+          (and confirming (confirm-dialog confirming)))))))

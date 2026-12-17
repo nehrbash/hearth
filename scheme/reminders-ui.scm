@@ -148,64 +148,69 @@
 (define (clock-text seconds)
   (format #f "~a:~2,'0d" (quotient seconds 60) (modulo seconds 60)))
 
+(define action-captions
+  '("Toggle clock-in reminders" "Toggle Pomodoro on clock-in" "End break" "Clock out"))
+
+(define (state-card state model)
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (pomodoro (field state "pomodoro")) (prefs (field state "prefs"))
+         (clocked-in? (field pomodoro "clocked-in")) (on-break? (field pomodoro "on-break"))
+         (due? (and (not clocked-in?) (not on-break?) (field prefs "clock-in-reminders")))
+         (left (remaining model)))
+    (layout-column "reminders-card" '((padding . 16) (gap . 6))
+      (layout-fill "reminders-card-bg" (theme-color 'surface-raised))
+      (layout-text "reminders-headline"
+                   (cond (on-break? "On a break")
+                         (clocked-in? (format #f "Clocked in · ~a"
+                                              (or (field pomodoro "task") "")))
+                         (due? "Clock-in reminder due")
+                         (else "Not clocked in"))
+                   #:size (size 'large) #:color (theme-color (if due? 'primary 'text)))
+      (layout-text "reminders-pomodoro"
+                   (cond (left (format #f "~a · ~a remaining"
+                                       (if on-break? "Break" "Pomodoro") (clock-text left)))
+                         ((field pomodoro "enabled") "Pomodoro idle")
+                         (else "Pomodoro disabled"))
+                   #:size (size 'larger) #:color muted)
+      (layout-text "reminders-clock-in"
+                   (format #f "Clock-in reminders ~a"
+                           (if (field prefs "clock-in-reminders") "on" "off"))
+                   #:color muted)
+      (layout-text "reminders-auto-pomodoro"
+                   (format #f "Pomodoro on clock-in ~a"
+                           (if (field prefs "pomodoro-on-clock-in") "on" "off"))
+                   #:color muted)
+      (layout-text "reminders-counts"
+                   (format #f "~a tasks · ~a visible · filter ~a"
+                           (field (field state "counts") "total")
+                           (field (field state "counts") "visible") (field state "filter"))
+                   #:color muted))))
+
 (define (reminders-nodes model)
-  (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
-        (state (snapshot model)))
-    (define (add node) (set! nodes (cons node nodes)))
-    (define (label key x y w h text size color)
-      (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color))))
-    (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
-           (color . ,(theme-color 'background))))
-    (add `((key . "reminders-focus") (kind . "rect") (bounds . #(0 0 1 1))
-           (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
-    (label "reminders-title" 24 18 672 38 "Reminders" (assq-ref font-size 'extra-large) text-color)
-    (label "reminders-status" 24 62 672 26 (reminders-status model)
-           (assq-ref font-size 'larger) muted)
-    (if (not state)
-        (label "reminders-unavailable" 24 112 672 40 "Task state is not available"
-               (assq-ref font-size 'large) muted)
-        (let* ((pomodoro (field state "pomodoro")) (prefs (field state "prefs"))
-               (clocked-in? (field pomodoro "clocked-in")) (on-break? (field pomodoro "on-break"))
-               (due? (and (not clocked-in?) (not on-break?) (field prefs "clock-in-reminders")))
-               (left (remaining model)))
-          (add `((key . "reminders-card") (kind . "rect") (bounds . #(24 104 672 210))
-                 (color . ,(theme-color 'surface))))
-          (label "reminders-headline" 40 118 640 32
-                 (cond (on-break? "On a break")
-                       (clocked-in? (format #f "Clocked in · ~a"
-                                            (short (or (field pomodoro "task") "") 56)))
-                       (due? "Clock-in reminder due")
-                       (else "Not clocked in"))
-                 (assq-ref font-size 'large) (if due? (theme-color 'primary) text-color))
-          (label "reminders-pomodoro" 40 156 640 26
-                 (cond (left (format #f "~a · ~a remaining"
-                                     (if on-break? "Break" "Pomodoro") (clock-text left)))
-                       ((field pomodoro "enabled") "Pomodoro idle")
-                       (else "Pomodoro disabled"))
-                 (assq-ref font-size 'larger) muted)
-          (label "reminders-clock-in" 40 190 640 24
-                 (format #f "Clock-in reminders ~a" (if (field prefs "clock-in-reminders") "on" "off"))
-                 (assq-ref font-size 'normal) muted)
-          (label "reminders-auto-pomodoro" 40 216 640 24
-                 (format #f "Pomodoro on clock-in ~a"
-                         (if (field prefs "pomodoro-on-clock-in") "on" "off"))
-                 (assq-ref font-size 'normal) muted)
-          (label "reminders-counts" 40 242 640 24
-                 (format #f "~a tasks · ~a visible · filter ~a"
-                         (field (field state "counts") "total")
-                         (field (field state "counts") "visible") (field state "filter"))
-                 (assq-ref font-size 'normal) muted)))
-    (for-each
-      (lambda (id caption index)
-        (let ((enabled? (and (not (pending model)) (action-available? model id))))
-          (for-each add
-            (scene-button-nodes (string-append "reminder-action-" id)
-                                24 (+ 340 (* index 56)) 672 44 caption enabled? 'primary-soft
-                                #:text-size (assq-ref font-size 'larger)))))
-      reminders-actions
-      '("Toggle clock-in reminders" "Toggle Pomodoro on clock-in" "End break" "Clock out")
-      (iota (length reminders-actions)))
-    (label "reminders-footer" 24 724 672 20
-           "Actions go through Emacs · Esc closes" (assq-ref font-size 'small) muted)
-    (list->vector (reverse nodes))))
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (state (snapshot model)))
+    (list->vector
+      (cons
+        `((key . "reminders-focus") (parent . "reminders-panel") (kind . "rect")
+          (bounds . #(0 0 1 1)) (color . ,(theme-color 'surface)) (input . #t)
+          (autofocus . #t))
+        (layout-column "reminders-panel" '((width . 560) (padding . 24) (gap . 12))
+          (layout-column "reminders-heading" '((gap . 4))
+            (layout-text "reminders-title" "Reminders" #:size (size 'extra-large))
+            (layout-text "reminders-status" (reminders-status model)
+                         #:size (size 'larger) #:color muted))
+          (if state
+              (state-card state model)
+              (layout-text "reminders-unavailable" "Task state is not available"
+                           #:size (size 'large) #:color muted
+                           #:style '((padding . #(8 0 8 0)))))
+          (apply layout-column "reminders-actions" '((gap . 8))
+                 (map (lambda (id caption)
+                        (layout-button (string-append "reminder-action-" id) caption
+                                       (and (not (pending model)) (action-available? model id))
+                                       'primary-soft #:text-size (size 'larger)))
+                      reminders-actions action-captions))
+          (layout-text "reminders-footer" "Actions go through Emacs · Esc closes"
+                       #:size (size 'small) #:color muted))))))
