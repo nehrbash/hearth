@@ -145,63 +145,64 @@
        (confirm! model send))
       (else #f))))
 
-(define (clip text limit)
-  (if (> (string-length text) limit) (string-append (substring text 0 (- limit 1)) "…") text))
-
 (define (guix-ui-nodes model)
-  (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text))
-        (confirming (guix-ui-confirming model)) (count (length (actions model))))
-    (define (add node) (set! nodes (cons node nodes)))
-    (define (label key x y w h text size color)
-      (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
-    (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
-           (color . ,(theme-color 'background))))
-    (add `((key . "guix-focus") (kind . "rect") (bounds . #(0 0 1 1))
-           (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
-    (label "guix-title" 24 18 480 38 "Guix" (assq-ref font-size 'extra-large) text-color)
-    (label "guix-status" 24 62 672 26 (guix-ui-status model)
-           (assq-ref font-size 'larger) muted)
-    (when (running model)
-      (for-each add (scene-button-nodes "guix-cancel" 520 18 176 40 "Cancel" (not confirming)
-                                        'surface #:text-size (assq-ref font-size 'larger))))
-    (for-each
-      (lambda (action index)
-        (let* ((id (car action)) (y (+ 112 (* index 60))))
-          (add `((key . ,(string-append "guix-card-" id)) (kind . "rect")
-                 (bounds . ,(vector 24 y 672 52))
-                 (color . ,(theme-color (if (equal? id confirming) 'primary-soft 'surface)))))
-          (label (string-append "guix-name-" id) 40 (+ y 12) 480 26 (cadr action)
-                 (assq-ref font-size 'large) text-color)
-          (for-each add (scene-button-nodes (string-append "guix-run-" id) 540 (+ y 6) 140 40
-                                            (if (caddr action) "Choose…" "Run")
-                                            (and (not confirming) (not (busy? model))) 'primary-soft
-                                            #:text-size (assq-ref font-size 'larger)))))
-      (actions model) (iota count))
-    (let ((top (+ 112 (* count 60) 12)))
-      (add `((key . "guix-log-pane") (kind . "rect")
-             (bounds . ,(vector 24 top 672 (max 40 (- 740 top))))
-             (color . ,(theme-color 'surface))))
-      (for-each
-        (lambda (line index)
-          (label (string-append "guix-log-" (number->string index)) 36 (+ top 8 (* index 18)) 648 18
-                 line (assq-ref font-size 'small) muted))
-        (log-lines model) (iota (length (log-lines model)))))
-    (when confirming
-      (let ((entry (find-action model confirming)))
-        (add `((key . "guix-confirm-scrim") (kind . "rect") (order . 4)
-               (bounds . #(0 0 720 760)) (color . ,(theme-color 'scrim))))
-        (add `((key . "guix-confirm-card") (kind . "rect") (order . 4)
-               (bounds . #(110 280 500 200)) (color . ,(theme-color 'surface-raised))))
-        (label "guix-confirm-title" 134 300 452 34
-               (format #f "~a now?" (if entry (clip (cadr entry) 30) confirming))
-               (assq-ref font-size 'extra-large) text-color)
-        (label "guix-confirm-detail" 134 342 452 48 "This runs in the background."
-               (assq-ref font-size 'larger) muted)
-        (for-each (lambda (node) (add (acons 'order 5 (alist-delete 'order node))))
-                  (scene-button-nodes "guix-confirm" 134 410 200 44 "Confirm" #t 'primary
-                                      #:text-size (assq-ref font-size 'larger)))
-        (for-each (lambda (node) (add (acons 'order 5 (alist-delete 'order node))))
-                  (scene-button-nodes "guix-cancel-confirm" 386 410 200 44 "Cancel" #t 'surface
-                                      #:text-size (assq-ref font-size 'larger)))))
-    (list->vector (reverse nodes))))
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (confirming (guix-ui-confirming model))
+         (idle? (and (not confirming) (not (busy? model))))
+         (card
+           (lambda (action)
+             (let ((id (car action)))
+               (layout-row (string-append "guix-card-" id)
+                           '((align . "center") (gap . 12) (padding . #(8 12 8 12)))
+                 (layout-fill (string-append "guix-card-" id "-bg")
+                              (theme-color (if (equal? id confirming) 'primary-soft 'surface-raised)))
+                 (layout-text (string-append "guix-name-" id) (cadr action)
+                              #:size (size 'large) #:style '((grow . 1)))
+                 (layout-button (string-append "guix-run-" id) (if (caddr action) "Choose…" "Run")
+                                idle? 'primary-soft #:text-size (size 'larger))))))
+         (log-pane
+           (apply layout-column "guix-log-pane"
+                  '((gap . 2) (padding . 12) (min_height . 40))
+             (layout-fill "guix-log-pane-bg" (theme-color 'surface-raised))
+             (map (lambda (line index)
+                    (layout-text (string-append "guix-log-" (number->string index)) line
+                                 #:size (size 'small) #:color muted))
+                  (log-lines model) (iota (length (log-lines model))))))
+         (overlay
+           (and confirming
+                (let ((entry (find-action model confirming)))
+                  (layout-column "guix-confirm-overlay"
+                                 '((position . "absolute") (left . 0) (top . 0) (right . 0)
+                                   (bottom . 0) (align . "center") (justify . "center"))
+                    (layout-fill "guix-confirm-scrim" (theme-color 'scrim) #:input? #t #:order 0)
+                    (layout-column "guix-confirm-card" '((width . 440) (padding . 24) (gap . 12))
+                      (layout-fill "guix-confirm-card-bg" (theme-color 'surface-raised) #:order 0)
+                      (layout-text "guix-confirm-title"
+                                   (format #f "~a now?" (if entry (cadr entry) confirming))
+                                   #:size (size 'extra-large) #:overflow "wrap")
+                      (layout-text "guix-confirm-detail" "This runs in the background."
+                                   #:size (size 'larger) #:color muted #:overflow "wrap")
+                      (layout-row "guix-confirm-actions" '((gap . 12))
+                        (layout-button "guix-confirm" "Confirm" #t 'primary
+                                       #:text-size (size 'larger) #:layout '((grow . 1)))
+                        (layout-button "guix-cancel-confirm" "Cancel" #t 'surface
+                                       #:text-size (size 'larger) #:layout '((grow . 1)))))))))
+         (nodes
+           (layout-column "guix-panel" '((width . 640) (padding . 20) (gap . 12))
+             (layout-row "guix-header" '((align . "center") (gap . 12))
+               (layout-column "guix-heading" '((grow . 1) (gap . 4))
+                 (layout-text "guix-title" "Guix" #:size (size 'extra-large))
+                 (layout-text "guix-status" (guix-ui-status model)
+                              #:size (size 'larger) #:color muted))
+               (and (running model)
+                    (layout-button "guix-cancel" "Cancel" (not confirming) 'surface-raised
+                                   #:text-size (size 'larger))))
+             (apply layout-column "guix-actions" '((gap . 8)) (map card (actions model)))
+             log-pane
+             overlay)))
+    (list->vector
+      (cons `((key . "guix-focus") (parent . "guix-panel") (kind . "rect")
+              (bounds . #(0 0 1 1)) (color . ,(theme-color 'surface)) (input . #t)
+              (autofocus . #t))
+            nodes))))

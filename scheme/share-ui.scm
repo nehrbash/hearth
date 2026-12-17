@@ -100,43 +100,46 @@
   `((sensitive . #t) (surface . "share")))
 
 (define (share-nodes model)
-  (let ((nodes '()) (muted (theme-color 'text-muted)) (text-color (theme-color 'text)))
-    (define (add node) (set! nodes (cons node nodes)))
-    (define (label key x y w h text size color)
-      (add `((key . ,key) (kind . "text") (order . 2) (bounds . ,(vector x y w h))
-             (text . ,text) (font_size . ,size) (color . ,color) (overflow . "ellipsis"))))
-    (define (button key caption x y w style)
-      (for-each add (scene-button-nodes key x y w 40 caption #t style
-                                        #:text-size (assq-ref font-size 'larger))))
-    (add `((key . "background") (kind . "rect") (bounds . #(0 0 720 760))
-           (color . ,(theme-color 'background))))
-    (add `((key . "share-focus") (kind . "rect") (bounds . #(0 0 1 1))
-           (color . ,(theme-color 'background)) (input . #t) (autofocus . #t)))
-    (label "share-title" 24 18 672 38 "Share your screen" (assq-ref font-size 'extra-large) text-color)
-    (label "share-status" 24 62 672 26 "An application asked to capture the screen"
-           (assq-ref font-size 'larger) muted)
-    (label "share-screens-heading" 24 100 300 24 "Screens" (assq-ref font-size 'large) text-color)
-    (for-each
-      (lambda (name index)
-        (button (format #f "share-screen-~a" index) name
-                (+ 24 (* index 168)) 130 156 'primary-soft))
-      (share-ui-screens model) (iota (length (share-ui-screens model))))
-    (button "share-region" "Region…" 528 130 168 'surface)
-    (label "share-windows-heading" 24 190 300 24 "Windows" (assq-ref font-size 'large) text-color)
-    (if (null? (share-ui-windows model))
-        (label "share-windows-empty" 24 222 672 24 "No windows can be shared"
-               (assq-ref font-size 'normal) muted)
-        (for-each
-          (lambda (window index)
-            (let ((y (+ 222 (* index 60))) (suffix (number->string index)))
-              (add `((key . ,(string-append "share-card-" suffix)) (kind . "rect")
-                     (bounds . ,(vector 24 y 672 52)) (color . ,(theme-color 'surface))))
-              (label (string-append "share-class-" suffix) 40 (+ y 4) 480 22
-                     (cadr window) (assq-ref font-size 'large) text-color)
-              (label (string-append "share-name-" suffix) 40 (+ y 28) 480 20
-                     (caddr window) (assq-ref font-size 'normal) muted)
-              (button (string-append "share-window-" suffix) "Share" 560 (+ y 6) 120 'primary-soft)))
-          (share-ui-windows model) (iota (length (share-ui-windows model)))))
-    (button "share-cancel" "Cancel" 24 708 160 'surface)
-    (label "share-footer" 200 718 496 20 "Esc cancels" (assq-ref font-size 'small) muted)
-    (list->vector (reverse nodes))))
+  (let* ((muted (theme-color 'text-muted))
+         (size (lambda (name) (assq-ref font-size name)))
+         (windows (share-ui-windows model))
+         (card
+           (lambda (window index)
+             (let ((suffix (number->string index)))
+               (layout-row (string-append "share-card-" suffix)
+                           '((align . "center") (gap . 12) (padding . #(4 12 4 12)))
+                 (layout-fill (string-append "share-card-" suffix "-bg") (theme-color 'surface-raised))
+                 (layout-column (string-append "share-info-" suffix) '((grow . 1))
+                   (layout-text (string-append "share-class-" suffix) (cadr window)
+                                #:size (size 'large))
+                   (layout-text (string-append "share-name-" suffix) (caddr window)
+                                #:color muted))
+                 (layout-button (string-append "share-window-" suffix) "Share" #t 'primary-soft
+                                #:text-size (size 'larger)))))))
+    (list->vector
+      (cons
+          `((key . "share-focus") (parent . "share-panel") (kind . "rect")
+            (bounds . #(0 0 1 1)) (color . ,(theme-color 'surface)) (input . #t)
+            (autofocus . #t))
+          (layout-column "share-panel" '((width . 640) (padding . 20) (gap . 8))
+            (layout-text "share-title" "Share your screen" #:size (size 'extra-large))
+            (layout-text "share-status" "An application asked to capture the screen"
+                         #:size (size 'larger) #:color muted)
+            (layout-text "share-screens-heading" "Screens" #:size (size 'large))
+            (layout-row "share-screens" '((gap . 12) (align . "center"))
+              (apply layout-row "share-screen-buttons" '((gap . 12))
+                     (map (lambda (name index)
+                            (layout-button (format #f "share-screen-~a" index) name #t 'primary-soft
+                                           #:text-size (size 'larger)))
+                          (share-ui-screens model) (iota (length (share-ui-screens model)))))
+              (layout-button "share-region" "Region…" #t 'surface-raised
+                             #:text-size (size 'larger)))
+            (layout-text "share-windows-heading" "Windows" #:size (size 'large))
+            (if (null? windows)
+                (layout-text "share-windows-empty" "No windows can be shared" #:color muted)
+                (apply layout-column "share-windows" '((gap . 6))
+                       (map card windows (iota (length windows)))))
+            (layout-row "share-footer-row" '((align . "center") (gap . 16))
+              (layout-button "share-cancel" "Cancel" #t 'surface-raised
+                             #:text-size (size 'larger))
+              (layout-text "share-footer" "Esc cancels" #:size (size 'small) #:color muted)))))))
