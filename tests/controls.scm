@@ -10,5 +10,13 @@
 (test-assert "typed space is not activation"
   (not (control-key-activate? '((event . "text") (text . " ")))))
 (define runner (test-runner-current))
+(let* ((nodes (layout-scroll "list" '((grow . 1) (gap . 4))
+                             (layout-text "row" "hello")))
+       (root (car nodes))
+       (layout (assq-ref root 'layout)))
+  (test-equal "scroll container marks its layout" "scroll" (assq-ref layout 'overflow))
+  (test-equal "scroll container is a column" "column" (assq-ref layout 'direction))
+  (test-equal "scroll container keeps caller style" 1 (assq-ref layout 'grow))
+  (test-equal "scroll container adopts children" "list" (assq-ref (cadr nodes) 'parent)))
 (test-end "controls")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

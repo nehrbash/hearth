@@ -747,6 +747,25 @@ fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4
     }
     (color, offset)
 }
+/// Logical pixels one wheel notch scrolls.
+pub const SCROLL_STEP: f32 = 48.0;
+const UNCLIPPED: [f32; 4] = [-1e9, -1e9, 2e9, 2e9];
+fn scrolls(definition: &Definition) -> bool {
+    definition.kind == Kind::Group
+        && definition
+            .layout
+            .as_ref()
+            .is_some_and(|style| style.overflow == layout::Spill::Scroll)
+}
+fn contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
+    px >= x && px < x + w && py >= y && py < y + h
+}
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
+    let right = (a[0] + a[2]).min(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
+    [x, y, (right - x).max(0.0), (bottom - y).max(0.0)]
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerKind {
     Move,
@@ -764,6 +783,12 @@ pub struct InteractiveScene {
     nodes: Vec<Retained>,
     /// Layout-resolved bounds per node, parallel to `nodes`; `None` keeps the node's own.
     resolved: Vec<Option<[f32; 4]>>,
+    /// How far each node's content extends past its bottom edge, parallel to `nodes`;
+    /// nonzero only for scrolling containers.
+    scroll_max: Vec<f32>,
+    /// Scroll offsets by node key; Rust owns them so they survive patches and Scheme never
+    /// sends them per frame.
+    scrolled: HashMap<String, f32>,
     tree: HashMap<String, Vec<usize>>,
     hover: Option<String>,
     pressed: Option<String>,
@@ -839,7 +864,7 @@ impl InteractiveScene {
         for children in tree.values_mut() {
             children.sort_by_key(|index| retained[*index].definition.order);
         }
-        let resolved = {
+        let (resolved, scroll_max) = {
             let index_of: HashMap<&str, usize> = retained
                 .iter()
                 .enumerate()
@@ -862,9 +887,20 @@ impl InteractiveScene {
                     }
                 })
                 .collect();
-            layout::resolve(&items)?
+            layout::resolve_scrolling(&items)?
         };
         changed |= resolved != self.resolved;
+        let scrolled: HashMap<String, f32> = retained
+            .iter()
+            .zip(&scroll_max)
+            .filter(|(node, _)| scrolls(&node.definition))
+            .map(|(node, max)| {
+                let key = &node.definition.key;
+                let offset = self.scrolled.get(key).copied().unwrap_or(0.0);
+                (key.clone(), offset.clamp(0.0, *max))
+            })
+            .collect();
+        changed |= scrolled != self.scrolled;
         let autofocus = retained
             .iter()
             .find(|node| {
@@ -877,6 +913,8 @@ impl InteractiveScene {
         self.tree = tree;
         self.nodes = retained;
         self.resolved = resolved;
+        self.scroll_max = scroll_max;
+        self.scrolled = scrolled;
         self.hover = hover;
         self.pressed = pressed;
         self.focus = self.focus.take().filter(|key| {
@@ -1015,6 +1053,66 @@ impl InteractiveScene {
             .flatten()
             .map_or([0.0; 2], |[x, y, _, _]| [x, y])
     }
+    fn scroll_offset(&self, index: usize) -> f32 {
+        self.scrolled
+            .get(&self.nodes[index].definition.key)
+            .copied()
+            .unwrap_or(0.0)
+    }
+    /// Scrolls the innermost scrolling container under the point that can still move in
+    /// the wheel's direction by `delta` logical pixels (positive reveals later content).
+    /// Returns whether anything moved, so unconsumed wheel events can go to the producer.
+    pub fn scroll(&mut self, x: f32, y: f32, delta: f32) -> bool {
+        if !(x.is_finite() && y.is_finite() && delta.is_finite()) {
+            return false;
+        }
+        let mut chain = Vec::new();
+        self.walk_clips(None, [0.0; 2], UNCLIPPED, [x, y], &mut chain);
+        for index in chain.into_iter().rev() {
+            let current = self.scroll_offset(index);
+            let next = (current + delta).clamp(0.0, self.scroll_max[index]);
+            if next != current {
+                self.scrolled
+                    .insert(self.nodes[index].definition.key.clone(), next);
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+    /// Collects, outermost first, the scrolling containers whose visible area holds `point`.
+    fn walk_clips(
+        &self,
+        parent: Option<&str>,
+        offset: [f32; 2],
+        clip: [f32; 4],
+        point: [f32; 2],
+        found: &mut Vec<usize>,
+    ) {
+        for &index in self.children(parent) {
+            let node = &self.nodes[index];
+            if node.definition.kind != Kind::Group {
+                continue;
+            }
+            let offset = [
+                offset[0] + node.x.value() as f32,
+                offset[1] + node.y.value() as f32,
+            ];
+            let [x, y, w, h] = self.geometry(index);
+            let [ox, oy] = self.origin(index);
+            let mut inner = [offset[0] + ox, offset[1] + oy];
+            let mut clip = clip;
+            if scrolls(&node.definition) {
+                clip = intersect(clip, [offset[0] + x, offset[1] + y, w, h]);
+                if !contains(clip, point) {
+                    continue;
+                }
+                found.push(index);
+                inner[1] -= self.scroll_offset(index);
+            }
+            self.walk_clips(Some(&node.definition.key), inner, clip, point, found);
+        }
+    }
     pub fn scene(&self) -> Result<Scene> {
         fn collect(
             scene: &InteractiveScene,
@@ -1055,12 +1153,26 @@ impl InteractiveScene {
                     }
                     Kind::Group => {
                         let [ox, oy] = scene.origin(index);
-                        collect(
-                            scene,
-                            Some(&definition.key),
-                            [offset[0] + ox, offset[1] + oy],
-                            output,
-                        )?
+                        if scrolls(definition) {
+                            let mut children = Vec::new();
+                            collect(
+                                scene,
+                                Some(&definition.key),
+                                [offset[0] + ox, offset[1] + oy - scene.scroll_offset(index)],
+                                &mut children,
+                            )?;
+                            output.push(Node::Clip {
+                                bounds: Bounds::new(x, y, width, height),
+                                children,
+                            });
+                        } else {
+                            collect(
+                                scene,
+                                Some(&definition.key),
+                                [offset[0] + ox, offset[1] + oy],
+                                output,
+                            )?
+                        }
                     }
                     Kind::Path => {
                         let shape = definition
@@ -1109,6 +1221,7 @@ impl InteractiveScene {
             scene: &InteractiveScene,
             parent: Option<&str>,
             offset: [f32; 2],
+            clip: [f32; 4],
             point: [f32; 2],
             hit: &mut Option<String>,
         ) {
@@ -1121,28 +1234,26 @@ impl InteractiveScene {
                 ];
                 let [x, y, w, h] = scene.geometry(index);
                 if d.input
-                    && point[0] >= offset[0] + x
-                    && point[0] < offset[0] + x + w
-                    && point[1] >= offset[1] + y
-                    && point[1] < offset[1] + y + h
+                    && contains(clip, point)
+                    && contains([offset[0] + x, offset[1] + y, w, h], point)
                 {
                     *hit = Some(d.key.clone());
                 }
                 if d.kind == Kind::Group {
                     let [ox, oy] = scene.origin(index);
-                    visit(
-                        scene,
-                        Some(&d.key),
-                        [offset[0] + ox, offset[1] + oy],
-                        point,
-                        hit,
-                    );
+                    let mut inner = [offset[0] + ox, offset[1] + oy];
+                    let mut clip = clip;
+                    if scrolls(d) {
+                        clip = intersect(clip, [offset[0] + x, offset[1] + y, w, h]);
+                        inner[1] -= scene.scroll_offset(index);
+                    }
+                    visit(scene, Some(&d.key), inner, clip, point, hit);
                 }
             }
         }
         let mut hit = None;
         if x.is_finite() && y.is_finite() {
-            visit(self, None, [0.0; 2], [x, y], &mut hit);
+            visit(self, None, [0.0; 2], UNCLIPPED, [x, y], &mut hit);
         }
         hit
     }
@@ -1805,6 +1916,109 @@ mod tests {
             scene.input_at(115.0, 90.0).as_deref(),
             Some("b"),
             "rejected patch keeps the tree"
+        );
+        Ok(())
+    }
+    #[test]
+    fn scrolling_container_clips_shifts_and_hit_tests_its_rows() -> Result<()> {
+        let nodes = |rows: usize| {
+            let mut nodes = vec![
+                json!({"key":"panel","kind":"group","bounds":[0,0,100,100],"layout":{}}),
+                json!({"key":"list","kind":"group","parent":"panel",
+                       "layout":{"overflow":"scroll","grow":1}}),
+            ];
+            nodes.extend((0..rows).map(|i| {
+                json!({"key":format!("r{i}"),"kind":"rect","parent":"list","input":true,
+                       "layout":{"height":30}})
+            }));
+            nodes
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes(6))?;
+        let first_quad_y = |scene: &InteractiveScene| -> Result<f32> {
+            let quads = scene
+                .scene()?
+                .quads(Bounds::new(0.0, -500.0, 1000.0, 2000.0));
+            Ok(quads.first().map_or(f32::NAN, |q| q.bounds.y))
+        };
+        assert_eq!(scene.input_at(10.0, 10.0).as_deref(), Some("r0"));
+        assert!(scene.scroll(10.0, 10.0, 30.0));
+        assert_eq!(scene.input_at(10.0, 10.0).as_deref(), Some("r1"));
+        assert_eq!(first_quad_y(&scene)?, 0.0, "row 0 is clipped away");
+        assert_eq!(scene.input_at(10.0, 150.0), None, "below the viewport");
+        assert!(scene.scroll(10.0, 10.0, 1000.0));
+        assert_eq!(
+            scene.scroll_offset(1),
+            80.0,
+            "clamped to content minus viewport"
+        );
+        assert!(!scene.scroll(10.0, 10.0, 5.0), "already at the end");
+        assert!(scene.scroll(10.0, 10.0, -1000.0));
+        assert_eq!(scene.scroll_offset(1), 0.0);
+        assert!(!scene.scroll(10.0, 150.0, 10.0), "outside the container");
+        scene.scroll(10.0, 10.0, 80.0);
+        scene.apply(&nodes(4))?;
+        assert_eq!(
+            scene.scroll_offset(1),
+            20.0,
+            "patch clamps to the shorter content"
+        );
+        scene.apply(&nodes(2))?;
+        assert_eq!(
+            scene.scroll_offset(1),
+            0.0,
+            "content that fits does not scroll"
+        );
+        Ok(())
+    }
+    #[test]
+    fn nested_scroll_hands_the_wheel_outward_and_intersects_clips() -> Result<()> {
+        let row = |key: &str, parent: &str| {
+            json!({"key":key,"kind":"rect","parent":parent,"input":true,
+                   "color":[1,1,1,1],"layout":{"height":30}})
+        };
+        let mut nodes = vec![
+            json!({"key":"outer","kind":"group","bounds":[0,0,100,100],
+                   "layout":{"overflow":"scroll"}}),
+            json!({"key":"inner","kind":"group","parent":"outer","order":0,
+                   "layout":{"overflow":"scroll","height":60}}),
+        ];
+        nodes.extend((0..4).map(|i| row(&format!("i{i}"), "inner")));
+        nodes.extend((0..3).map(|i| {
+            let mut node = row(&format!("o{i}"), "outer");
+            node["order"] = json!(i + 1);
+            node
+        }));
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        assert!(scene.scroll(10.0, 10.0, 100.0));
+        assert_eq!(
+            scene.scroll_offset(1),
+            60.0,
+            "the inner container moves first"
+        );
+        assert_eq!(scene.scroll_offset(0), 0.0);
+        assert_eq!(scene.input_at(10.0, 10.0).as_deref(), Some("i2"));
+        assert!(scene.scroll(10.0, 10.0, 10.0));
+        assert_eq!(
+            scene.scroll_offset(0),
+            10.0,
+            "an exhausted inner hands over"
+        );
+        assert_eq!(scene.input_at(10.0, 5.0).as_deref(), Some("i2"));
+        assert_eq!(scene.input_at(10.0, 55.0).as_deref(), Some("o0"));
+        assert!(scene.scroll(10.0, 55.0, 1000.0));
+        assert_eq!(scene.scroll_offset(0), 50.0);
+        assert_eq!(scene.input_at(10.0, 5.0).as_deref(), Some("i3"));
+        assert_eq!(scene.input_at(10.0, 15.0).as_deref(), Some("o0"));
+        let quads = scene
+            .scene()?
+            .quads(Bounds::new(-500.0, -500.0, 1000.0, 1000.0));
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.bounds.y >= 0.0 && q.bounds.y + q.bounds.height <= 100.0),
+            "inner rows stay inside the outer viewport"
         );
         Ok(())
     }

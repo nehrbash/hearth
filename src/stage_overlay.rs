@@ -1963,6 +1963,22 @@ impl Stage {
     }
 
     fn scroll_event(&mut self, position: (f64, f64), delta: [f64; 2], steps: [f64; 2]) {
+        let pixels = if steps[1] != 0.0 {
+            steps[1] as f32 * crate::interactive::SCROLL_STEP
+        } else {
+            delta[1] as f32
+        };
+        if self
+            .interactive
+            .scroll(position.0 as f32, position.1 as f32, pixels)
+        {
+            // Content moved under a stationary pointer, so hover may change.
+            self.pointer_event(PointerKind::Move, position);
+            if self.interactive.take_damage() {
+                self.draw();
+            }
+            return;
+        }
         let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
             return;
         };

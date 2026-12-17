@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, de};
 use taffy::{
     AlignContent, AlignItems, AvailableSpace, Dimension, Display, FlexDirection, FlexWrap,
-    LengthPercentage, LengthPercentageAuto, NodeId, Position, Rect, Size, TaffyTree,
+    LengthPercentage, LengthPercentageAuto, NodeId, Point, Position, Rect, Size, TaffyTree,
 };
 
 use crate::text::{Overflow, measure};
@@ -132,6 +132,16 @@ pub enum Placement {
     Absolute,
 }
 
+/// What a container does with children taller than itself.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Spill {
+    #[default]
+    Visible,
+    /// Children keep their intrinsic height and the container scrolls them vertically.
+    Scroll,
+}
+
 /// A node's `layout` field. A group with one is a flex container; any node with one is a
 /// flex item of a laid-out parent, or the root of a laid-out subtree.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -160,6 +170,7 @@ pub struct Style {
     pub right: Option<f32>,
     pub bottom: Option<f32>,
     pub anchor: Option<Anchor>,
+    pub overflow: Spill,
 }
 
 /// Places a layout root by its resolved size: the root's point at fraction `align` of
@@ -188,6 +199,10 @@ impl Anchor {
 
 impl Style {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.overflow == Spill::Visible || self.direction == Direction::Column,
+            "Scrolling layout containers must be columns"
+        );
         let amount = |v: f32| v.is_finite() && (0.0..=LIMIT).contains(&v);
         let inset = |v: Option<f32>| v.is_none_or(|v| v.is_finite() && v.abs() <= LIMIT);
         ensure!(
@@ -255,16 +270,27 @@ pub struct Item<'a> {
 }
 
 /// Resolved `[x, y, width, height]` per item, relative to the parent group's origin;
-/// `None` keeps the item's own bounds.
+/// `None` keeps the item's own bounds. [`resolve_scrolling`] adds scroll extents.
 ///
 /// A layout root sits at its bounds' origin; a positive bounds width or height is the
 /// space it fills, zero sizes that axis to content. A child without a style inside a
 /// laid-out group keeps its bounds, measured from the group's padding corner.
 pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
+    Ok(resolve_scrolling(items)?.0)
+}
+
+/// Resolved bounds per item; see [`resolve`].
+pub type Resolved = Vec<Option<[f32; 4]>>;
+
+/// [`resolve`] plus, per item, how far a scrolling container's content extends past its
+/// bottom edge; zero for every other item.
+pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
     let mut resolved = vec![None; items.len()];
+    let mut scrolls = vec![0.0; items.len()];
     if items.iter().all(|item| item.style.is_none()) {
-        return Ok(resolved);
+        return Ok((resolved, scrolls));
     }
+    let scrolls_content = |i: usize| items[i].style.is_some_and(|s| s.overflow == Spill::Scroll);
     let laid_out = |index: Option<usize>| index.is_some_and(|i| items[i].style.is_some());
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
@@ -339,6 +365,12 @@ pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
             .and_then(|s| s.anchor)
             .map_or([x, y], |anchor| anchor.place([size.width, size.height]));
         resolved[index] = Some([x, y, size.width, size.height]);
+        if scrolls_content(index) {
+            scrolls[index] = tree
+                .layout(root)
+                .context("Layout result missing")?
+                .scroll_height();
+        }
         let mut pending: Vec<usize> = children.get(&index).cloned().unwrap_or_default();
         while let Some(child) = pending.pop() {
             let layout = tree.layout(ids[&child]).context("Layout result missing")?;
@@ -348,10 +380,13 @@ pub fn resolve(items: &[Item]) -> Result<Vec<Option<[f32; 4]>>> {
                 layout.size.width,
                 layout.size.height,
             ]);
+            if scrolls_content(child) {
+                scrolls[child] = layout.scroll_height();
+            }
             pending.extend(children.get(&child).into_iter().flatten());
         }
     }
-    Ok(resolved)
+    Ok((resolved, scrolls))
 }
 
 fn build<'a>(
@@ -360,13 +395,13 @@ fn build<'a>(
     items: &[Item<'a>],
     children: &HashMap<usize, Vec<usize>>,
     index: usize,
-    parent_padding: Option<[f32; 4]>,
+    parent: Option<Parent>,
 ) -> Result<NodeId> {
     let item = items[index];
     let style = item.style.map_or_else(
         || {
             // An unstyled child stays where its bounds put it inside the content box.
-            let [top, _, _, left] = parent_padding.unwrap_or_default();
+            let [top, _, _, left] = parent.map(|p| p.padding).unwrap_or_default();
             let [x, y, width, height] = item.bounds;
             taffy::Style {
                 position: Position::Absolute,
@@ -383,13 +418,16 @@ fn build<'a>(
                 ..Default::default()
             }
         },
-        |style| taffy_style(style, item),
+        |style| taffy_style(style, item, parent.is_some_and(|p| p.scrolls)),
     );
     let id = if item.group && item.style.is_some() {
-        let padding = item.style.map(|s| s.padding.0);
+        let this = item.style.map(|s| Parent {
+            padding: s.padding.0,
+            scrolls: s.overflow == Spill::Scroll,
+        });
         let mut nodes = Vec::new();
         for child in children.get(&index).into_iter().flatten() {
-            nodes.push(build(tree, ids, items, children, *child, padding)?);
+            nodes.push(build(tree, ids, items, children, *child, this)?);
         }
         tree.new_with_children(style, &nodes)?
     } else if let Some(text) = item.text.filter(|_| item.style.is_some()) {
@@ -401,7 +439,13 @@ fn build<'a>(
     Ok(id)
 }
 
-fn taffy_style(style: &Style, item: Item) -> taffy::Style {
+#[derive(Clone, Copy)]
+struct Parent {
+    padding: [f32; 4],
+    scrolls: bool,
+}
+
+fn taffy_style(style: &Style, item: Item, in_scroll: bool) -> taffy::Style {
     let px = LengthPercentage::length;
     let [top, right, bottom, left] = style.padding.0;
     let inset =
@@ -450,7 +494,12 @@ fn taffy_style(style: &Style, item: Item) -> taffy::Style {
             Justify::Around => AlignContent::SPACE_AROUND,
         },
         flex_grow: style.grow,
-        flex_shrink: style.shrink.unwrap_or(1.0),
+        // A scrolled child keeps its intrinsic height instead of squeezing into the viewport.
+        flex_shrink: if in_scroll {
+            0.0
+        } else {
+            style.shrink.unwrap_or(1.0)
+        },
         flex_basis: style.basis.dimension(),
         size: Size {
             width: style.width.dimension(),
@@ -479,6 +528,13 @@ fn taffy_style(style: &Style, item: Item) -> taffy::Style {
             top: inset(style.top),
             right: inset(style.right),
             bottom: inset(style.bottom),
+        },
+        overflow: Point {
+            x: taffy::Overflow::Visible,
+            y: match style.overflow {
+                Spill::Visible => taffy::Overflow::Visible,
+                Spill::Scroll => taffy::Overflow::Scroll,
+            },
         },
         ..Default::default()
     }
@@ -747,5 +803,58 @@ mod tests {
             p99(one_leaf)
         );
         Ok(())
+    }
+
+    #[test]
+    fn scroll_container_keeps_intrinsic_content_height_and_reports_the_overflow() -> Result<()> {
+        let root = style(serde_json::json!({"padding": 10, "gap": 4, "height": 100}));
+        let scroll = style(serde_json::json!({"overflow": "scroll", "gap": 4, "padding": 6}));
+        let row = style(serde_json::json!({"height": 30}));
+        let mut items = vec![
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 200.0, 0.0],
+                ..item(None, Some(&root))
+            },
+            Item {
+                group: true,
+                ..item(Some(0), Some(&scroll))
+            },
+        ];
+        let styles = [&row; 5];
+        items.extend(styles.iter().map(|s| item(Some(1), Some(s))));
+        let (bounds, scrolls) = resolve_scrolling(&items)?;
+        let viewport = bounds[1].context("scroll container resolved")?;
+        assert_eq!(
+            viewport[3], 80.0,
+            "viewport takes what the root's padding leaves"
+        );
+        assert_eq!(bounds[6].map(|b| b[3]), Some(30.0), "rows are not squeezed");
+        // 6 + 5 * 30 + 4 * 4 + 6 content against the 80 px viewport.
+        assert_eq!(scrolls[1], 178.0 - 80.0);
+        assert!(scrolls.iter().enumerate().all(|(i, s)| i == 1 || *s == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_container_shorter_than_its_viewport_does_not_scroll() -> Result<()> {
+        let scroll = style(serde_json::json!({"overflow": "scroll", "height": 200}));
+        let row = style(serde_json::json!({"height": 30}));
+        let items = [
+            Item {
+                group: true,
+                bounds: [0.0, 0.0, 100.0, 0.0],
+                ..item(None, Some(&scroll))
+            },
+            item(Some(0), Some(&row)),
+        ];
+        assert_eq!(resolve_scrolling(&items)?.1[0], 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn scrolling_rows_are_rejected() {
+        let bad = style(serde_json::json!({"overflow": "scroll", "direction": "row"}));
+        assert!(bad.validate().is_err());
     }
 }

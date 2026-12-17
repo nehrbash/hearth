@@ -3,7 +3,7 @@
   #:use-module (srfi srfi-1)
   #:export (control-button! control-gap control-padding control-font
             scene-button-nodes control-key-activate?
-            layout-row layout-column layout-text layout-fill layout-button))
+            layout-row layout-column layout-scroll layout-text layout-fill layout-button))
 
 (define (control-key-activate? message)
   (define (field name)
@@ -67,6 +67,11 @@
 
 (define (layout-row key style . children) (layout-container key "row" style children))
 (define (layout-column key style . children) (layout-container key "column" style children))
+
+;; A column that keeps its children's intrinsic height and scrolls them inside its own
+;; bounds; give it a height, a max-height or grow. Rust owns the offset.
+(define (layout-scroll key style . children)
+  (layout-container key "column" (cons '(overflow . "scroll") style) children))
 
 (define* (layout-text key text #:key (size (control-font 'normal)) (color (theme-color 'text))
                       (overflow "ellipsis") (style '()) (order 1))

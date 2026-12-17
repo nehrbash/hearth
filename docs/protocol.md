@@ -119,6 +119,22 @@ layout and never move siblings.
 | `min_width`, `min_height`, `max_width`, `max_height` | Limits in the same units |
 | `position` | `flow` (default) or `absolute`, placed by `left`, `top`, `right`, `bottom` |
 | `anchor` | Roots only: `{"point":[x,y],"align":[fx,fy],"within":[x,y,w,h]}` puts the root's point at fractions `align` of its resolved size on `point`, then moves it inside `within` |
+| `overflow` | `visible` (default) or `scroll`; see Scrolling |
+
+#### Scrolling
+
+A group with `"overflow":"scroll"` (a column; rows are rejected) lays its children out at their
+intrinsic height, clips them to its own box and scrolls them vertically. It needs a bounded
+height from `height`, `max_height`, `grow` in a sized parent, or a root `bounds` height; otherwise
+it sizes to its content and has nothing to scroll. Its flow children never shrink.
+
+Rust owns the offset: the mouse wheel over the container moves it by 48 px per notch, clamped to
+`0..content height - container height`, and the offset survives patches (re-clamped when the content
+changes). Scheme sends no offsets. The innermost container under the pointer that can still move
+takes the wheel; when none can, the `scroll` input event goes to the producer as usual. Clipped
+rows neither draw nor take hover or presses. Put a background on an enclosing group, since an
+absolute child of the scrolling group scrolls with its content. The container is advertised by the
+`layout` capability.
 
 Rust applies base properties, then the selected state, then `focus`, local `hover` and
 `pressed` overrides. Transitions use Rust's frame clock and continue while the
