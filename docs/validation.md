@@ -299,3 +299,60 @@ Not covered: the real compositor's multi-monitor layout, the owner's window
 rules and plugins, real focus and input devices, scanout and physical
 latency, and the NVIDIA direct-scanout path. Ten-panel presentation against
 the owner's live session remains a manual check.
+
+## Panel open latency
+
+`tests/bench-panel-open.sh [--runs N]` (N >= 10, default 15) re-runs itself
+inside `tests/nested-hyprland.sh` and times the Tailscale and audio popouts on
+the real spawn path (`hearth panel NAME` with `HEARTH_PANEL_ANCHOR` set, so the
+panel pops out). Click-to-first-presented is measured from just before the spawn
+to the first stage `status` reply that reports a presented frame with panel
+content, polled over the control socket every millisecond. It reads Scheme from
+`git archive HEAD` (override with `HEARTH_SCHEME_PATH`), uses an empty
+`XDG_CACHE_HOME` so Guile's ccache cannot compile the uncompiled runs, and
+discards one warm-up run per measurement.
+
+Measured on the owner's host (nested Hyprland, 1280x800, NVIDIA, 20 runs, ms):
+
+| stage | p50 | p99 |
+|---|---|---|
+| Guile load `desktop-ui` (all panels), uncompiled, as spawned | 344.5 | 383.2 |
+| Guile load `desktop-ui`, compiled | 20.7 | 25.3 |
+| Guile load `(tailscale-ui)` only, uncompiled / compiled | 43.3 / 13.9 | 47.1 / 15.5 |
+| Guile load `(audio-ui)` only, uncompiled / compiled | 94.4 / 14.8 | 99.0 / 16.0 |
+| Renderer cold start to first frame, no producer | 231.4 | 250.6 |
+| End to end, `hearth panel tailscale` | 379.4 | 403.4 |
+| End to end, `hearth panel audio` | 593.7 | 1257.6 |
+
+Findings:
+
+- The renderer and controller start in parallel, so end to end is roughly
+  `max(renderer, controller) + first frame`. Uncompiled `desktop-ui` load
+  (about 345 ms) is the critical path; the renderer (about 230 ms) hides behind it.
+- Compiling cuts the full-module load by 94% (345 to 21 ms). After that the
+  renderer's 230 ms becomes the floor, so compiled modules would put the
+  Tailscale popout near 250 ms.
+- `desktop-ui` imports every panel module, so a panel pays for all of them:
+  loading only `(tailscale-ui)` is 8x faster uncompiled than `desktop-ui`.
+- The audio end-to-end tail (p99 1.26 s, min 389 ms) comes from its workers
+  (`hearth-audio`, Bluetooth) starting in the nested session with no PipeWire
+  or system bus; the Tailscale spread is 40 ms. Treat the audio p99 as
+  worker-startup noise, not renderer or Guile cost.
+
+Resident set of one panel controller, `guile` after `use-modules` of only that
+panel's modules (no workers, no connection), against the full `desktop-ui`:
+
+| controller | uncompiled | compiled |
+|---|---|---|
+| `(tailscale-ui)` only | 19.7 MiB | 17.6 MiB |
+| `(audio-ui)` only | 23.7 MiB | 18.3 MiB |
+| `desktop-ui` (what spawns today) | 44.5 MiB | 24.2 MiB |
+
+The live controller for either panel is 45 MiB RSS, matching the uncompiled
+`desktop-ui` row, so per-panel module loading would roughly halve it. The
+renderer is 340 to 350 MiB RSS (wgpu and fonts).
+
+Limits: the nested compositor presents through a parent window, so absolute
+present time differs from the owner's outputs; compare runs of this script, not
+against wall-clock human latency. Numbers carry the load of the host at run
+time.
