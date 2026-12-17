@@ -1963,11 +1963,7 @@ impl Stage {
     }
 
     fn scroll_event(&mut self, position: (f64, f64), delta: [f64; 2], steps: [f64; 2]) {
-        let pixels = if steps[1] != 0.0 {
-            steps[1] as f32 * crate::interactive::SCROLL_STEP
-        } else {
-            delta[1] as f32
-        };
+        let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
         if self
             .interactive
             .scroll(position.0 as f32, position.1 as f32, pixels)
@@ -2769,6 +2765,17 @@ pub fn run(options: StageOptions) -> Result<()> {
 
 /// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
 pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path) -> Result<Value> {
+    snapshot_scrolled(nodes, size, scale, &[], path)
+}
+
+/// [`snapshot_nodes`] with scroll containers moved to `(key, pixels)` offsets first.
+pub fn snapshot_scrolled(
+    nodes: &[Value],
+    size: (u32, u32),
+    scale: u32,
+    scrolls: &[(String, f32)],
+    path: &Path,
+) -> Result<Value> {
     ensure!(
         (1..=4096).contains(&size.0) && (1..=4096).contains(&size.1) && (1..=4).contains(&scale),
         "Snapshot size must be 1..4096 and scale 1..4"
@@ -2776,6 +2783,12 @@ pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path
     let mut scene = InteractiveScene::new();
     scene.set_scale(scale);
     scene.apply(nodes)?;
+    for (key, pixels) in scrolls {
+        ensure!(
+            scene.scroll_to(key, *pixels),
+            "No scroll container {key} in the nodes"
+        );
+    }
     let (width, height) = (size.0 * scale, size.1 * scale);
     let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
     let pixels = render::offscreen(&gpu, &scene.scene()?, width, height)?;

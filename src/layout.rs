@@ -267,6 +267,35 @@ pub struct Item<'a> {
     pub bounds: [f32; 4],
     pub style: Option<&'a Style>,
     pub text: Option<Text<'a>>,
+    /// Pixel size of an image leaf; a laid-out image takes its size from this and `style`.
+    pub image: Option<[f32; 2]>,
+}
+
+/// What a leaf measures itself from.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Text(Text<'a>),
+    Image([f32; 2]),
+}
+
+/// Size of an image whose axes may be fixed: one fixed axis scales the other by the aspect
+/// ratio, none yields the intrinsic size.
+fn image_size([w, h]: [f32; 2], known: Size<Option<f32>>) -> Size<f32> {
+    match (known.width, known.height) {
+        (Some(width), Some(height)) => Size { width, height },
+        (Some(width), None) => Size {
+            width,
+            height: width * h / w,
+        },
+        (None, Some(height)) => Size {
+            width: height * w / h,
+            height,
+        },
+        (None, None) => Size {
+            width: w,
+            height: h,
+        },
+    }
 }
 
 /// Resolved `[x, y, width, height]` per item, relative to the parent group's origin;
@@ -298,7 +327,7 @@ pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
             children.entry(parent).or_default().push(index);
         }
     }
-    let mut tree: TaffyTree<Text> = TaffyTree::new();
+    let mut tree: TaffyTree<Content> = TaffyTree::new();
     let mut ids: HashMap<usize, NodeId> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         if item.style.is_none() || laid_out(item.parent) {
@@ -335,8 +364,10 @@ pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
                     style,
                     |_, _| 0.0,
                     |known, available| {
-                        let Some(text) = context else {
-                            return Size::ZERO;
+                        let text = match context {
+                            Some(Content::Text(text)) => text,
+                            Some(Content::Image(size)) => return image_size(*size, known),
+                            None => return Size::ZERO,
                         };
                         let room = match available.width {
                             AvailableSpace::Definite(v) => Some(v),
@@ -390,7 +421,7 @@ pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
 }
 
 fn build<'a>(
-    tree: &mut TaffyTree<Text<'a>>,
+    tree: &mut TaffyTree<Content<'a>>,
     ids: &mut HashMap<usize, NodeId>,
     items: &[Item<'a>],
     children: &HashMap<usize, Vec<usize>>,
@@ -418,12 +449,13 @@ fn build<'a>(
                 ..Default::default()
             }
         },
-        |style| taffy_style(style, item, parent.is_some_and(|p| p.scrolls)),
+        |style| taffy_style(style, item, parent),
     );
     let id = if item.group && item.style.is_some() {
         let this = item.style.map(|s| Parent {
             padding: s.padding.0,
             scrolls: s.overflow == Spill::Scroll,
+            stretches: s.align.is_none_or(|a| a == Align::Stretch),
         });
         let mut nodes = Vec::new();
         for child in children.get(&index).into_iter().flatten() {
@@ -431,7 +463,9 @@ fn build<'a>(
         }
         tree.new_with_children(style, &nodes)?
     } else if let Some(text) = item.text.filter(|_| item.style.is_some()) {
-        tree.new_leaf_with_context(style, text)?
+        tree.new_leaf_with_context(style, Content::Text(text))?
+    } else if let Some(size) = item.image.filter(|_| item.style.is_some()) {
+        tree.new_leaf_with_context(style, Content::Image(size))?
     } else {
         tree.new_leaf(style)?
     };
@@ -443,9 +477,11 @@ fn build<'a>(
 struct Parent {
     padding: [f32; 4],
     scrolls: bool,
+    stretches: bool,
 }
 
-fn taffy_style(style: &Style, item: Item, in_scroll: bool) -> taffy::Style {
+fn taffy_style(style: &Style, item: Item, parent: Option<Parent>) -> taffy::Style {
+    let in_scroll = parent.is_some_and(|p| p.scrolls);
     let px = LengthPercentage::length;
     let [top, right, bottom, left] = style.padding.0;
     let inset =
@@ -485,7 +521,12 @@ fn taffy_style(style: &Style, item: Item, in_scroll: bool) -> taffy::Style {
             bottom: px(bottom),
         },
         align_items: style.align.map_or(AlignItems::STRETCH, Align::items),
-        align_self: style.align_self.map(Align::items),
+        // Stretching an image across a row or column would distort it; a parent's explicit
+        // start, center or end still applies.
+        align_self: style.align_self.map(Align::items).or(item
+            .image
+            .filter(|_| parent.is_some_and(|p| p.stretches))
+            .map(|_| AlignItems::START)),
         justify_content: match style.justify {
             Justify::Start => AlignContent::START,
             Justify::Center => AlignContent::CENTER,
@@ -554,6 +595,7 @@ mod tests {
             bounds: [0.0; 4],
             style,
             text: None,
+            image: None,
         }
     }
 
@@ -833,6 +875,28 @@ mod tests {
         // 6 + 5 * 30 + 4 * 4 + 6 content against the 80 px viewport.
         assert_eq!(scrolls[1], 178.0 - 80.0);
         assert!(scrolls.iter().enumerate().all(|(i, s)| i == 1 || *s == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn images_keep_aspect_and_follow_an_explicit_parent_align() -> Result<()> {
+        let stretch = style(serde_json::json!({}));
+        let center = style(serde_json::json!({"align": "center"}));
+        let thumb = style(serde_json::json!({"height": 10}));
+        for (parent, x) in [(&stretch, 0.0), (&center, 40.0)] {
+            let items = [
+                Item {
+                    group: true,
+                    bounds: [0.0, 0.0, 100.0, 0.0],
+                    ..item(None, Some(parent))
+                },
+                Item {
+                    image: Some([4.0, 2.0]),
+                    ..item(Some(0), Some(&thumb))
+                },
+            ];
+            assert_eq!(resolve(&items)?[1], Some([x, 0.0, 20.0, 10.0]));
+        }
         Ok(())
     }
 

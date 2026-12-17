@@ -3,7 +3,8 @@
   #:use-module (srfi srfi-1)
   #:export (control-button! control-gap control-padding control-font
             scene-button-nodes control-key-activate?
-            layout-row layout-column layout-scroll layout-text layout-fill layout-button))
+            layout-row layout-column layout-scroll layout-text layout-fill layout-button
+            layout-image with-scroll))
 
 (define (control-key-activate? message)
   (define (field name)
@@ -105,3 +106,16 @@
                       (text . ,label) (font_size . ,text-size) (color . ,label-color)
                       (overflow . "ellipsis") (layout . ())
                       (states . ((focus . ((color . ,(theme-color 'background)))))))))))))
+
+;; Sized by its pixel size and aspect ratio unless `style` gives a width or height; no
+;; `bounds` needed. `image` is the {width,height,rgba|png} object.
+(define* (layout-image key image #:key (style '()) (order 2) (opacity 1.0))
+  (list `((key . ,key) (kind . "image") (order . ,order) (image . ,image)
+          (color . ,(vector 1.0 1.0 1.0 opacity)) (layout . ,style))))
+
+;; Asks Rust to move the scroll container that roots `nodes`. `to` is "top", "bottom",
+;; "page_up", "page_down" or "offset" with `pixels`; change `id` to repeat a target.
+(define* (with-scroll nodes to id #:key pixels)
+  (cons (acons 'scroll `((to . ,to) (id . ,id) ,@(if pixels `((pixels . ,pixels)) '()))
+               (car nodes))
+        (cdr nodes)))

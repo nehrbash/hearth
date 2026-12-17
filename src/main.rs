@@ -13,7 +13,7 @@ use hearth::{
 };
 
 fn stage_command(args: Vec<String>) -> Result<()> {
-    use hearth::stage_overlay::{default_control_socket, request, snapshot_nodes};
+    use hearth::stage_overlay::{default_control_socket, request, snapshot_scrolled};
     use serde_json::{Value, json};
     let mut args = args.into_iter();
     let action = args.next().context(STAGE_USAGE)?;
@@ -23,6 +23,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let mut inline = false;
     let mut crops = None::<Value>;
     let mut token = None::<String>;
+    let mut scrolls = Vec::<(String, f32)>::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket = Some(args.next().context("--socket requires a path")?.into()),
@@ -33,6 +34,13 @@ fn stage_command(args: Vec<String>) -> Result<()> {
             "--crops" => {
                 let text = args.next().context("--crops requires a JSON array")?;
                 crops = Some(serde_json::from_str(&text).context("--crops must be JSON")?);
+            }
+            "--scroll" => {
+                let value = args.next().context("--scroll requires KEY=PIXELS")?;
+                let (key, pixels) = value
+                    .split_once('=')
+                    .context("--scroll requires KEY=PIXELS")?;
+                scrolls.push((key.to_owned(), pixels.parse()?));
             }
             "--scale" => scale = args.next().context("--scale requires 1..4")?.parse()?,
             "--size" => {
@@ -56,9 +64,10 @@ fn stage_command(args: Vec<String>) -> Result<()> {
         let list = value.get("nodes").unwrap_or(&value);
         let list = list.as_array().context("Nodes must be a JSON array")?;
         let out = std::path::absolute(out)?;
-        println!("{}", snapshot_nodes(list, size, scale, &out)?);
+        println!("{}", snapshot_scrolled(list, size, scale, &scrolls, &out)?);
         return Ok(());
     }
+    anyhow::ensure!(scrolls.is_empty(), "--scroll requires snapshot");
     anyhow::ensure!(positional.is_empty(), "{STAGE_USAGE}");
     let mut message = json!({"command": action});
     if let Some(output) = output {
@@ -87,7 +96,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]";
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]...";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();

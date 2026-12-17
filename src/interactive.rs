@@ -380,6 +380,41 @@ pub enum InputRole {
     Button,
 }
 
+/// Where a [`ScrollHint`] moves a scroll container.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(tag = "to", rename_all = "snake_case")]
+enum ScrollTarget {
+    Top,
+    Bottom,
+    PageUp,
+    PageDown,
+    Offset { pixels: f32 },
+}
+
+/// A producer's request to move a scroll container. Rust applies it once, when the hint
+/// differs from the one the node carried before; bump `id` to repeat the same target.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+struct ScrollHint {
+    #[serde(flatten)]
+    target: ScrollTarget,
+    #[serde(default)]
+    id: u64,
+}
+
+impl ScrollHint {
+    /// The offset this hint asks for, unclamped.
+    fn resolve(self, current: f32, viewport: f32) -> f32 {
+        let page = (viewport - SCROLL_STEP).max(SCROLL_STEP);
+        match self.target {
+            ScrollTarget::Top => 0.0,
+            ScrollTarget::Bottom => f32::INFINITY,
+            ScrollTarget::PageUp => current - page,
+            ScrollTarget::PageDown => current + page,
+            ScrollTarget::Offset { pixels } => pixels,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Definition {
     key: String,
@@ -406,6 +441,8 @@ struct Definition {
     overflow: TextOverflow,
     #[serde(default)]
     layout: Option<layout::Style>,
+    #[serde(default)]
+    scroll: Option<ScrollHint>,
     #[serde(default)]
     input: bool,
     #[serde(default)]
@@ -500,7 +537,7 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
                 .ok_or_else(|| anyhow::anyhow!("image node {} requires image data", node.key))?;
             let bytes = image.validate().map_err(keyed)?;
             ensure!(
-                node.bounds[2] > 0.0 && node.bounds[3] > 0.0,
+                node.layout.is_some() || (node.bounds[2] > 0.0 && node.bounds[3] > 0.0),
                 "image node {}: display bounds must be positive",
                 node.key
             );
@@ -599,6 +636,18 @@ fn parse(values: &[Value]) -> Result<Vec<Definition>> {
             style
                 .validate()
                 .map_err(|error| anyhow::anyhow!("node {}: {error:#}", node.key))?;
+        }
+        if let Some(hint) = &node.scroll {
+            ensure!(
+                scrolls(node),
+                "node {}: scroll hint needs a scrolling layout group",
+                node.key
+            );
+            ensure!(
+                !matches!(hint.target, ScrollTarget::Offset { pixels } if !bounded(&[pixels])),
+                "node {}: scroll offset must be finite",
+                node.key
+            );
         }
         ensure!(
             node.text.len() <= 4096
@@ -749,6 +798,15 @@ fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4
 }
 /// Logical pixels one wheel notch scrolls.
 pub const SCROLL_STEP: f32 = 48.0;
+/// Vertical scroll in logical pixels for a wheel event: wheel steps when the device has
+/// them, else its pixel delta.
+pub fn wheel_pixels(steps: f64, delta: f64) -> f32 {
+    if steps != 0.0 {
+        steps as f32 * SCROLL_STEP
+    } else {
+        delta as f32
+    }
+}
 const UNCLIPPED: [f32; 4] = [-1e9, -1e9, 2e9, 2e9];
 fn scrolls(definition: &Definition) -> bool {
     definition.kind == Kind::Group
@@ -884,6 +942,10 @@ impl InteractiveScene {
                             font_size: d.font_size,
                             overflow: text_overflow(d.overflow),
                         }),
+                        image: d
+                            .image
+                            .as_ref()
+                            .map(|image| [image.width as f32, image.height as f32]),
                     }
                 })
                 .collect();
@@ -893,10 +955,21 @@ impl InteractiveScene {
         let scrolled: HashMap<String, f32> = retained
             .iter()
             .zip(&scroll_max)
-            .filter(|(node, _)| scrolls(&node.definition))
-            .map(|(node, max)| {
+            .zip(&resolved)
+            .filter(|((node, _), _)| scrolls(&node.definition))
+            .map(|((node, max), bounds)| {
                 let key = &node.definition.key;
-                let offset = self.scrolled.get(key).copied().unwrap_or(0.0);
+                let mut offset = self.scrolled.get(key).copied().unwrap_or(0.0);
+                let hint = node.definition.scroll;
+                let fresh = hint.filter(|hint| {
+                    previous
+                        .get(key.as_str())
+                        .is_none_or(|old| old.definition.scroll != Some(*hint))
+                });
+                if let Some(hint) = fresh {
+                    let viewport = bounds.map_or(0.0, |b| b[3]);
+                    offset = hint.resolve(offset, viewport);
+                }
                 (key.clone(), offset.clamp(0.0, *max))
             })
             .collect();
@@ -1008,7 +1081,61 @@ impl InteractiveScene {
             (Some(i), false) => (i + 1) % keys.len(),
             (Some(i), true) => (i + keys.len() - 1) % keys.len(),
         };
-        self.move_focus(Some(keys[next].clone()))
+        let key = keys[next].clone();
+        let events = self.move_focus(Some(key.clone()));
+        self.reveal(&key);
+        events
+    }
+    /// Scrolls every scrolling ancestor of `key` by the least distance that brings the node
+    /// fully inside its viewport; a node taller than the viewport aligns its top.
+    fn reveal(&mut self, key: &str) {
+        let Some(node) = self.nodes.iter().position(|n| n.definition.key == key) else {
+            return;
+        };
+        let mut path = vec![node];
+        while let Some(parent) = self.nodes[path[path.len() - 1]]
+            .definition
+            .parent
+            .as_deref()
+        {
+            match self.nodes.iter().position(|n| n.definition.key == parent) {
+                Some(index) => path.push(index),
+                None => break,
+            }
+        }
+        path.reverse();
+        let Some((&target, ancestors)) = path.split_last() else {
+            return;
+        };
+        // Innermost first, so each outer container sees where the inner ones moved the node.
+        for (depth, &container) in ancestors.iter().enumerate().rev() {
+            if !scrolls(&self.nodes[container].definition) {
+                continue;
+            }
+            // The node's top edge in the container's content space, which the container's
+            // own offset does not move.
+            let mut top = self.nodes[target].y.value() as f32 + self.geometry(target)[1];
+            for &between in &ancestors[depth + 1..] {
+                top += self.nodes[between].y.value() as f32 + self.origin(between)[1]
+                    - self.scroll_offset(between);
+            }
+            let height = self.geometry(target)[3];
+            let viewport = self.geometry(container)[3];
+            let current = self.scroll_offset(container);
+            let wanted = if top < current || height >= viewport {
+                top
+            } else if top + height > current + viewport {
+                top + height - viewport
+            } else {
+                current
+            };
+            let next = wanted.clamp(0.0, self.scroll_max[container]);
+            if next != current {
+                self.scrolled
+                    .insert(self.nodes[container].definition.key.clone(), next);
+                self.dirty = true;
+            }
+        }
     }
     pub fn blur(&mut self) -> Vec<InputEvent> {
         self.move_focus(None)
@@ -1079,6 +1206,26 @@ impl InteractiveScene {
             }
         }
         false
+    }
+    /// Sets a scroll container's offset, clamped to its content; false when `key` names no
+    /// scrolling container or `pixels` is not finite.
+    pub fn scroll_to(&mut self, key: &str, pixels: f32) -> bool {
+        let Some(index) = self
+            .nodes
+            .iter()
+            .position(|node| node.definition.key == key && scrolls(&node.definition))
+        else {
+            return false;
+        };
+        if !pixels.is_finite() {
+            return false;
+        }
+        let next = pixels.clamp(0.0, self.scroll_max[index]);
+        if next != self.scroll_offset(index) {
+            self.scrolled.insert(key.to_owned(), next);
+            self.dirty = true;
+        }
+        true
     }
     /// Collects, outermost first, the scrolling containers whose visible area holds `point`.
     fn walk_clips(
@@ -1917,6 +2064,175 @@ mod tests {
             Some("b"),
             "rejected patch keeps the tree"
         );
+        Ok(())
+    }
+    fn scroll_panel(rows: usize, hint: Option<Value>) -> Vec<Value> {
+        let mut list = json!({"key":"list","kind":"group","parent":"panel",
+                              "layout":{"overflow":"scroll","grow":1}});
+        if let Some(hint) = hint {
+            list["scroll"] = hint;
+        }
+        let mut nodes = vec![
+            json!({"key":"panel","kind":"group","bounds":[0,0,100,100],"layout":{}}),
+            list,
+        ];
+        nodes.extend((0..rows).map(|i| {
+            json!({"key":format!("r{i}"),"kind":"rect","parent":"list","input":true,
+                   "layout":{"height":30}})
+        }));
+        nodes
+    }
+    #[test]
+    fn laid_out_images_size_from_layout_without_bounds() -> Result<()> {
+        let pixel = |key: &str, layout: Value| {
+            json!({"key":key,"kind":"image","parent":"row","layout":layout,
+                   "image":{"width":2,"height":1,"rgba":[0,0,0,255,255,255,255,255]}})
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"row","kind":"group","layout":{"direction":"row","gap":4}}),
+            pixel("natural", json!({})),
+            pixel("wide", json!({"width":40})),
+            pixel("short", json!({"height":10})),
+            pixel("both", json!({"width":30,"height":30})),
+        ])?;
+        let size = |index: usize| {
+            let [_, _, w, h] = scene.geometry(index);
+            (w, h)
+        };
+        assert_eq!(size(1), (2.0, 1.0));
+        assert_eq!(size(2), (40.0, 20.0));
+        assert_eq!(size(3), (20.0, 10.0));
+        assert_eq!(size(4), (30.0, 30.0));
+        assert!(
+            InteractiveScene::new()
+                .apply(&[json!({"key":"i","kind":"image",
+                    "image":{"width":1,"height":1,"rgba":[0,0,0,255]}})])
+                .is_err(),
+            "an image outside layout still needs bounds"
+        );
+        Ok(())
+    }
+    #[test]
+    fn tab_scrolls_the_focused_row_into_view() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.enable_focus();
+        scene.apply(&scroll_panel(6, None))?;
+        for _ in 0..3 {
+            scene.focus_cycle(false);
+        }
+        assert_eq!(scene.focused(), Some("r2"));
+        assert_eq!(scene.scroll_offset(1), 0.0, "r2 ends at 90 inside 100");
+        scene.focus_cycle(false);
+        assert_eq!(
+            scene.scroll_offset(1),
+            20.0,
+            "r3 ends at 120, bottom-aligned"
+        );
+        scene.focus_cycle(false);
+        scene.focus_cycle(false);
+        assert_eq!(scene.focused(), Some("r5"));
+        assert_eq!(scene.scroll_offset(1), 80.0);
+        scene.focus_cycle(true);
+        scene.focus_cycle(true);
+        scene.focus_cycle(true);
+        assert_eq!(scene.focused(), Some("r2"));
+        assert_eq!(scene.scroll_offset(1), 60.0, "top-aligned going back");
+        Ok(())
+    }
+    #[test]
+    fn tab_reveals_through_nested_scroll_containers() -> Result<()> {
+        let mut nodes = vec![
+            json!({"key":"panel","kind":"group","bounds":[0,0,100,100],"layout":{}}),
+            json!({"key":"outer","kind":"group","parent":"panel",
+                   "layout":{"overflow":"scroll","grow":1}}),
+            json!({"key":"header","kind":"rect","parent":"outer","layout":{"height":30}}),
+            json!({"key":"inner","kind":"group","parent":"outer",
+                   "layout":{"overflow":"scroll","height":60}}),
+            json!({"key":"footer","kind":"rect","parent":"outer","layout":{"height":100}}),
+        ];
+        nodes.extend((0..6).map(|i| {
+            json!({"key":format!("r{i}"),"kind":"rect","parent":"inner","input":true,
+                   "layout":{"height":30}})
+        }));
+        let mut scene = InteractiveScene::new();
+        scene.enable_focus();
+        scene.apply(&nodes)?;
+        for _ in 0..3 {
+            scene.focus_cycle(false);
+        }
+        assert_eq!(scene.focused(), Some("r2"));
+        assert_eq!(scene.scroll_offset(3), 30.0);
+        assert_eq!(
+            scene.scroll_offset(1),
+            0.0,
+            "r2 sits at 30 + 60 - 30 in the outer list, already visible"
+        );
+        for _ in 0..3 {
+            scene.focus_cycle(false);
+        }
+        assert_eq!(scene.focused(), Some("r5"));
+        assert_eq!(scene.scroll_offset(3), 120.0);
+        assert_eq!(scene.scroll_offset(1), 0.0);
+        Ok(())
+    }
+    #[test]
+    fn scroll_hints_apply_once_per_change() -> Result<()> {
+        let hint = |to: Value, id: u64| scroll_panel(6, Some(json!({"to":to,"id":id})));
+        let mut scene = InteractiveScene::new();
+        scene.apply(&hint(json!("bottom"), 1))?;
+        assert_eq!(scene.scroll_offset(1), 80.0);
+        assert!(scene.scroll_to("list", 30.0));
+        scene.apply(&hint(json!("bottom"), 1))?;
+        assert_eq!(
+            scene.scroll_offset(1),
+            30.0,
+            "an unchanged hint is not reapplied"
+        );
+        scene.apply(&hint(json!("page_down"), 2))?;
+        assert_eq!(scene.scroll_offset(1), 80.0, "30 + 52 clamps to 80");
+        scene.apply(&hint(json!("page_up"), 3))?;
+        assert_eq!(scene.scroll_offset(1), 28.0);
+        scene.apply(&hint(json!("top"), 4))?;
+        assert_eq!(scene.scroll_offset(1), 0.0);
+        scene.apply(&scroll_panel(
+            6,
+            Some(json!({"to":"offset","pixels":45,"id":0})),
+        ))?;
+        assert_eq!(scene.scroll_offset(1), 45.0);
+        scene.apply(&scroll_panel(6, None))?;
+        assert_eq!(
+            scene.scroll_offset(1),
+            45.0,
+            "dropping the hint keeps the offset"
+        );
+        let mut fresh = InteractiveScene::new();
+        fresh.apply(&scroll_panel(6, Some(json!({"to":"bottom"}))))?;
+        assert_eq!(
+            fresh.scroll_offset(1),
+            80.0,
+            "a new container takes its hint"
+        );
+        Ok(())
+    }
+    #[test]
+    fn scroll_hints_and_offsets_reject_bad_targets() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        let mut nodes = scroll_panel(2, None);
+        nodes[0]["scroll"] = json!({"to":"top"});
+        assert!(
+            scene.apply(&nodes).is_err(),
+            "only scrolling groups take a hint"
+        );
+        assert!(
+            scene
+                .apply(&scroll_panel(2, Some(json!({"to":"sideways"}))))
+                .is_err()
+        );
+        scene.apply(&scroll_panel(6, None))?;
+        assert!(!scene.scroll_to("panel", 10.0));
+        assert!(!scene.scroll_to("missing", 10.0));
+        assert!(!scene.scroll_to("list", f32::NAN));
         Ok(())
     }
     #[test]

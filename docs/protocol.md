@@ -88,6 +88,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `states` | Name-to-style map; styles may override `color` and `offset` |
 | `transition_ms` | Default transition duration, 150 ms |
 | `transitions` | Optional per-property durations: `color` and `offset` |
+| `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
 
 ### Layout
@@ -135,6 +136,19 @@ takes the wheel; when none can, the `scroll` input event goes to the producer as
 rows neither draw nor take hover or presses. Put a background on an enclosing group, since an
 absolute child of the scrolling group scrolls with its content. The container is advertised by the
 `layout` capability.
+
+Tab (focus cycling) scrolls the newly focused node into view in every scrolling ancestor; a
+pointer press does not, so a click never moves the row under the cursor.
+
+The offset persists across hide and show, and across patches, for as long as the container's
+`key` is stable; a container whose key disappears forgets it. To move the offset, set
+`"scroll":{"to":T,"id":N}` on the container, where `T` is `top`, `bottom`, `page_up`,
+`page_down` (viewport height less one 48 px step) or `offset` with `"pixels":P`. The hint
+applies once, when it differs from the previous patch's hint for that key or the container
+is new; bump `id` to repeat an identical target, for example to return to the top on every
+reopen. Results clamp like the wheel. `scroll` on a node that is not a scrolling group is
+rejected. `hearth stage snapshot NODES.json OUT.png --scroll KEY=PIXELS` renders a scrolled
+state offline; it fails when `KEY` is not a scrolling container.
 
 Rust applies base properties, then the selected state, then `focus`, local `hover` and
 `pressed` overrides. Transitions use Rust's frame clock and continue while the
@@ -264,7 +278,10 @@ Image nodes require `image:{width,height,rgba:[...]}` containing RGBA8 bytes.
 Dimensions are 1–256 pixels with exactly `width * height * 4` bytes. Channels
 allow at most 1 MiB decoded pixels and 128 distinct image assets; the 1 MiB JSON
 message limit still applies. Unchanged pixel data reuses native texture identity.
-Bounds scale the image; parent offsets and sibling ordering apply. Color alpha
+Bounds scale the image; parent offsets and sibling ordering apply. A laid-out image
+(one with `layout`) needs no `bounds`: it measures as its pixel size, an explicit `width`
+or `height` scales the other axis by the aspect ratio, and both stretch it. It does not
+stretch across its container's cross axis unless `self` says `stretch`. Color alpha
 sets opacity; RGB does not tint pixels. Validation and asset construction occur
 outside the frame loop. No node loads files or URLs.
 

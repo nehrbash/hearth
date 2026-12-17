@@ -700,6 +700,48 @@ impl App {
         Ok(())
     }
 
+    /// Moves a scroll container under the pointer, else relays the wheel to the input node
+    /// there, like the stage overlay does.
+    fn interactive_scroll(
+        &mut self,
+        position: (f64, f64),
+        delta: [f64; 2],
+        steps: [f64; 2],
+        qh: &QueueHandle<Self>,
+    ) -> Result<()> {
+        let Some(state) = self
+            .channel_state
+            .as_ref()
+            .filter(|state| state.connected)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.advance_interactive()?;
+        let Some(interactive) = &mut self.interactive else {
+            return Ok(());
+        };
+        let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
+        if interactive.scroll(position.0 as f32, position.1 as f32, pixels) {
+            // Content moved under a stationary pointer, so hover may change; this also draws
+            // the scroll's damage.
+            return self.interactive_pointer(crate::interactive::PointerKind::Move, position, qh);
+        }
+        let Some(key) = interactive.input_at(position.0 as f32, position.1 as f32) else {
+            return Ok(());
+        };
+        let Some(listener) = &self.channel_listener else {
+            return Ok(());
+        };
+        let extra = serde_json::json!({
+            "delta_x": delta[0], "delta_y": delta[1], "steps_x": steps[0], "steps_y": steps[1],
+        });
+        if !listener.send_input_event(&state, &key, "scroll", position, &extra) {
+            eprintln!("scroll for {key} not delivered");
+        }
+        Ok(())
+    }
+
     fn rebuild_panel(&mut self) -> Result<()> {
         if self.channel_listener.is_some() {
             self.panel = None;
@@ -1375,6 +1417,29 @@ impl PointerHandler for App {
                 }
             }
             if self.interactive.is_some() {
+                if let PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } = event.kind
+                {
+                    let steps = |axis: smithay_client_toolkit::seat::pointer::AxisScroll| {
+                        if axis.value120 != 0 {
+                            f64::from(axis.value120) / 120.0
+                        } else {
+                            f64::from(axis.discrete)
+                        }
+                    };
+                    if let Err(error) = self.interactive_scroll(
+                        event.position,
+                        [horizontal.absolute, vertical.absolute],
+                        [steps(horizontal), steps(vertical)],
+                        qh,
+                    ) {
+                        eprintln!("interactive scroll failed: {error}");
+                    }
+                    continue;
+                }
                 let kind = match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                         Some(crate::interactive::PointerKind::Move)
