@@ -21,8 +21,8 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `layout`, `flow_order`, `image_source`, `input_region`, and `asset` when the renderer has an
-asset root.
+`path`, `layout`, `flow_order`, `image_source`, `input_region`, `font`, `letter_spacing`, `context`,
+and `asset` when the renderer has an asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
 an optional advertisement; unknown entries there do not reject the handshake.
@@ -82,8 +82,9 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `font_family`, `font_weight` | Text font, defaults `DejaVu Sans` and 400. A family is a bundled one or one in the config root's `fonts/` directory; an unknown family falls back to a bundled one. Producers using either list `font` in `required_capabilities` |
+| `letter_spacing` | Extra logical pixels after each glyph, -100 to 100, default 0; counted when measuring. Producers using it list `letter_spacing` in `required_capabilities` |
 | `overflow` | Text past `bounds`: `clip` (default), `wrap` at word or glyph boundaries, or `ellipsis` on one line at the shaped pixel width |
-| `input` | `true`, `false`, `"auto"`, `"block"` or `"none"`, default `false`. `true` enables hit testing; `false` and `"auto"` do not, though a scrolling group still takes the wheel. `"block"` takes pointer events from what is beneath without reporting them. `"none"` passes all pointer input through, even a scrolling group's wheel. `"block"` is rejected on path nodes. Producers using `"block"` or `"none"` list `input_region` in `required_capabilities` |
+| `input` | `true`, `false`, `"auto"`, `"block"`, `"wheel"` or `"none"`, default `false`. `true` enables hit testing; `false` and `"auto"` do not, though a scrolling group still takes the wheel. `"block"` takes pointer events from what is beneath without reporting them. `"wheel"` reports only `scroll` events. `"none"` passes all pointer input through, even a scrolling group's wheel. `"block"` and `"wheel"` are rejected on path nodes. Producers using `"block"`, `"wheel"` or `"none"` list `input_region` in `required_capabilities` |
 | `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |

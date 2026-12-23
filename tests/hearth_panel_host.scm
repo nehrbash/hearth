@@ -55,6 +55,10 @@
 (check (equal? "root" (field (node popout "root-surface") "parent")) "default frame not parented to the root")
 (check (field (node popout "panel-body") "input") "popout body does not take clicks")
 (define centred (fit-panel-nodes laid-out 1000 800))
+(define hovered (fit-panel-nodes laid-out 1000 800
+                                 (anchor "DP-1" "right" "1000" "100" "40" "40") 'top #f #t))
+(check (not (node hovered "panel-dismiss")) "a hover popout covered the desktop")
+(check (node hovered "panel-body") "a hover popout's card takes no input")
 (check (node centred "panel-scrim") "centred panel has no scrim")
 (check (not (node centred "panel-dismiss")) "centred panel is dismissable by backdrop")
 (check (equal? #(500 400) (field (field (field (node centred "root") "layout") "anchor") "point")) "centred point")

@@ -161,15 +161,19 @@ pub struct PanelArgs {
     pub name: String,
     pub anchor: Option<Anchor>,
     pub config: Option<PathBuf>,
+    /// Opened by hovering: takes input only over its card and never replaces an open panel.
+    pub hover: bool,
 }
 
-/// Parses `NAME [--anchor OUTPUT EDGE X Y W H] [--config DIR]`.
+/// Parses `NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]`.
 pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PanelArgs> {
     let mut name = None;
     let mut anchor = None;
     let mut config = None;
+    let mut hover = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
+            "--hover" => hover = true,
             "--anchor" => {
                 let fields: Vec<String> = args.by_ref().take(6).collect();
                 let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
@@ -189,10 +193,13 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PanelArgs> {
             }
         }
     }
+    ensure!(!hover || anchor.is_some(), "--hover needs --anchor");
     Ok(PanelArgs {
-        name: name.context("hearth panel NAME [--anchor OUTPUT EDGE X Y W H] [--config DIR]")?,
+        name: name
+            .context("hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]")?,
         anchor,
         config,
+        hover,
     })
 }
 
@@ -205,11 +212,17 @@ pub fn popout_output(entry: &PanelEntry, anchor: Option<&Anchor>) -> Option<Stri
 
 pub fn run_from_args(args: impl Iterator<Item = String>) -> Result<()> {
     let args = parse_args(args)?;
-    run(&args.name, args.anchor.as_ref(), args.config)
+    run(&args.name, args.anchor.as_ref(), args.config, args.hover)
 }
 
-/// Opens one transient desktop panel; another invocation dismisses the active panel.
-pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Result<()> {
+/// Opens one transient desktop panel; another invocation dismisses the active panel,
+/// unless it was only a hover.
+pub fn run(
+    name: &str,
+    anchor: Option<&Anchor>,
+    config: Option<PathBuf>,
+    hover: bool,
+) -> Result<()> {
     let config = Config::resolve(config.as_deref())?;
     let manifest = Manifest::from_config(&config)?;
     let Some(entry) = manifest.get(name).copied() else {
@@ -239,6 +252,9 @@ pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Resu
             error.raw_os_error() == Some(libc::EWOULDBLOCK),
             "Cannot lock panel: {error}"
         );
+        if hover {
+            return Ok(());
+        }
         let reply = stage_overlay::request(&control, &serde_json::json!({"command":"hide"}))?;
         ensure!(reply["ok"] == true, "Cannot dismiss panel: {reply}");
         return Ok(());
@@ -257,7 +273,11 @@ pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Resu
             renderer_command
                 .args([
                     "--stage",
-                    "--stage-visible",
+                    if hover {
+                        "--stage-show-with-scene"
+                    } else {
+                        "--stage-visible"
+                    },
                     "--stage-exit-on-hide",
                     "--monitor",
                 ])
@@ -306,6 +326,9 @@ pub fn run(name: &str, anchor: Option<&Anchor>, config: Option<PathBuf>) -> Resu
             controller_command
                 .arg("--anchor")
                 .args(anchor.fields().map(OsString::from));
+            if hover {
+                controller_command.arg("--hover");
+            }
         }
     } else {
         match popout_anchor.and_then(Anchor::legacy_field) {
@@ -405,6 +428,12 @@ mod tests {
         .unwrap();
         assert_eq!(args.name, "audio");
         assert_eq!(args.anchor.unwrap().edge, Edge::Bottom);
+        assert!(!args.hover);
+        assert!(parse_args(strings(&["a", "--hover"])).is_err());
+        let hovered = [
+            "a", "--anchor", "DP-1", "left", "0", "0", "1", "1", "--hover",
+        ];
+        assert!(parse_args(strings(&hovered)).unwrap().hover);
         assert_eq!(args.config, Some(PathBuf::from("/c")));
         assert!(parse_args(strings(&[])).is_err());
         assert!(parse_args(strings(&["a", "b"])).is_err());

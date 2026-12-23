@@ -21,6 +21,21 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 #[test]
+fn letter_spacing_adds_pixels_per_glyph() {
+    let width = |letter_spacing| {
+        let font = Font {
+            letter_spacing,
+            ..Font::default()
+        };
+        measure("WORKSPACE", 16.0, font, Overflow::Clip, None)[0]
+    };
+    let plain = width(0.0);
+    assert!((width(4.0) - plain - 9.0 * 4.0).abs() <= 1.0);
+    assert!((plain - width(-1.0) - 9.0).abs() <= 1.0);
+    assert_eq!(width(0.0), plain, "spacing is part of the cache key");
+}
+
+#[test]
 fn measure_cache_hits_do_not_allocate() {
     let cases = [
         ("a peer on the tailnet", Overflow::Ellipsis, None),

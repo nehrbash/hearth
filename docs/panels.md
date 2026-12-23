@@ -20,6 +20,11 @@ right-edge bar, through a legacy bridge that passes the bar width and the
 control's vertical centre; other edges get a centred panel. A click outside the card or Escape
 closes it. Without a valid anchor the same panel opens as an ordinary window.
 
+`--hover` after the anchor opens a popout for as long as the pointer stays: it
+takes input only over its card, takes the keyboard only once clicked, and gives
+way to a panel that is already open. The caller closes it, using `pointer` from
+the control socket's `status` to tell whether the pointer is over the card.
+
 A panel whose root node carries `layout` (see [the protocol](protocol.md#layout))
 is not scaled. The controller gives the root an anchor beside the bar, or the
 surface centre, and the renderer places it once its size is known, so the panel

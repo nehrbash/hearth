@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -226,12 +226,25 @@ impl Config {
         raw.resolve(root, std::env::var_os("HOME").as_deref())
     }
 
+    /// `wallpaper_overlays` from `settings.json`, each entry checked on its own
+    /// so one bad overlay does not cost the others.
+    pub fn wallpaper_overlays(&self) -> Result<Vec<Result<Overlay>>> {
+        let (Some(root), Some(path)) = (&self.root, self.settings_file()) else {
+            return Ok(Vec::new());
+        };
+        let raw: RawSettings = read_json(&path)?;
+        parse_overlays(raw.wallpaper_overlays, root)
+    }
+
     /// Validates the data files without starting a session.
     pub fn check(&self) -> Result<CheckReport> {
         let panels = self.panels()?;
         let tokens = self.tokens()?;
         let workers = self.workers()?;
         self.settings()?;
+        self.wallpaper_overlays()?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         Ok(CheckReport {
             root: self.root.clone(),
             panels: panels.0.len(),
@@ -453,8 +466,102 @@ pub struct Settings {
     pub guix_defaults: Option<PathBuf>,
 }
 
-/// `settings.json`: each value is a path that is absolute, `~/…`, or relative
-/// to the config root.
+const MAX_OVERLAYS: usize = 8;
+const MAX_OVERLAY_OFFSET: i32 = 16384;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayEdge {
+    Left,
+    Right,
+}
+
+/// Art the wallpaper painter composites over the wallpaper, full output height.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    pub image: PathBuf,
+    pub edge: OverlayEdge,
+    /// Logical pixels inward from `edge`.
+    pub offset: i32,
+    /// Logical pixels.
+    pub width: u32,
+    /// Output names; every output when absent.
+    pub outputs: Option<Vec<String>>,
+}
+
+impl Overlay {
+    pub fn covers(&self, output: Option<&str>) -> bool {
+        self.outputs
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|name| Some(name.as_str()) == output))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOverlay {
+    image: String,
+    edge: OverlayEdge,
+    offset: i32,
+    width: u32,
+    #[serde(default)]
+    outputs: Option<Vec<String>>,
+}
+
+impl RawOverlay {
+    fn resolve(self, root: &Path) -> Result<Overlay> {
+        let image = Path::new(&self.image);
+        ensure!(
+            !self.image.is_empty()
+                && !self.image.contains('\0')
+                && image
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+            "image {:?} must be a path inside the config root",
+            self.image
+        );
+        ensure!(
+            (1..=MAX_SURFACE_SIDE).contains(&self.width),
+            "width must be 1..{MAX_SURFACE_SIDE}"
+        );
+        ensure!(
+            (-MAX_OVERLAY_OFFSET..=MAX_OVERLAY_OFFSET).contains(&self.offset),
+            "offset must be within {MAX_OVERLAY_OFFSET}"
+        );
+        Ok(Overlay {
+            image: root.join(image),
+            edge: self.edge,
+            offset: self.offset,
+            width: self.width,
+            outputs: self.outputs,
+        })
+    }
+}
+
+fn parse_overlays(value: Option<serde_json::Value>, root: &Path) -> Result<Vec<Result<Overlay>>> {
+    let entries = match value {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(_) => anyhow::bail!("settings wallpaper_overlays is not an array"),
+    };
+    ensure!(
+        entries.len() <= MAX_OVERLAYS,
+        "settings wallpaper_overlays has more than {MAX_OVERLAYS} entries"
+    );
+    Ok(entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            serde_json::from_value::<RawOverlay>(entry)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| raw.resolve(root))
+                .with_context(|| format!("settings wallpaper_overlays[{index}]"))
+        })
+        .collect())
+}
+
+/// `settings.json`: each path is absolute, `~/…`, or relative to the config
+/// root, except overlay images, which stay inside it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSettings {
@@ -464,6 +571,8 @@ struct RawSettings {
     screenshot_dir: Option<String>,
     wallpaper_fallback: Option<String>,
     guix_defaults: Option<String>,
+    // Untyped so a bad overlay cannot fail the workers that read paths.
+    wallpaper_overlays: Option<serde_json::Value>,
 }
 
 impl RawSettings {
@@ -493,5 +602,44 @@ impl RawSettings {
             wallpaper_fallback: path("wallpaper_fallback", self.wallpaper_fallback)?,
             guix_defaults: path("guix_defaults", self.guix_defaults)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overlays_are_checked_one_by_one() -> Result<()> {
+        let value = json!([
+            {"image": "assets/a.png", "edge": "left", "offset": -63, "width": 359},
+            {"image": "b.png", "edge": "right", "offset": 4, "width": 10,
+             "outputs": ["DP-3"]},
+            {"image": "/etc/a.png", "edge": "left", "offset": 0, "width": 1},
+            {"image": "assets/../../a.png", "edge": "left", "offset": 0, "width": 1},
+            {"image": "a.png", "edge": "top", "offset": 0, "width": 1},
+            {"image": "a.png", "edge": "left", "offset": 0, "width": 0},
+        ]);
+        let parsed = parse_overlays(Some(value), Path::new("/root"))?;
+        let ok: Vec<_> = parsed.iter().map(Result::is_ok).collect();
+        assert_eq!(ok, [true, true, false, false, false, false]);
+        let first = parsed[0].as_ref().ok().context("first")?;
+        assert_eq!(first.image, Path::new("/root/assets/a.png"));
+        assert_eq!((first.offset, first.width), (-63, 359));
+        assert!(first.covers(Some("DP-4")) && first.covers(None));
+        let second = parsed[1].as_ref().ok().context("second")?;
+        assert_eq!(second.edge, OverlayEdge::Right);
+        assert!(second.covers(Some("DP-3")) && !second.covers(Some("DP-4")));
+        Ok(())
+    }
+
+    #[test]
+    fn overlays_are_a_short_array() -> Result<()> {
+        let root = Path::new("/root");
+        assert!(parse_overlays(None, root)?.is_empty());
+        assert!(parse_overlays(Some(json!({})), root).is_err());
+        assert!(parse_overlays(Some(json!([1, 2, 3, 4, 5, 6, 7, 8, 9])), root).is_err());
+        Ok(())
     }
 }

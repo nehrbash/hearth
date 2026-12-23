@@ -108,6 +108,8 @@ pub struct StageOptions {
     pub channel: String,
     pub monitor: Option<String>,
     pub start_visible: bool,
+    /// Shows the surface along with the first scene, so it never takes input while empty.
+    pub show_with_scene: bool,
     pub exit_on_hide: bool,
     pub presentation: Presentation,
     pub assets: Option<std::sync::Arc<crate::resources::AssetRoots>>,
@@ -660,6 +662,13 @@ fn keyboard_for(rects: Option<&Vec<[i32; 4]>>) -> KeyboardInteractivity {
     }
 }
 
+/// Whether the stage data limits input to the scene's own input nodes.
+fn follows_nodes(data: Option<&Value>) -> bool {
+    data.and_then(|data| data.get("input_region"))
+        .and_then(Value::as_str)
+        == Some("nodes")
+}
+
 const INPUT_RECT_LIMIT: usize = 256;
 
 fn is_paste_shortcut(keysym: Keysym, modifiers: &Modifiers) -> bool {
@@ -941,7 +950,7 @@ pub(crate) fn wheel(
     let Some(rendered) = rendered else {
         return Wheel::Ignored;
     };
-    let Some(key) = scene.input_at(position.0 as f32, position.1 as f32) else {
+    let Some(key) = scene.wheel_at(position.0 as f32, position.1 as f32) else {
         return Wheel::Ignored;
     };
     let fields = serde_json::Map::from_iter([
@@ -1056,6 +1065,7 @@ struct Stage {
     shm: Shm,
     keyboard: Option<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
     pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
+    pointer_inside: bool,
     modifiers: Modifiers,
     repeater: Repeater,
     visible: Option<Visible>,
@@ -1078,6 +1088,7 @@ struct Stage {
     show_waiters: Vec<mpsc::SyncSender<Value>>,
     exit: bool,
     exit_on_hide: bool,
+    show_with_scene: bool,
     inspection: Option<PendingInspection>,
     inspection_wake: UnixStream,
     inspection_notify: UnixStream,
@@ -1384,10 +1395,12 @@ impl Stage {
                 layer.set_margin(0, 0, 0, 0);
                 layer.set_exclusive_zone(-1);
                 // Decided before the first commit so a pass-through overlay never grabs the keyboard.
-                let requested = input_rects(
-                    self.channel_state.as_ref().and_then(|s| s.data.as_ref()),
-                    (u32::MAX, u32::MAX),
-                );
+                let data = self.channel_state.as_ref().and_then(|s| s.data.as_ref());
+                let requested = if follows_nodes(data) {
+                    Some(Vec::new())
+                } else {
+                    input_rects(data, (u32::MAX, u32::MAX))
+                };
                 layer.set_keyboard_interactivity(if self.transparent {
                     keyboard_for(requested.as_ref())
                 } else {
@@ -1452,6 +1465,7 @@ impl Stage {
         self.visible = None;
         self.invalidate_focus_epoch();
         self.frame_pending = false;
+        self.pointer_inside = false;
         self.send_viewport();
         for waiter in self.show_waiters.drain(..) {
             let _ =
@@ -1583,6 +1597,9 @@ impl Stage {
             self.record_error("stage channel carries data but no keyed nodes; nothing to render");
         }
         self.channel_state = Some(state);
+        if std::mem::take(&mut self.show_with_scene) {
+            self.show(None)?;
+        }
         if session_changed {
             self.send_viewport();
         }
@@ -1601,10 +1618,19 @@ impl Stage {
         let Surface::Overlay(layer) = &visible.role else {
             return;
         };
-        let rects = input_rects(
-            self.channel_state.as_ref().and_then(|s| s.data.as_ref()),
-            visible.logical,
-        );
+        let data = self.channel_state.as_ref().and_then(|s| s.data.as_ref());
+        let rects = if follows_nodes(data) {
+            Some(
+                self.interactive
+                    .input_rects()
+                    .into_iter()
+                    .filter_map(crate::wayland::region_rect)
+                    .map(|(x, y, width, height)| [x, y, width, height])
+                    .collect(),
+            )
+        } else {
+            input_rects(data, visible.logical)
+        };
         if visible.region == rects {
             return;
         }
@@ -1713,6 +1739,7 @@ impl Stage {
             "size": [width, height],
             "scale": self.scale,
             "connected": producer.is_some_and(|s| s.connected),
+            "pointer": self.pointer_inside,
             "focus": self.interactive.focused(),
             "presented": presented_claim(self.is_visible(), self.presented.as_ref()),
             "last_presented": self.presented.as_ref().map(Rendered::json),
@@ -2315,6 +2342,7 @@ impl PointerHandler for Stage {
                 continue;
             }
             if matches!(event.kind, PointerEventKind::Enter { .. }) {
+                self.pointer_inside = true;
                 let result = self
                     .pointer
                     .as_ref()
@@ -2329,7 +2357,10 @@ impl PointerHandler for Stage {
                 }
                 PointerEventKind::Press { button: 0x110, .. } => Some(PointerKind::Press),
                 PointerEventKind::Release { button: 0x110, .. } => Some(PointerKind::Release),
-                PointerEventKind::Leave { .. } => Some(PointerKind::Leave),
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_inside = false;
+                    Some(PointerKind::Leave)
+                }
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -2684,6 +2715,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         shm,
         keyboard: None,
         pointer: None,
+        pointer_inside: false,
         modifiers: Modifiers::default(),
         repeater: Repeater::default(),
         visible: None,
@@ -2706,6 +2738,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         show_waiters: Vec::new(),
         exit: false,
         exit_on_hide: options.exit_on_hide,
+        show_with_scene: options.show_with_scene,
         inspection: None,
         inspection_wake,
         inspection_notify,
@@ -2938,6 +2971,9 @@ mod tests {
 
     #[test]
     fn input_region_none_passes_through_without_keyboard() {
+        assert!(follows_nodes(Some(&json!({"input_region": "nodes"}))));
+        assert!(!follows_nodes(Some(&json!({"input_region": "none"}))));
+        assert!(!follows_nodes(None));
         let rects = input_rects(Some(&json!({"input_region": "none"})), (10, 10));
         assert_eq!(rects, Some(Vec::new()));
         assert_eq!(keyboard_for(rects.as_ref()), KeyboardInteractivity::None);

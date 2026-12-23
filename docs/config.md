@@ -29,7 +29,8 @@ when they sit in its `--bin` directory.
 
 ## settings.json
 
-Every value is a path: absolute, `~/…`, or relative to the root.
+Every value except `wallpaper_overlays` (see [wallpaper](wallpaper.md)) is a
+path: absolute, `~/…`, or relative to the root.
 
 | Key | Worker flag | Default without it |
 |---|---|---|

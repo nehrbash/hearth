@@ -297,7 +297,7 @@ fn apply_with_overlay(
 }
 
 /// Pixel rectangles `[x, y, w, h]` rounded outward so the region never clips a control.
-fn region_rect([x, y, width, height]: [f32; 4]) -> Option<(i32, i32, i32, i32)> {
+pub fn region_rect([x, y, width, height]: [f32; 4]) -> Option<(i32, i32, i32, i32)> {
     if ![x, y, width, height].iter().all(|v| v.is_finite()) || width <= 0.0 || height <= 0.0 {
         return None;
     }

@@ -493,6 +493,7 @@ enum InputWire {
 enum InputName {
     Auto,
     Block,
+    Wheel,
     None,
 }
 
@@ -502,6 +503,7 @@ impl From<InputWire> for InputMode {
             InputWire::Flag(true) => Self::Activate,
             InputWire::Flag(false) | InputWire::Name(InputName::Auto) => Self::Auto,
             InputWire::Name(InputName::Block) => Self::Block,
+            InputWire::Name(InputName::Wheel) => Self::Wheel,
             InputWire::Name(InputName::None) => Self::None,
         }
     }
@@ -518,6 +520,8 @@ enum InputMode {
     Activate,
     /// Takes pointer events away from what is beneath without reporting them.
     Block,
+    /// Reports only the wheel: no hover, press or focus.
+    Wheel,
     /// Passes everything through, even a scrolling group's wheel.
     None,
 }
@@ -525,6 +529,9 @@ enum InputMode {
 impl InputMode {
     fn activates(self) -> bool {
         self == Self::Activate
+    }
+    fn takes_wheel(self) -> bool {
+        matches!(self, Self::Activate | Self::Wheel)
     }
 }
 
@@ -601,6 +608,8 @@ struct Definition {
     #[serde(default)]
     font_weight: Option<u16>,
     #[serde(default)]
+    letter_spacing: f32,
+    #[serde(default)]
     overflow: TextOverflow,
     #[serde(default)]
     layout: Option<layout::Style>,
@@ -637,6 +646,7 @@ impl Definition {
         Font {
             family: self.font_family.as_deref().unwrap_or(default.family),
             weight: self.font_weight.unwrap_or(default.weight),
+            letter_spacing: self.letter_spacing,
         }
     }
 }
@@ -884,6 +894,11 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                     .font_weight
                     .is_none_or(|weight| (1..=1000).contains(&weight)),
             "node {}: font family must be 1..256 bytes and weight 1..1000",
+            node.key
+        );
+        ensure!(
+            crate::text::valid_letter_spacing(node.letter_spacing),
+            "node {}: letter spacing must be -100..100",
             node.key
         );
         ensure!(
@@ -1741,7 +1756,7 @@ impl InteractiveScene {
                 let [x, y, w, h] = scene.geometry(index);
                 let bounds = [offset[0] + x, offset[1] + y, w, h];
                 let takes = match d.input {
-                    InputMode::Activate | InputMode::Block => true,
+                    InputMode::Activate | InputMode::Block | InputMode::Wheel => true,
                     InputMode::Auto => scrolls(d),
                     InputMode::None => false,
                 };
@@ -1804,6 +1819,7 @@ impl InteractiveScene {
                         )
                         .with_family(definition.font().family);
                         label.weight = definition.font().weight;
+                        label.letter_spacing = definition.letter_spacing * s;
                         label.overflow = text_overflow(definition.overflow);
                         output.push(Node::Text(label));
                     }
@@ -1878,12 +1894,20 @@ impl InteractiveScene {
         Scene::new(output)
     }
     pub fn input_at(&self, x: f32, y: f32) -> Option<String> {
+        self.topmost(x, y, InputMode::activates)
+    }
+    /// The node a wheel event at the point is reported to.
+    pub fn wheel_at(&self, x: f32, y: f32) -> Option<String> {
+        self.topmost(x, y, InputMode::takes_wheel)
+    }
+    fn topmost(&self, x: f32, y: f32, accepts: fn(InputMode) -> bool) -> Option<String> {
         fn visit(
             scene: &InteractiveScene,
             parent: Option<&str>,
             offset: [f32; 2],
             clip: [f32; 4],
             point: [f32; 2],
+            accepts: fn(InputMode) -> bool,
             hit: &mut Option<String>,
         ) {
             for &index in scene.children(parent) {
@@ -1894,7 +1918,7 @@ impl InteractiveScene {
                     offset[1] + node.y.value() as f32,
                 ];
                 let [x, y, w, h] = scene.geometry(index);
-                if d.input.activates()
+                if accepts(d.input)
                     && contains(clip, point)
                     && contains([offset[0] + x, offset[1] + y, w, h], point)
                 {
@@ -1908,13 +1932,13 @@ impl InteractiveScene {
                         clip = intersect(clip, [offset[0] + x, offset[1] + y, w, h]);
                         inner[1] -= scene.scroll_offset(index);
                     }
-                    visit(scene, Some(&d.key), inner, clip, point, hit);
+                    visit(scene, Some(&d.key), inner, clip, point, accepts, hit);
                 }
             }
         }
         let mut hit = None;
         if x.is_finite() && y.is_finite() {
-            visit(self, None, [0.0; 2], UNCLIPPED, [x, y], &mut hit);
+            visit(self, None, [0.0; 2], UNCLIPPED, [x, y], accepts, &mut hit);
         }
         hit
     }
@@ -2025,7 +2049,8 @@ mod tests {
             named.font(),
             Font {
                 family: "Burl Sans",
-                weight: 700
+                weight: 700,
+                ..Font::default()
             }
         );
         let plain: Definition =
@@ -3263,6 +3288,20 @@ mod tests {
         assert!(rects.contains(&[100.0, 0.0, 20.0, 40.0]));
         assert_eq!(rects.len(), 3);
         assert_eq!(scene.input_at(105.0, 5.0), None, "block reports no node");
+        Ok(())
+    }
+    #[test]
+    fn wheel_nodes_report_only_the_wheel() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"back","kind":"rect","bounds":[0,0,100,100],"input":"wheel"}),
+            json!({"key":"button","kind":"rect","bounds":[0,0,20,20],"input":true}),
+        ])?;
+        assert_eq!(scene.wheel_at(10.0, 10.0).as_deref(), Some("button"));
+        assert_eq!(scene.wheel_at(50.0, 50.0).as_deref(), Some("back"));
+        assert_eq!(scene.input_at(50.0, 50.0), None);
+        assert!(scene.pointer(PointerKind::Move, 50.0, 50.0).is_empty());
+        assert!(scene.input_rects().contains(&[0.0, 0.0, 100.0, 100.0]));
         Ok(())
     }
     #[test]

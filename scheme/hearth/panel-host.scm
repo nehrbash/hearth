@@ -229,6 +229,8 @@
 ;; from whichever end of the control is nearer the output's centre, so a short
 ;; panel stays beside it; 'center centres NOMINAL, the panel's (WIDTH . HEIGHT),
 ;; on the control along the bar. The renderer clamps the result inside WITHIN.
+;; A centred popout is centred on its nominal size and keeps that top edge, so
+;; controls do not move under the pointer when its height changes.
 (define* (anchor->placement anchor width height #:optional (gap 8) (align 'top) (nominal #f))
   (let* ((x (anchor-x anchor)) (y (anchor-y anchor))
          (w (anchor-width anchor)) (h (anchor-height anchor))
@@ -258,13 +260,17 @@
 
 ;;; Scene fitting
 
-(define (backdrop width height anchor)
-  (if anchor
-      ;; Transparent and clickable, so a click beside the popout dismisses it.
-      `((key . "panel-dismiss") (kind . "rect") (input . #t)
-        (bounds . ,(vector 0 0 width height)) (color . #(0 0 0 0)))
-      `((key . "panel-scrim") (kind . "rect")
-        (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim)))))
+(define (backdrop width height anchor hover?)
+  (cond
+    ;; Whatever opened a hover popout closes it, and the desktop stays usable beside it.
+    (hover? '())
+    ;; Transparent and clickable, so a click beside the popout dismisses it.
+    (anchor
+     `(((key . "panel-dismiss") (kind . "rect") (input . #t)
+        (bounds . ,(vector 0 0 width height)) (color . #(0 0 0 0)))))
+    (else
+     `(((key . "panel-scrim") (kind . "rect")
+        (bounds . ,(vector 0 0 width height)) (color . ,(theme-color 'scrim)))))))
 
 (define (layout-root nodes)
   (find (lambda (node)
@@ -274,10 +280,10 @@
 
 ;; A laid-out panel keeps its own size; the renderer places it from the anchor.
 ;; The frame hook supplies nodes drawn behind the panel's content.
-(define* (fit-panel-nodes nodes width height #:optional anchor (align 'top) (nominal #f))
+(define* (fit-panel-nodes nodes width height #:optional anchor (align 'top) (nominal #f) (hover? #f))
   (let ((root (layout-root nodes)))
     (if (not root)
-        (list->vector (cons (backdrop width height anchor) (vector->list nodes)))
+        (list->vector (append (backdrop width height anchor hover?) (vector->list nodes)))
         (let* ((gap (if anchor 8 12))
                (placement (if anchor (anchor->placement anchor width height gap align nominal)
                               (centered-placement width height gap)))
@@ -288,7 +294,7 @@
                            (theme-frame key width height))))
           (list->vector
             (append
-              (list (backdrop width height anchor))
+              (backdrop width height anchor hover?)
               (map (lambda (node)
                      (if (eq? node root) (node-set (node-set node "layout" style) "order" 1) node))
                    (vector->list nodes))
@@ -407,7 +413,7 @@
       specs)
     workers))
 
-(define (run-loop name panel model socket channel config-dir bin-dir anchor stopped?)
+(define (run-loop name panel model socket channel config-dir bin-dir anchor hover? stopped?)
   (define (hook symbol . default) (apply panel-hook panel symbol default))
   (define-values (align nominal) (manifest-placement config-dir name))
   (let* ((noop (lambda args #f))
@@ -424,10 +430,12 @@
     (define (message! worker-name message send!)
       ((hook 'panel-message! noop) model worker-name message send!))
     (define (nodes) ((hook 'panel-nodes) model))
-    (define (data) ((hook 'panel-data (lambda (model) '())) model))
+    (define (data)
+      (let ((data ((hook 'panel-data (lambda (model) '())) model)))
+        (if hover? (acons 'input_region "nodes" data) data)))
     (define overlay? (equal? (panel-manifest-surface name) "overlay"))
     (define (rendered-nodes)
-      (if overlay? (nodes) (fit-panel-nodes (nodes) width height anchor align nominal)))
+      (if overlay? (nodes) (fit-panel-nodes (nodes) width height anchor align nominal hover?)))
     (define (remember-buttons! scene)
       (set! button-keys
         (filter-map (lambda (node)
@@ -563,8 +571,9 @@
 ;; config.scm, panels.json and workers.json; without one the registry must
 ;; already be filled. ANCHOR is the list of --anchor fields, or #f for a
 ;; centred panel. BIN-DIR is where Hearth's worker binaries live; panel modules
-;; that name a worker by role find it through HEARTH_BIN.
-(define* (run-panel name #:key socket config-dir bin-dir anchor (channel "desktop")
+;; that name a worker by role find it through HEARTH_BIN. HOVER? opens an anchored
+;; popout that takes input only over its card.
+(define* (run-panel name #:key socket config-dir bin-dir anchor (hover? #f) (channel "desktop")
                     (stopped? #f) (install-signals? #t))
   (require (string? socket) "run-panel needs a renderer socket")
   (let* ((flag #f)
@@ -582,7 +591,8 @@
         (let ((panel (panel-ref name)))
           (unless panel (error "Unknown panel" name))
           (let ((model ((panel-hook panel 'make-panel) (symbol->string* name))))
-            (run-loop (symbol->string* name) panel model socket channel config-dir bin-dir anchor stopped?))))
+            (run-loop (symbol->string* name) panel model socket channel config-dir bin-dir anchor
+                      (and anchor hover?) stopped?))))
       (lambda (key . arguments)
         (if (memq key '(quit interrupt panel-closed))
             0

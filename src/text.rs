@@ -19,19 +19,38 @@ pub enum Overflow {
 
 pub const DEFAULT_FAMILY: &str = "DejaVu Sans";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const MAX_LETTER_SPACING: f32 = 100.0;
+
+#[derive(Clone, Copy, Debug)]
 pub struct Font<'a> {
     pub family: &'a str,
     pub weight: u16,
+    /// Extra logical pixels after each glyph.
+    pub letter_spacing: f32,
 }
+
+impl PartialEq for Font<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        // Bits keep `Eq` sound for the float.
+        (self.family, self.weight, self.letter_spacing.to_bits())
+            == (other.family, other.weight, other.letter_spacing.to_bits())
+    }
+}
+
+impl Eq for Font<'_> {}
 
 impl Default for Font<'_> {
     fn default() -> Self {
         Self {
             family: DEFAULT_FAMILY,
             weight: 400,
+            letter_spacing: 0.0,
         }
     }
+}
+
+pub(crate) fn valid_letter_spacing(spacing: f32) -> bool {
+    (-MAX_LETTER_SPACING..=MAX_LETTER_SPACING).contains(&spacing)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +61,8 @@ pub struct Label {
     pub color: [u8; 4],
     pub family: String,
     pub weight: u16,
+    /// Extra pixels after each glyph.
+    pub letter_spacing: f32,
     pub overflow: Overflow,
     pub clip: Option<[f32; 4]>,
 }
@@ -55,6 +76,7 @@ impl Label {
             color,
             family: DEFAULT_FAMILY.into(),
             weight: 400,
+            letter_spacing: 0.0,
             overflow: Overflow::Clip,
             clip: None,
         }
@@ -104,6 +126,11 @@ impl Label {
         ensure!(
             (1..=1000).contains(&self.weight),
             "Font weight must be between 1 and 1000"
+        );
+        // Unbounded by the node limit: spacing here is already scaled to surface pixels.
+        ensure!(
+            self.letter_spacing.is_finite(),
+            "Letter spacing must be finite"
         );
         Ok(())
     }
@@ -219,15 +246,14 @@ fn shape_with_height(font_system: &mut FontSystem, label: &Label, height: Option
             Overflow::Wrap => Wrap::WordOrGlyph,
         },
     );
-    buffer.set_text(
-        font_system,
-        &label.text,
-        &Attrs::new()
-            .family(Family::Name(&label.family))
-            .weight(Weight(label.weight)),
-        Shaping::Advanced,
-        None,
-    );
+    let mut attrs = Attrs::new()
+        .family(Family::Name(&label.family))
+        .weight(Weight(label.weight));
+    if label.letter_spacing != 0.0 {
+        // cosmic-text tracks in em.
+        attrs = attrs.letter_spacing(label.letter_spacing / label.font_size);
+    }
+    buffer.set_text(font_system, &label.text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
 }
@@ -274,7 +300,7 @@ fn shape_ellipsis(font_system: &mut FontSystem, label: &Label) -> Buffer {
     best
 }
 
-type Shape = (u32, bool, Option<u32>, u16);
+type Shape = (u32, bool, Option<u32>, u16, u32);
 type FamilySizes = std::collections::HashMap<Shape, std::collections::HashMap<String, [f32; 2]>>;
 
 /// Text is the inner key so a hit borrows `&str` instead of allocating a key.
@@ -329,7 +355,11 @@ pub fn measure(
     } else {
         text.split(['\r', '\n']).next().unwrap_or_default()
     };
-    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+    if text.is_empty()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+        || !valid_letter_spacing(font.letter_spacing)
+    {
         return [0.0, line.max(0.0)];
     }
     let width = width.filter(|w| wrap && w.is_finite()).map(|w| w.max(1.0));
@@ -338,6 +368,7 @@ pub fn measure(
         wrap,
         width.map(f32::to_bits),
         font.weight,
+        font.letter_spacing.to_bits(),
     );
     let Ok(mut guard) = MEASURER.lock() else {
         return [0.0, line];
@@ -354,6 +385,7 @@ pub fn measure(
     )
     .with_family(font.family);
     label.weight = font.weight;
+    label.letter_spacing = font.letter_spacing;
     if width.is_some() {
         label.overflow = Overflow::Wrap;
     }

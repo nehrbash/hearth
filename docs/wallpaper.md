@@ -21,6 +21,25 @@ ImageMagick's `convert` (`HEARTH_CONVERT` overrides it) decodes and scales the
 first frame, so any format it reads works, including SVG. An unreadable image
 or no selection paints the Nocturne background colour and logs the error.
 
+## Overlays
+
+The config root's `settings.json` may list up to eight images to composite over
+the wallpaper, in order, below every window:
+
+```json
+{"wallpaper_overlays": [
+  {"image": "assets/art.png", "edge": "left", "offset": -63, "width": 359,
+   "outputs": ["DP-1"]}
+]}
+```
+
+`image` is relative to the config root and may not leave it through `..` or an
+absolute path. The image is stretched to `width` by the output's full height,
+`offset` pixels inward from `edge` (`left` or `right`), with its alpha blended
+and anything off the output clipped. `width` and `offset` are logical pixels;
+`outputs` limits the overlay to those outputs. A broken overlay is logged once
+and skipped. Changes to the list need a restart of the painter.
+
 ## Picker
 
 `hearth panel wallpaper` shows the images in `$XDG_DATA_HOME/wallpaper`

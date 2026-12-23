@@ -6,7 +6,7 @@ owns zone semantics; this process owns the surface, input and proof. The wire
 protocol, input events and suspension are in [protocol.md](protocol.md).
 
 ```
-hearth --stage [--ui-socket S] [--channel stage] [--stage-control C] [--monitor NAME] [--stage-visible]
+hearth --stage [--ui-socket S] [--channel stage] [--stage-control C] [--monitor NAME] [--stage-visible | --stage-show-with-scene]
 hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket C] [--output NAME] [--token T] [--png PATH] [--inline [--crops JSON]]
 hearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]
 ```
@@ -31,7 +31,8 @@ transparent. A non-empty `input_region` (`[[x, y, w, h], …]`, at most 256) in
 the channel `data` then limits input to those rectangles and makes keyboard
 interactivity on-demand, so clicks elsewhere reach the desktop. An absent or
 empty region restores the whole surface and exclusive keyboard focus.
-`"input_region": "none"` passes all input through and takes no keyboard. The
+`"input_region": "none"` passes all input through and takes no keyboard;
+`"input_region": "nodes"` limits input to the scene's input nodes. The
 keyboard mode is chosen before the surface's first commit, so showing a
 pass-through overlay never steals focus.
 
@@ -51,8 +52,9 @@ When the channel `data` has a top-level `generation` (string) and `revision`
 
 `status` and `inspect` return JSON: `visible`, `suspended`, `presentation`,
 `output`, `size`, `scale`, `connected`, `focus`, `presented` (null whenever
-hidden), `last_presented`, `latest`, `frames` and `errors` (bounded ring with
-`at_ms`). `inspect` adds `rendered` and `screenshot`.
+hidden), `last_presented`, `latest`, `frames`, `pointer` (whether the pointer is
+inside the input region) and `errors` (bounded ring with `at_ms`). `inspect`
+adds `rendered` and `screenshot`.
 
 The screenshot is an offscreen render of the retained scene at overlay pixel
 size, not a compositor capture; `screenshot.on_screen` and `visible` say whether

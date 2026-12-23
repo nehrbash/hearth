@@ -349,10 +349,10 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
         assert_eq!(client.reader.read_line(&mut String::new())?, 0);
     }
     let mut client = Client::raw(&path)?;
-    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order","image_source"]}))?;
+    client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order","image_source","letter_spacing"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(13));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(14));
     assert!(reply["capabilities"].as_array().is_some_and(|c| {
         ["path", "layout", "flow_order", "image_source"]
             .iter()
@@ -360,6 +360,31 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
             && !c.contains(&json!("asset"))
     }));
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
+    Ok(())
+}
+
+#[test]
+fn letter_spacing_outside_its_range_is_rejected() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let _listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    let mut seq = 0;
+    for (spacing, status) in [
+        (-100.0, "applied"),
+        (100.0, "applied"),
+        (-100.5, "rejected"),
+        (101.0, "rejected"),
+        (1e39, "rejected"),
+    ] {
+        seq += 1;
+        client.send(
+            json!({"type":"baseline","channel":"ui","epoch":1,"seq":seq,"nodes":[
+                {"key":"t","kind":"text","bounds":[0,0,50,20],"text":"x","letter_spacing":spacing}
+            ]}),
+        )?;
+        assert_eq!(client.read()?["status"], status, "letter_spacing {spacing}");
+    }
     Ok(())
 }
 

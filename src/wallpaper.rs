@@ -1,5 +1,6 @@
 //! Wallpaper selection and image preparation for `hearth-wallpaper`.
 
+use crate::config::OverlayEdge;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -99,10 +100,74 @@ pub fn fill(width: u32, height: u32) -> Vec<u8> {
 
 /// `image` scaled to cover `width`×`height`, as BGRA.
 pub fn render(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut pixels = convert_rgba(image, convert_args(image, width, height), width, height)?;
+    rgba_to_bgra(&mut pixels);
+    Ok(pixels)
+}
+
+/// ImageMagick arguments that stretch the first frame of `image` to exactly
+/// `width`×`height` and print raw straight-alpha RGBA.
+pub fn overlay_args(image: &Path, width: u32, height: u32) -> Vec<String> {
+    vec![
+        // An SVG is otherwise drawn on white.
+        "-background".into(),
+        "none".into(),
+        format!("{}[0]", image.display()),
+        "-resize".into(),
+        format!("{width}x{height}!"),
+        "-depth".into(),
+        "8".into(),
+        "rgba:-".into(),
+    ]
+}
+
+pub fn render_overlay(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> {
+    convert_rgba(image, overlay_args(image, width, height), width, height)
+}
+
+/// Device x of an overlay `width` pixels wide, `offset` pixels in from its edge.
+pub fn overlay_x(edge: OverlayEdge, offset: i64, width: u32, output_width: u32) -> i64 {
+    match edge {
+        OverlayEdge::Left => offset,
+        OverlayEdge::Right => i64::from(output_width) - i64::from(width) - offset,
+    }
+}
+
+/// Blends straight-alpha RGBA rows `width` pixels wide over opaque BGRA rows
+/// `target_width` pixels wide, starting at `x` and clipped to the target.
+pub fn blend_over(target: &mut [u8], target_width: u32, overlay: &[u8], width: u32, x: i64) {
+    let (target_width, width) = (i64::from(target_width), i64::from(width));
+    let (from, to) = (x.max(0), (x + width).min(target_width));
+    if from >= to {
+        return;
+    }
+    let rows = target
+        .chunks_exact_mut(target_width as usize * 4)
+        .zip(overlay.chunks_exact(width as usize * 4));
+    for (below, above) in rows {
+        let below = &mut below[from as usize * 4..to as usize * 4];
+        let above = &above[(from - x) as usize * 4..(to - x) as usize * 4];
+        for (below, above) in below
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(above.as_chunks::<4>().0)
+        {
+            let alpha = u32::from(above[3]);
+            for (channel, source) in [(0, 2), (1, 1), (2, 0)] {
+                let mixed =
+                    u32::from(above[source]) * alpha + u32::from(below[channel]) * (255 - alpha);
+                below[channel] = ((mixed + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn convert_rgba(image: &Path, args: Vec<String>, width: u32, height: u32) -> Result<Vec<u8>> {
     let expected = width as usize * height as usize * 4;
     let program = std::env::var_os("HEARTH_CONVERT").unwrap_or_else(|| "convert".into());
     let mut child = Command::new(program)
-        .args(convert_args(image, width, height))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -119,10 +184,9 @@ pub fn render(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> {
     ensure!(status.success(), "convert failed for {}", image.display());
     ensure!(
         pixels.len() == expected,
-        "convert returned {} bytes for a {width}x{height} wallpaper",
+        "convert returned {} bytes for a {width}x{height} image",
         pixels.len()
     );
-    rgba_to_bgra(&mut pixels);
     Ok(pixels)
 }
 
@@ -242,6 +306,47 @@ mod tests {
         rgba_to_bgra(&mut pixels);
         assert_eq!(pixels, vec![3, 2, 1, 0xff, 7, 6, 5, 0xff]);
         assert_eq!(fill(2, 1).len(), 8);
+    }
+
+    #[test]
+    fn blends_straight_alpha_over_bgra() {
+        let base = [10, 20, 30, 0xff].repeat(3);
+        let overlay = [200, 100, 50, 0xff, 200, 100, 50, 0];
+        let mut target = base.clone();
+        blend_over(&mut target, 3, &overlay, 2, 1);
+        assert_eq!(target[..4], base[..4]);
+        assert_eq!(target[4..8], [50, 100, 200, 0xff]);
+        assert_eq!(target[8..], base[8..]);
+        let mut half = vec![0, 0, 0, 0xff];
+        blend_over(&mut half, 1, &[255, 255, 255, 128], 1, 0);
+        assert_eq!(half, [128, 128, 128, 0xff]);
+    }
+
+    #[test]
+    fn clips_overlays_at_both_edges() {
+        // Red channel numbers the source column.
+        let overlay = [1, 0, 0, 0xff, 2, 0, 0, 0xff, 3, 0, 0, 0xff].repeat(2);
+        let reds = |x| {
+            let mut target = [0, 0, 0, 0xff].repeat(4);
+            blend_over(&mut target, 2, &overlay, 3, x);
+            target
+                .iter()
+                .skip(2)
+                .step_by(4)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reds(-2), [3, 0, 3, 0]);
+        assert_eq!(reds(1), [0, 1, 0, 1]);
+        assert_eq!(reds(-3), [0; 4]);
+        assert_eq!(reds(2), [0; 4]);
+    }
+
+    #[test]
+    fn places_overlays_from_either_edge() {
+        assert_eq!(overlay_x(OverlayEdge::Left, -126, 718, 2560), -126);
+        assert_eq!(overlay_x(OverlayEdge::Right, 10, 100, 2560), 2450);
+        assert_eq!(overlay_x(OverlayEdge::Right, -10, 100, 2560), 2470);
     }
 
     #[test]

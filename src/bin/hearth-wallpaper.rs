@@ -1,7 +1,7 @@
 //! Paints the selected wallpaper on every output's background layer.
 
 use anyhow::{Context, Result, bail};
-use hearth::wallpaper;
+use hearth::{config::Overlay, wallpaper};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
@@ -41,8 +41,9 @@ fn current(file: &Path) -> Option<PathBuf> {
     wallpaper::current_selection(file, FALLBACK.get().and_then(|path| path.as_deref()))
 }
 
-/// Removes the config flags from `arguments` and records the fallback selection.
-fn configure(arguments: &mut Vec<String>) -> Result<()> {
+/// Removes the config flags from `arguments`, records the fallback selection and
+/// returns the configured overlays.
+fn configure(arguments: &mut Vec<String>) -> Result<Vec<Result<Overlay>>> {
     let mut take = |flag: &str| -> Result<Option<PathBuf>> {
         let Some(at) = arguments.iter().position(|argument| argument == flag) else {
             return Ok(None);
@@ -54,9 +55,11 @@ fn configure(arguments: &mut Vec<String>) -> Result<()> {
     };
     let config = take("--config")?;
     let fallback = take("--fallback-selection")?;
-    let settings = hearth::config::Config::resolve(config.as_deref())?.settings()?;
-    let _ = FALLBACK.set(fallback.or(settings.wallpaper_fallback));
-    Ok(())
+    let config = hearth::config::Config::resolve(config.as_deref())?;
+    let _ = FALLBACK.set(fallback.or(config.settings()?.wallpaper_fallback));
+    Ok(config
+        .wallpaper_overlays()
+        .unwrap_or_else(|error| vec![Err(error)]))
 }
 /// How often the selection file is re-read.
 const POLL_MS: i32 = 1000;
@@ -80,9 +83,36 @@ struct Wallpapers {
     pool: SlotPool,
     surfaces: Vec<Surface>,
     selection: Option<PathBuf>,
+    /// A slot empties once its overlay fails, so it is reported only once.
+    overlays: Vec<Option<Overlay>>,
 }
 
 impl Wallpapers {
+    fn composite(&mut self, pixels: &mut [u8], output: Option<&str>, size: (u32, u32), scale: u32) {
+        let (width, height) = size;
+        for slot in &mut self.overlays {
+            let Some(overlay) = slot.as_ref().filter(|overlay| overlay.covers(output)) else {
+                continue;
+            };
+            let overlay_width = overlay.width * scale;
+            match wallpaper::render_overlay(&overlay.image, overlay_width, height) {
+                Ok(art) => {
+                    let x = wallpaper::overlay_x(
+                        overlay.edge,
+                        i64::from(overlay.offset) * i64::from(scale),
+                        overlay_width,
+                        width,
+                    );
+                    wallpaper::blend_over(pixels, width, &art, overlay_width, x);
+                }
+                Err(error) => {
+                    eprintln!("hearth-wallpaper: skipping overlay: {error:#}");
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     fn add_output(&mut self, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         if self.surfaces.iter().any(|surface| surface.output == output) {
             return;
@@ -130,7 +160,8 @@ impl Wallpapers {
         if surface.drawn.as_ref() == Some(&target) {
             return;
         }
-        let pixels = selection
+        let output = surface.output.clone();
+        let mut pixels = selection
             .as_deref()
             .map(|image| wallpaper::render(image, width, height))
             .unwrap_or_else(|| Ok(wallpaper::fill(width, height)))
@@ -138,6 +169,11 @@ impl Wallpapers {
                 eprintln!("hearth-wallpaper: {error:#}");
                 wallpaper::fill(width, height)
             });
+        let name = self.outputs.info(&output).and_then(|info| info.name);
+        self.composite(&mut pixels, name.as_deref(), (width, height), scale);
+        let Some(surface) = self.surfaces.get_mut(index) else {
+            return;
+        };
         let created = self.pool.create_buffer(
             width as i32,
             height as i32,
@@ -301,7 +337,15 @@ delegate_layer!(Wallpapers);
 delegate_shm!(Wallpapers);
 delegate_registry!(Wallpapers);
 
-fn run(selection_file: &Path) -> Result<()> {
+fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>) -> Result<()> {
+    let overlays = overlays
+        .into_iter()
+        .map(|overlay| {
+            overlay
+                .inspect_err(|error| eprintln!("hearth-wallpaper: skipping overlay: {error:#}"))
+                .ok()
+        })
+        .collect();
     let connection = Connection::connect_to_env().context("Cannot connect to Wayland")?;
     let (globals, mut events) = registry_queue_init(&connection)?;
     let qh = events.handle();
@@ -317,6 +361,7 @@ fn run(selection_file: &Path) -> Result<()> {
         pool,
         surfaces: Vec::new(),
         selection: current(selection_file),
+        overlays,
     };
     events.roundtrip(&mut state)?;
     let outputs: Vec<_> = state.outputs.outputs().collect();
@@ -437,15 +482,15 @@ fn serve(file: &Path) -> Result<()> {
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = configure(&mut arguments)
-        .and_then(|()| wallpaper::selection_file())
-        .and_then(|file| {
+        .and_then(|overlays| Ok((wallpaper::selection_file()?, overlays)))
+        .and_then(|(file, overlays)| {
             match arguments
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                [] | ["run"] => run(&file),
+                [] | ["run"] => run(&file, overlays),
                 ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
                 ["serve"] => serve(&file),
                 ["get"] => {

@@ -42,6 +42,7 @@ const CAPABILITIES: &[&str] = &[
     "image_source",
     "input_region",
     "font",
+    "letter_spacing",
     "context",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is

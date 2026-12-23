@@ -1,6 +1,7 @@
-"""Click at a point of the compositor's layout through zwlr_virtual_pointer_v1.
+"""Drive the pointer at a point of the compositor's layout through zwlr_virtual_pointer_v1.
 
-Usage: vptr.py X Y WIDTH HEIGHT [right]   (WIDTH and HEIGHT are the layout extent)
+Usage: vptr.py X Y WIDTH HEIGHT [click|right|move|up|down]
+WIDTH and HEIGHT are the layout extent; up and down turn the wheel one step.
 """
 
 import os
@@ -9,7 +10,8 @@ import struct
 import sys
 
 x, y, width, height = (int(value) for value in sys.argv[1:5])
-button = 0x111 if sys.argv[5:] == ["right"] else 0x110
+action = sys.argv[5] if len(sys.argv) > 5 else "click"
+button = 0x111 if action == "right" else 0x110
 path = os.environ["WAYLAND_DISPLAY"]
 if not path.startswith("/"):
     path = os.path.join(os.environ["XDG_RUNTIME_DIR"], path)
@@ -88,7 +90,13 @@ send(5, 0, struct.pack("<II", 4, 6))
 send(6, 1, struct.pack("<IIIII", 0, x, y, width, height))
 send(6, 4)
 roundtrip(7)
-for time_ms, state in ((1, 1), (2, 0)):
-    send(6, 2, struct.pack("<III", time_ms, button, state))
+if action in ("up", "down"):
+    sign = 1 if action == "down" else -1
+    send(6, 5, struct.pack("<I", 0))
+    send(6, 7, struct.pack("<IIii", 1, 0, sign * 15 * 256, sign))
     send(6, 4)
+elif action != "move":
+    for time_ms, state in ((1, 1), (2, 0)):
+        send(6, 2, struct.pack("<III", time_ms, button, state))
+        send(6, 4)
 roundtrip(8)
