@@ -39,7 +39,7 @@ fn snapshot(generated_at: f64) -> String {
           "pomodoro":{{"enabled":true,"on-break":false,"clocked-in":true,"percent":50.0,"time":"10:00","remaining-seconds":600,"total-seconds":1200,"task":"Write code","summary":"Write code 10:00","keystrokes":12,"keystrokes-target":100}},
           "prefs":{{"pomodoro-on-clock-in":true,"clock-in-reminders":false}},
           "counts":{{"total":2,"visible":2}},
-          "tasks":[{{"title":"Build UI","state":"TODO","project":"Hearth","projectKey":"hearth","projectHeading":false,"tags":["work","native"]}}]
+          "tasks":[{{"title":"Build UI","state":"TODO","project":"Hearth","projectKey":"hearth","tags":["work","native"]}}]
         }}"#
     )
 }

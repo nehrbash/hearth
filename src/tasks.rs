@@ -64,7 +64,7 @@ pub struct TaskItem {
     pub project: String,
     #[serde(rename = "projectKey")]
     pub project_key: String,
-    #[serde(rename = "projectHeading")]
+    #[serde(rename = "projectHeading", default)]
     pub project_heading: bool,
     pub tags: Vec<String>,
 }
