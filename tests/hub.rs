@@ -33,12 +33,13 @@ const BUILTINS: [&str; 11] = [
     "syncthing",
 ];
 
+// Observations are padded so that even coalesced they overflow a socket buffer.
 const OBS: &str = r#"echo $$ > "$D/obs.pid"
 env='"version":1,"service":"obs","status":"available","observed_at_ms":1,"state":null,"error":null'
 printf '{%s,"n":0}\n' "$env"
 w=0
 while [ ! -e "$D/go" ] && [ $w -lt 400 ]; do sleep 0.05; w=$((w+1)); done
-pad=$(head -c 1000 /dev/zero | tr '\0' x)
+pad=$(head -c 8000 /dev/zero | tr '\0' x)
 i=0
 while [ $i -lt 2000 ]; do i=$((i+1)); printf '{%s,"n":%d,"pad":"%s"}\n' "$env" $i "$pad"; done
 touch "$D/done"
