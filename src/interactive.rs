@@ -7,7 +7,7 @@ use crate::{
         Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
     },
     scene_data::TextOverflow,
-    text::{Label, Overflow},
+    text::{Font, Label, Overflow},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -597,6 +597,10 @@ struct Definition {
     #[serde(default = "font_size")]
     font_size: f32,
     #[serde(default)]
+    font_family: Option<String>,
+    #[serde(default)]
+    font_weight: Option<u16>,
+    #[serde(default)]
     overflow: TextOverflow,
     #[serde(default)]
     layout: Option<layout::Style>,
@@ -626,6 +630,15 @@ fn bounded(values: &[f32]) -> bool {
     values
         .iter()
         .all(|v| v.is_finite() && v.abs() <= 1_000_000.0)
+}
+impl Definition {
+    fn font(&self) -> Font<'_> {
+        let default = Font::default();
+        Font {
+            family: self.font_family.as_deref().unwrap_or(default.family),
+            weight: self.font_weight.unwrap_or(default.weight),
+        }
+    }
 }
 fn valid_color(color: &[f32; 4]) -> bool {
     color
@@ -862,6 +875,16 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 && node.font_size > 0.0
                 && node.font_size <= 512.0,
             "Invalid text or font size"
+        );
+        ensure!(
+            node.font_family
+                .as_ref()
+                .is_none_or(|family| !family.is_empty() && family.len() <= 256)
+                && node
+                    .font_weight
+                    .is_none_or(|weight| (1..=1000).contains(&weight)),
+            "node {}: font family must be 1..256 bytes and weight 1..1000",
+            node.key
         );
         ensure!(
             node.state.len() <= 128 && node.states.len() <= 32,
@@ -1369,6 +1392,7 @@ impl InteractiveScene {
                         text: (d.kind == Kind::Text).then(|| layout::Text {
                             text: &d.text,
                             font_size: d.font_size,
+                            font: d.font(),
                             overflow: text_overflow(d.overflow),
                         }),
                         image: d.image.as_ref().map(|_| {
@@ -1777,7 +1801,9 @@ impl InteractiveScene {
                             [x, y, width, height],
                             definition.font_size * s,
                             color.map(|v| (v * 255.0).round() as u8),
-                        );
+                        )
+                        .with_family(definition.font().family);
+                        label.weight = definition.font().weight;
                         label.overflow = text_overflow(definition.overflow);
                         output.push(Node::Text(label));
                     }
@@ -1986,6 +2012,33 @@ impl InteractiveScene {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_nodes_name_their_font() -> Result<()> {
+        let text = |family: &str, weight: u32| {
+            vec![
+                serde_json::json!({"key":"t","kind":"text","bounds":[0,0,50,20],"text":"x",
+                "font_family":family,"font_weight":weight}),
+            ]
+        };
+        let named: Definition = serde_json::from_value(text("Burl Sans", 700).remove(0))?;
+        assert_eq!(
+            named.font(),
+            Font {
+                family: "Burl Sans",
+                weight: 700
+            }
+        );
+        let plain: Definition =
+            serde_json::from_value(serde_json::json!({"key":"t","kind":"text","text":"x"}))?;
+        assert_eq!(plain.font(), Font::default());
+        validate_nodes(&text("Burl Sans", 700))?;
+        assert!(validate_nodes(&text("", 400)).is_err());
+        assert!(validate_nodes(&text(&"x".repeat(257), 400)).is_err());
+        assert!(validate_nodes(&text("x", 0)).is_err());
+        assert!(validate_nodes(&text("x", 1001)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn rendered_node_budget_counts_paths_as_three_and_groups_as_zero() -> Result<()> {
         let short = |i: usize| {

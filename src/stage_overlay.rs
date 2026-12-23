@@ -74,8 +74,11 @@ use crate::{
     clipboard::Clipboard,
     gpu::Gpu,
     image_data,
-    interactive::{InputEvent, InputRole, InteractiveScene, PointerKind},
+    interactive::{
+        InputEvent, InputRole, InteractiveScene, PointerKind, Validated, validate_nodes_with,
+    },
     render::{self, Renderer},
+    resources::{AssetRoots, Waker},
     wayland::Shutdown,
 };
 
@@ -2811,22 +2814,38 @@ pub fn run(options: StageOptions) -> Result<()> {
 
 /// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
 pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path) -> Result<Value> {
-    snapshot_scrolled(nodes, size, scale, &[], path)
+    snapshot_scrolled(nodes, size, scale, &[], None, path)
 }
 
-/// [`snapshot_nodes`] with scroll containers moved to `(key, pixels)` offsets first.
+/// [`snapshot_nodes`] with scroll containers moved to `(key, pixels)` offsets first and
+/// asset images read from `assets`.
 pub fn snapshot_scrolled(
     nodes: &[Value],
     size: (u32, u32),
     scale: u32,
     scrolls: &[(String, f32)],
+    assets: Option<Arc<AssetRoots>>,
     path: &Path,
 ) -> Result<Value> {
     ensure!(
         (1..=4096).contains(&size.0) && (1..=4096).contains(&size.1) && (1..=4).contains(&scale),
         "Snapshot size must be 1..4096 and scale 1..4"
     );
-    let mut scene = InteractiveScene::new();
+    if let Some(roots) = assets.as_deref() {
+        let waker: Waker = Arc::new(|| {});
+        let started = Instant::now();
+        while matches!(
+            validate_nodes_with(nodes, Some(roots), &waker)?,
+            Validated::Held
+        ) {
+            ensure!(
+                started.elapsed() < Duration::from_secs(30),
+                "Assets took longer than 30 s to decode"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut scene = InteractiveScene::with_assets(assets);
     scene.set_scale(scale);
     scene.apply(nodes)?;
     for (key, pixels) in scrolls {

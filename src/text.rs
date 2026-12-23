@@ -17,6 +17,23 @@ pub enum Overflow {
     Ellipsis,
 }
 
+pub const DEFAULT_FAMILY: &str = "DejaVu Sans";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Font<'a> {
+    pub family: &'a str,
+    pub weight: u16,
+}
+
+impl Default for Font<'_> {
+    fn default() -> Self {
+        Self {
+            family: DEFAULT_FAMILY,
+            weight: 400,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub text: String,
@@ -36,7 +53,7 @@ impl Label {
             bounds,
             font_size,
             color,
-            family: "DejaVu Sans".into(),
+            family: DEFAULT_FAMILY.into(),
             weight: 400,
             overflow: Overflow::Clip,
             clip: None,
@@ -119,10 +136,54 @@ fn valid_bounds([x, y, width, height]: [f32; 4]) -> bool {
         && height >= 0.0
 }
 
+const MAX_FONT_FILES: usize = 64;
+const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+static CONFIG_FONTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+
+/// Loads the config root's fonts for this process. Call it before any text is shaped:
+/// measuring and drawing must agree on the font set, so a second call is refused.
+pub fn load_config_fonts(directory: &std::path::Path) -> Result<()> {
+    let mut paths: Vec<_> = std::fs::read_dir(directory)
+        .with_context(|| format!("Cannot read fonts in {}", directory.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<_>>()?;
+    paths.retain(|path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| matches!(extension, "ttf" | "otf"))
+    });
+    paths.sort();
+    ensure!(
+        paths.len() <= MAX_FONT_FILES,
+        "{} holds more than {MAX_FONT_FILES} fonts",
+        directory.display()
+    );
+    let mut fonts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let metadata = std::fs::metadata(&path)?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_FONT_BYTES,
+            "Font {} must be a regular file of at most 32 MiB",
+            path.display()
+        );
+        let bytes = std::fs::read(&path)?;
+        let mut probe = fontdb::Database::new();
+        probe.load_font_data(bytes.clone());
+        ensure!(!probe.is_empty(), "{} is not a font", path.display());
+        fonts.push(bytes);
+    }
+    CONFIG_FONTS
+        .set(fonts)
+        .map_err(|_| anyhow::anyhow!("Config fonts are already loaded"))
+}
+
 fn font_system(include_system_fonts: bool) -> FontSystem {
     let mut database = fontdb::Database::new();
     if include_system_fonts {
         database.load_system_fonts();
+    }
+    for bytes in CONFIG_FONTS.get().into_iter().flatten() {
+        database.load_font_data(bytes.clone());
     }
     for bytes in [
         include_bytes!("../assets/fonts/DejaVuSans.ttf").as_slice(),
@@ -213,26 +274,29 @@ fn shape_ellipsis(font_system: &mut FontSystem, label: &Label) -> Buffer {
     best
 }
 
-type Shape = (u32, bool, Option<u32>);
+type Shape = (u32, bool, Option<u32>, u16);
+type FamilySizes = std::collections::HashMap<Shape, std::collections::HashMap<String, [f32; 2]>>;
 
 /// Text is the inner key so a hit borrows `&str` instead of allocating a key.
 #[derive(Default)]
 struct MeasureCache {
-    sizes: std::collections::HashMap<Shape, std::collections::HashMap<String, [f32; 2]>>,
+    sizes: std::collections::HashMap<String, FamilySizes>,
     len: usize,
 }
 impl MeasureCache {
     const LIMIT: usize = 4096;
-    fn get(&self, text: &str, shape: Shape) -> Option<[f32; 2]> {
-        self.sizes.get(&shape)?.get(text).copied()
+    fn get(&self, text: &str, family: &str, shape: Shape) -> Option<[f32; 2]> {
+        self.sizes.get(family)?.get(&shape)?.get(text).copied()
     }
-    fn insert(&mut self, text: &str, shape: Shape, size: [f32; 2]) {
+    fn insert(&mut self, text: &str, family: &str, shape: Shape, size: [f32; 2]) {
         if self.len >= Self::LIMIT {
             self.sizes.clear();
             self.len = 0;
         }
         if self
             .sizes
+            .entry(family.to_owned())
+            .or_default()
             .entry(shape)
             .or_default()
             .insert(text.to_owned(), size)
@@ -251,7 +315,13 @@ static MEASURER: std::sync::LazyLock<std::sync::Mutex<Measurer>> =
 
 /// `[width, height]` of `text` as an unclipped `Label` would draw it, in `font_size` units.
 /// `Wrap` breaks lines at `width`; other overflows measure their first line, unbroken.
-pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32>) -> [f32; 2] {
+pub fn measure(
+    text: &str,
+    font_size: f32,
+    font: Font,
+    overflow: Overflow,
+    width: Option<f32>,
+) -> [f32; 2] {
     let line = (font_size * 1.35).ceil();
     let wrap = overflow == Overflow::Wrap;
     let text = if wrap {
@@ -263,12 +333,17 @@ pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32
         return [0.0, line.max(0.0)];
     }
     let width = width.filter(|w| wrap && w.is_finite()).map(|w| w.max(1.0));
-    let shape = (font_size.to_bits(), wrap, width.map(f32::to_bits));
+    let shape = (
+        font_size.to_bits(),
+        wrap,
+        width.map(f32::to_bits),
+        font.weight,
+    );
     let Ok(mut guard) = MEASURER.lock() else {
         return [0.0, line];
     };
     let (fonts, cache) = &mut *guard;
-    if let Some(size) = cache.get(text, shape) {
+    if let Some(size) = cache.get(text, font.family, shape) {
         return size;
     }
     let mut label = Label::new(
@@ -276,7 +351,9 @@ pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32
         [0.0, 0.0, width.unwrap_or(1e6), 1e6],
         font_size,
         [0; 4],
-    );
+    )
+    .with_family(font.family);
+    label.weight = font.weight;
     if width.is_some() {
         label.overflow = Overflow::Wrap;
     }
@@ -285,7 +362,7 @@ pub fn measure(text: &str, font_size: f32, overflow: Overflow, width: Option<f32
         .layout_runs()
         .fold((0.0_f32, 0_u32), |(w, n), run| (w.max(run.line_w), n + 1));
     let size = [widest.ceil(), line * lines.max(1) as f32];
-    cache.insert(text, shape, size);
+    cache.insert(text, font.family, shape, size);
     size
 }
 
@@ -964,6 +1041,35 @@ impl TextSystem {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn config_fonts_must_be_fonts() {
+        let root = std::env::temp_dir().join(format!("hearth-fonts-{}", std::process::id()));
+        assert!(load_config_fonts(&root).is_err(), "missing directory");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("bad.ttf"), "not a font").expect("file");
+        let result = load_config_fonts(&root);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert!(
+            result
+                .expect_err("bad font")
+                .to_string()
+                .contains("is not a font")
+        );
+    }
+
+    #[test]
+    fn measuring_distinguishes_weights() {
+        let width = |weight| {
+            let font = Font {
+                weight,
+                ..Font::default()
+            };
+            measure("Workspace", 20.0, font, Overflow::Clip, None)[0]
+        };
+        assert!(width(700) > width(400));
+        assert_eq!(width(400), width(400));
+    }
 
     #[test]
     fn ellipsis_preserves_fitting_text_and_bounds_long_text() {

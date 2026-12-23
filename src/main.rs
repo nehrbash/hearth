@@ -25,8 +25,12 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let mut crops = None::<Value>;
     let mut token = None::<String>;
     let mut scrolls = Vec::<(String, f32)>::new();
+    let mut config = None::<PathBuf>;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--config" => {
+                config = Some(args.next().context("--config requires a directory")?.into())
+            }
             "--socket" => socket = Some(args.next().context("--socket requires a path")?.into()),
             "--output" => output = Some(args.next().context("--output requires a name")?),
             "--png" => png = Some(args.next().context("--png requires an absolute path")?),
@@ -65,9 +69,26 @@ fn stage_command(args: Vec<String>) -> Result<()> {
         let list = value.get("nodes").unwrap_or(&value);
         let list = list.as_array().context("Nodes must be a JSON array")?;
         let out = std::path::absolute(out)?;
-        println!("{}", snapshot_scrolled(list, size, scale, &scrolls, &out)?);
+        let assets = match config {
+            Some(root) => {
+                let config = Config::resolve(Some(&root))?;
+                if let Some(fonts) = config.fonts_dir() {
+                    hearth::text::load_config_fonts(&fonts)?;
+                }
+                config
+                    .assets_dir()
+                    .map(|root| hearth::resources::AssetRoots::open(&[root]).map(Arc::new))
+                    .transpose()?
+            }
+            None => None,
+        };
+        println!(
+            "{}",
+            snapshot_scrolled(list, size, scale, &scrolls, assets, &out)?
+        );
         return Ok(());
     }
+    anyhow::ensure!(config.is_none(), "--config requires snapshot");
     anyhow::ensure!(scrolls.is_empty(), "--scroll requires snapshot");
     anyhow::ensure!(positional.is_empty(), "{STAGE_USAGE}");
     let mut message = json!({"command": action});
@@ -97,7 +118,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]...";
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]... [--config DIR]";
 
 /// Removes `--config DIR` from `args`.
 fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
@@ -352,7 +373,10 @@ fn main() -> Result<()> {
     }
     options.layer = LayerOptions::from_args(&all_args)?;
     if config_root.is_some() || options.layer.is_some() {
-        Config::resolve(config_root.as_deref())?;
+        let config = Config::resolve(config_root.as_deref())?;
+        if let Some(fonts) = config.fonts_dir() {
+            hearth::text::load_config_fonts(&fonts)?;
+        }
     }
     for (flag, root) in [
         ("--asset-root", &asset_root),

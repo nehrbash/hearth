@@ -352,7 +352,7 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
     client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order","image_source"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(11));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(13));
     assert!(reply["capabilities"].as_array().is_some_and(|c| {
         ["path", "layout", "flow_order", "image_source"]
             .iter()

@@ -10,7 +10,7 @@ use taffy::{
     LengthPercentage, LengthPercentageAuto, NodeId, Point, Position, Rect, Size, TaffyTree,
 };
 
-use crate::text::{Overflow, measure};
+use crate::text::{Font, Overflow, measure};
 
 const LIMIT: f32 = 1_000_000.0;
 
@@ -257,6 +257,7 @@ impl Style {
 pub struct Text<'a> {
     pub text: &'a str,
     pub font_size: f32,
+    pub font: Font<'a>,
     pub overflow: Overflow,
 }
 
@@ -377,7 +378,8 @@ pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
                             AvailableSpace::MaxContent => None,
                         };
                         let width = known.width.or(room);
-                        let [mut w, h] = measure(text.text, text.font_size, text.overflow, width);
+                        let [mut w, h] =
+                            measure(text.text, text.font_size, text.font, text.overflow, width);
                         // An ellipsis line fits any width, so it never forces its
                         // ancestors wider than the space they were offered.
                         if text.overflow == Overflow::Ellipsis {
@@ -653,6 +655,7 @@ mod tests {
         let short = Text {
             text: "Hi",
             font_size: 16.0,
+            font: Font::default(),
             overflow: Overflow::Clip,
         };
         let long = Text {
@@ -685,6 +688,7 @@ mod tests {
         let text = Text {
             text: "several words that cannot fit on one narrow line",
             font_size: 16.0,
+            font: Font::default(),
             overflow: Overflow::Wrap,
         };
         let items = [
@@ -718,6 +722,7 @@ mod tests {
                 text: Some(Text {
                     text: "a-very-long-hostname-that-overflows",
                     font_size: 16.0,
+                    font: Font::default(),
                     overflow: Overflow::Ellipsis,
                 }),
                 ..item(Some(0), Some(&leaf))
@@ -826,6 +831,7 @@ mod tests {
                         text: Some(Text {
                             text: name,
                             font_size: 16.0,
+                            font: Font::default(),
                             overflow,
                         }),
                         ..item(Some(parent), Some(grow))

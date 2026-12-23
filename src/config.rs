@@ -115,6 +115,11 @@ impl Config {
         self.dir("shaders")
     }
 
+    /// Fonts text nodes may name in `font_family`.
+    pub fn fonts_dir(&self) -> Option<PathBuf> {
+        self.dir("fonts")
+    }
+
     pub fn config_script(&self) -> Option<PathBuf> {
         self.file("config.scm")
     }

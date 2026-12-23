@@ -81,6 +81,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `offset` | Translation `[x,y]`, default `[0,0]` |
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
+| `font_family`, `font_weight` | Text font, defaults `DejaVu Sans` and 400. A family is a bundled one or one in the config root's `fonts/` directory; an unknown family falls back to a bundled one. Producers using either list `font` in `required_capabilities` |
 | `overflow` | Text past `bounds`: `clip` (default), `wrap` at word or glyph boundaries, or `ellipsis` on one line at the shaped pixel width |
 | `input` | `true`, `false`, `"auto"`, `"block"` or `"none"`, default `false`. `true` enables hit testing; `false` and `"auto"` do not, though a scrolling group still takes the wheel. `"block"` takes pointer events from what is beneath without reporting them. `"none"` passes all pointer input through, even a scrolling group's wheel. `"block"` is rejected on path nodes. Producers using `"block"` or `"none"` list `input_region` in `required_capabilities` |
 | `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
@@ -198,7 +199,9 @@ Only the owning producer receives node-key events:
 ```
 
 Events are `hover_enter`, `hover_leave`, `press`, `release`, `activate`, and
-`cancel`. Coordinates are surface coordinates. Input must match the channel's
+`cancel`. A `--layer` surface also sends `context` when the secondary button is
+released over an input node (capability `context`). Coordinates are surface
+coordinates. Input must match the channel's
 current epoch and sequence; stale or disconnected input is rejected. Disconnect
 revokes routing and publishes `connected:false` while retaining the last state.
 Reconnection does not replay queued input.

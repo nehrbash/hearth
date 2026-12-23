@@ -1100,6 +1100,36 @@ impl App {
         Ok(())
     }
 
+    /// Relays a secondary click to the input node under the pointer.
+    fn interactive_context(&mut self, position: (f64, f64)) {
+        if !self.appearance.takes_input() {
+            return;
+        }
+        let (Some(scene), Some(listener), Some(state)) = (
+            &self.interactive,
+            &self.channel_listener,
+            &self.channel_state,
+        ) else {
+            return;
+        };
+        let Some(key) = scene.input_at(position.0 as f32, position.1 as f32) else {
+            return;
+        };
+        if state.connected
+            && !listener.send_input(
+                &state.channel,
+                state.epoch,
+                state.seq,
+                &key,
+                "context",
+                position.0,
+                position.1,
+            )
+        {
+            eprintln!("input delivery unavailable for {key}");
+        }
+    }
+
     /// Moves a scroll container under the pointer, else relays the wheel to the input node
     /// there, like the stage overlay does.
     fn interactive_scroll(
@@ -1869,6 +1899,10 @@ impl PointerHandler for App {
                     ) {
                         eprintln!("interactive scroll failed: {error}");
                     }
+                    continue;
+                }
+                if matches!(event.kind, PointerEventKind::Release { button: 0x111, .. }) {
+                    self.interactive_context(event.position);
                     continue;
                 }
                 let kind = match event.kind {

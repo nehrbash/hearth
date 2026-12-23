@@ -323,7 +323,12 @@ pub fn bar_spec(args: impl IntoIterator<Item = String>) -> Result<RunSpec> {
     if let Some(config) = config {
         forwarded.extend(["--config".into(), config]);
     }
-    forwarded.extend(["--".into(), monitor]);
+    forwarded.extend([
+        "--".into(),
+        monitor,
+        thickness.to_string(),
+        edge.as_str().into(),
+    ]);
     let mut spec = RunSpec::parse(forwarded)?;
     spec.script = spec
         .config
@@ -348,6 +353,23 @@ mod tests {
         args.iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn bar_controller_learns_its_output_thickness_and_edge() {
+        let root = std::env::temp_dir().join(format!("hearth-bar-spec-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scheme")).expect("root");
+        std::fs::write(root.join("scheme").join(BAR_SCRIPT), "").expect("script");
+        std::fs::write(root.join("config.scm"), "").expect("config");
+        let config = root.to_string_lossy().into_owned();
+        let args = ["--monitor", "DP-1", "--edge", "right", "--thickness", "48"];
+        let spec = bar_spec(
+            args.into_iter()
+                .map(str::to_owned)
+                .chain(["--config".into(), config]),
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(spec.expect("spec").args, ["DP-1", "48", "right"]);
     }
 
     #[test]

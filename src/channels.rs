@@ -41,6 +41,8 @@ const CAPABILITIES: &[&str] = &[
     "flow_order",
     "image_source",
     "input_region",
+    "font",
+    "context",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is
 /// refused at hello rather than on every asset node.
@@ -260,6 +262,7 @@ impl ChannelListener {
                     | "press"
                     | "release"
                     | "activate"
+                    | "context"
                     | "cancel"
                     | "drag"
             )

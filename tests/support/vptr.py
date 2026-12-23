@@ -1,6 +1,6 @@
 """Click at a point of the compositor's layout through zwlr_virtual_pointer_v1.
 
-Usage: vptr.py X Y WIDTH HEIGHT   (WIDTH and HEIGHT are the layout extent)
+Usage: vptr.py X Y WIDTH HEIGHT [right]   (WIDTH and HEIGHT are the layout extent)
 """
 
 import os
@@ -9,6 +9,7 @@ import struct
 import sys
 
 x, y, width, height = (int(value) for value in sys.argv[1:5])
+button = 0x111 if sys.argv[5:] == ["right"] else 0x110
 path = os.environ["WAYLAND_DISPLAY"]
 if not path.startswith("/"):
     path = os.path.join(os.environ["XDG_RUNTIME_DIR"], path)
@@ -88,6 +89,6 @@ send(6, 1, struct.pack("<IIIII", 0, x, y, width, height))
 send(6, 4)
 roundtrip(7)
 for time_ms, state in ((1, 1), (2, 0)):
-    send(6, 2, struct.pack("<III", time_ms, 0x110, state))
+    send(6, 2, struct.pack("<III", time_ms, button, state))
     send(6, 4)
 roundtrip(8)
