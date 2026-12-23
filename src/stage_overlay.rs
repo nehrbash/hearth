@@ -418,6 +418,7 @@ struct Request {
 #[derive(Default)]
 struct Queue {
     requests: VecDeque<Request>,
+    closed: bool,
 }
 
 /// Private newline-delimited JSON control socket; one request and one reply per connection.
@@ -493,6 +494,11 @@ impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = (&self.wake).write(&[1]);
+        // Dropping the unanswered requests releases the clients the worker waits for.
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.closed = true;
+            queue.requests.clear();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -574,18 +580,25 @@ fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
         );
         let command = Command::parse(&serde_json::from_slice(&line)?)?;
         let (sender, receiver) = mpsc::sync_channel(1);
-        queue
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Control queue poisoned"))?
-            .requests
-            .push_back(Request {
+        {
+            let mut queue = queue
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Control queue poisoned"))?;
+            ensure!(!queue.closed, "Overlay is closing");
+            queue.requests.push_back(Request {
                 command,
                 reply: sender,
             });
+        }
         let _ = notify.try_clone().and_then(|mut n| n.write(&[1]));
         receiver
             .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|_| anyhow::anyhow!("Overlay did not answer within 10 seconds"))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    anyhow::anyhow!("Overlay did not answer within 10 seconds")
+                }
+                mpsc::RecvTimeoutError::Disconnected => anyhow::anyhow!("Overlay is closing"),
+            })
     })();
     let mut reply = reply
         .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}))
@@ -3132,6 +3145,23 @@ mod tests {
             assert_eq!(reply["visible"], false);
             let bad = request(&path, &json!({"command":"explode"}))?;
             assert_eq!(bad["ok"], false);
+
+            let client_path = path.clone();
+            let client = thread::spawn(move || request(&client_path, &json!({"command":"status"})));
+            while server.queue.lock().is_ok_and(|q| q.requests.is_empty()) {
+                assert!(Instant::now() < deadline, "the request never arrived");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let closing = Instant::now();
+            drop(server);
+            assert!(
+                closing.elapsed() < Duration::from_secs(2),
+                "an unanswered request must not hold up the exit"
+            );
+            let reply = client
+                .join()
+                .map_err(|_| anyhow::anyhow!("client panicked"))??;
+            assert_eq!(reply["ok"], false);
         }
         assert!(!path.exists(), "dropping the server removes its socket");
         fs::remove_dir_all(&directory)?;
