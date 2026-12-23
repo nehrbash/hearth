@@ -28,6 +28,26 @@ is as tall as its content up to the output height. Build such panels with the
 combinators in `scheme/controls.scm`; `scheme/tailscale-ui.scm` is the reference.
 The other panels still draw a 720×760 scene.
 
+A panel whose `panels.json` `surface` is `overlay` owns the whole output: its
+nodes reach the renderer unmodified, with no fitting, centring, dismiss
+backdrop or frame.
+
+## Host hooks
+
+Panel modules registered with `define-panel` may export these optional hooks, in
+addition to those listed in `scheme/hearth/panel.scm`. `SEND!` takes a worker
+name and a request.
+
+| Hook | Called |
+|---|---|
+| `panel-start! MODEL SEND!` | Once, after the workers start and before the first scene |
+| `panel-viewport! MODEL WIDTH HEIGHT` | For every valid viewport message |
+| `panel-input-stale? MODEL MESSAGE` | For an input of the current epoch whose positive `seq` is not ahead of the latest scene but that scene is not the one both sent and applied |
+
+A stale input is dropped unless `panel-input-stale?` returns true, in which case
+it is handled like a current one. A panel that accepts typing uses it to keep
+keys pressed while a scene is in flight.
+
 `tests/nested-hyprland.sh tests/popout-panel.sh target/release` opens the
 capture popout in a private nested session and checks it is an overlay layer
 that Escape closes.

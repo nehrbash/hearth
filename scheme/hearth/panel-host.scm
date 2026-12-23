@@ -425,7 +425,9 @@
       ((hook 'panel-message! noop) model worker-name message send!))
     (define (nodes) ((hook 'panel-nodes) model))
     (define (data) ((hook 'panel-data (lambda (model) '())) model))
-    (define (rendered-nodes) (fit-panel-nodes (nodes) width height anchor align nominal))
+    (define overlay? (equal? (panel-manifest-surface name) "overlay"))
+    (define (rendered-nodes)
+      (if overlay? (nodes) (fit-panel-nodes (nodes) width height anchor align nominal)))
     (define (remember-buttons! scene)
       (set! button-keys
         (filter-map (lambda (node)
@@ -449,6 +451,7 @@
     (dynamic-wind
       (lambda () #t)
       (lambda ()
+        (safe-callback (lambda () ((hook 'panel-start! noop) model send!)))
         (let loop ()
           (when (stopped?) (throw 'quit 0))
           (for-each
@@ -495,13 +498,18 @@
                       ((equal? (field message "type") "viewport")
                        (let ((w (field message "width")) (h (field message "height")))
                          (when (and (number? w) (number? h) (> w 0) (> h 0))
-                           (set! width w) (set! height h)))
+                           (set! width w) (set! height h)
+                           (safe-callback (lambda () ((hook 'panel-viewport! noop) model w h)))))
                        (set! dirty? #t))
                       ((and (equal? (field message "type") "input")
                             (equal? (field message "channel") channel)
                             (equal? (field message "epoch") (ui-epoch connection))
-                            (equal? (field message "seq") (ui-applied-seq connection))
-                            (equal? (field message "seq") (ui-seq connection)))
+                            (let ((seq (field message "seq")))
+                              (or (and (equal? seq (ui-applied-seq connection))
+                                       (equal? seq (ui-seq connection)))
+                                  (and (exact-integer? seq) (positive? seq) (<= seq (ui-seq connection))
+                                       (safe-callback
+                                         (lambda () ((hook 'panel-input-stale? noop) model message)))))))
                        (when (safe-callback
                               (lambda ()
                                 (cond

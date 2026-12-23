@@ -15,7 +15,9 @@
 ;;   panel-data MODEL, panel-tick! MODEL NOW-MS, panel-closed? MODEL,
 ;;   panel-message! MODEL WORKER MESSAGE SEND!, panel-activate! MODEL KEY SEND!,
 ;;   panel-input! MODEL MESSAGE CHANNEL EPOCH APPLIED SEQ SEND!,
-;;   panel-worker-specs MODEL                       (all optional)
+;;   panel-worker-specs MODEL, panel-start! MODEL SEND!,
+;;   panel-viewport! MODEL WIDTH HEIGHT,
+;;   panel-input-stale? MODEL MESSAGE               (all optional)
 
 (define-record-type <panel>
   (make-panel-record name module workers)
