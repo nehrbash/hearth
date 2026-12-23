@@ -121,6 +121,16 @@
   (check (equal? '("b" "c" "z" "y") (keys-of (ui-nodes fresh))) "upsert keeps order, appends new keys, remove drops")
   (check (equal? "two" (ui-field (car (vector->list (ui-nodes fresh))) "text")) "upsert replaces the node"))
 
+;; Array order is paint order: a node that appears in the middle lands there.
+(let* ((old (nodes '("sky" . "s") '("pill" . "p") '("text" . "t")))
+       (new (nodes '("sky" . "s2") '("graph" . "g") '("pill" . "p") '("text" . "t")))
+       (diff (ui-diff old new)))
+  (check (equal? new ((@@ (ui) merge-nodes) old (car diff) (cdr diff))) "an inserted node keeps its place")
+  (check (equal? '#("pill" "text") (cdr diff)) "only the nodes after it are sent again")
+  (let ((back (ui-diff new old)))
+    (check (equal? old ((@@ (ui) merge-nodes) new (car back) (cdr back))) "and leaves it")
+    (check (= 1 (vector-length (car back))) "removal sends nothing again")))
+
 ;; Scaling: a large no-op sync is cheap.
 (let* ((big (list->vector (map (lambda (i) (node (format #f "k~a" i) "x")) (iota 2000))))
        (fresh (make-ui-client path "sync" big '())))

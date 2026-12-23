@@ -1,4 +1,10 @@
-use hearth::capture::{CaptureAgent, CapturePaths, CommandOutput, CommandRunner};
+use hearth::{
+    capture::{
+        CaptureAgent, CapturePaths, CommandOutput, CommandRunner, Params, PauseState, pixel_rect,
+        recorder_state,
+    },
+    recording::Recording,
+};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -106,6 +112,275 @@ impl CommandRunner for FakeCommands {
         self.calls.lock().expect("calls").clipboard = bytes;
         Ok(Self::output(0, Vec::new()))
     }
+
+    fn spawn(&mut self, program: &OsStr, args: &[OsString]) -> anyhow::Result<()> {
+        self.record(program, args);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_frozen_frame_is_cropped_at_physical_resolution_and_annotated() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let frames = directory.0.join("frames");
+    fs::create_dir(&frames).expect("frames");
+    let mut agent =
+        agent(&directory, calls.clone(), b"", b"", false).with_frames(Some(frames.clone()));
+    let params = Params {
+        output: Some("DP-1".into()),
+        ..Params::default()
+    };
+    let frozen = agent
+        .execute_with("freeze", &params, -1)
+        .expect("freeze")
+        .expect("result");
+    let frame = frozen.frame.expect("frame");
+    assert_eq!((frame.width, frame.height, frame.tiles.len()), (4, 3, 1));
+    let file = frame.tiles[0]
+        .asset
+        .strip_prefix("hearth-frames:")
+        .expect("asset root");
+    assert!(frames.join(file).is_file());
+
+    // The output is shown at half its pixel size.
+    let params = Params {
+        region: Some([0.0, 0.0, 1.0, 1.0]),
+        logical: Some([2.0, 1.5]),
+        ..Params::default()
+    };
+    let result = agent
+        .execute_with("capture_frame", &params, -1)
+        .expect("crop")
+        .expect("result");
+    let item = result.item.expect("history item");
+    let header = fs::read(&item.path).expect("crop file");
+    assert_eq!(&header[16..24], [0, 0, 0, 2, 0, 0, 0, 2]);
+    let calls = calls.lock().expect("calls");
+    let programs: Vec<_> = calls
+        .args
+        .iter()
+        .map(|(program, _)| program.as_str())
+        .collect();
+    assert_eq!(programs, ["grim", "wl-copy", "satty"]);
+}
+
+#[test]
+fn clipboard_only_captures_notify_instead_of_opening_the_editor() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let mut agent = agent(&directory, calls.clone(), b"", b"", false);
+    let params = Params {
+        geometry: Some("0,0 4x3".into()),
+        clipboard_only: true,
+        ..Params::default()
+    };
+    agent
+        .execute_with("capture_geometry", &params, -1)
+        .expect("capture")
+        .expect("result");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.args.last().expect("call").0, "notify-send");
+    assert!(calls.args.iter().all(|(program, _)| program != "satty"));
+}
+
+#[test]
+fn thumbnails_are_made_one_at_a_time_and_ids_survive_a_refresh() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let frames = directory.0.join("frames");
+    fs::create_dir(&frames).expect("frames");
+    let mut agent = agent(&directory, calls, b"", b"", false).with_frames(Some(frames));
+    for _ in 0..2 {
+        agent.execute("capture_full", None, -1).expect("capture");
+    }
+    let before = agent.snapshot().expect("snapshot");
+    assert!(before.items.iter().all(|item| item.thumb.is_none()));
+    assert!(agent.thumbnail_step());
+    let after = agent.snapshot().expect("snapshot");
+    assert_eq!(after.items.iter().filter(|i| i.thumb.is_some()).count(), 1);
+    assert_eq!(before.items[0].id, after.items[0].id);
+    assert!(agent.thumbnail_step());
+    assert!(!agent.thumbnail_step());
+}
+
+#[test]
+fn a_large_noisy_frame_is_tiled_within_the_asset_limits() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let frames = directory.0.join("frames");
+    fs::create_dir(&frames).expect("frames");
+    let (width, height) = (3840u32, 2160u32);
+    let mut seed = 0x9e37_79b9u32;
+    let pixels: Vec<u8> = (0..width * height * 4)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut noise = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut noise, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&pixels).expect("pixels");
+    }
+    let mut agent = CaptureAgent::new(
+        CapturePaths::new(directory.0.join("cache"), directory.0.join("saved")),
+        FakeCommands {
+            calls,
+            region: Vec::new(),
+            point: Vec::new(),
+            pixel_png: Vec::new(),
+            image_png: noise,
+            cancel_select: false,
+        },
+    )
+    .with_frames(Some(frames.clone()));
+    let params = Params {
+        output: Some("DP-1".into()),
+        ..Params::default()
+    };
+    let frame = agent
+        .execute_with("freeze", &params, -1)
+        .expect("freeze")
+        .expect("result")
+        .frame
+        .expect("frame");
+    for tile in &frame.tiles {
+        assert!(tile.width <= 2048 && tile.height <= 2048);
+        let file = tile.asset.strip_prefix("hearth-frames:").expect("root");
+        let bytes = fs::metadata(frames.join(file)).expect("tile").len();
+        assert!(bytes <= hearth::image_data::MAX_ASSET_FILE_BYTES, "{bytes}");
+    }
+}
+
+#[test]
+fn previews_of_a_deleted_screenshot_are_removed() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let frames = directory.0.join("frames");
+    fs::create_dir(&frames).expect("frames");
+    let mut agent = agent(&directory, calls, b"", b"", false).with_frames(Some(frames.clone()));
+    for _ in 0..2 {
+        agent.execute("capture_full", None, -1).expect("capture");
+    }
+    while agent.thumbnail_step() {}
+    let items = agent.snapshot().expect("snapshot").items;
+    let count = || fs::read_dir(&frames).expect("frames").count();
+    agent
+        .execute("preview", Some(&items[0].id), -1)
+        .expect("preview");
+    assert_eq!(count(), 3);
+    agent
+        .execute("delete", Some(&items[0].id), -1)
+        .expect("delete");
+    assert_eq!(count(), 1, "its thumbnail and view go with it");
+    fs::remove_file(&items[1].path).expect("removed outside");
+    agent.snapshot().expect("snapshot");
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn a_stopped_command_takes_its_process_group_with_it() {
+    use std::{io::Write, os::fd::AsRawFd, os::unix::net::UnixStream, process::Command};
+    let (read, mut write) = UnixStream::pair().expect("pipe");
+    write.write_all(b"x").expect("stop");
+    let directory = TempDir::new();
+    let marker = directory.0.join("survived");
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "(sleep 1; touch \"$0\") & sleep 5"])
+        .arg(&marker);
+    let started = std::time::Instant::now();
+    let out = hearth::capture::run_cancellable(
+        &mut command,
+        read.as_raw_fd(),
+        Duration::from_secs(10),
+        Duration::ZERO,
+    )
+    .expect("run");
+    assert!(out.is_none());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!marker.exists(), "the helper was killed too");
+}
+
+#[test]
+fn recordings_list_newest_first_and_only_listed_ones_can_be_deleted() {
+    let directory = TempDir::new();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let videos = directory.0.join("Recordings");
+    fs::create_dir(&videos).expect("videos");
+    for name in [
+        "recording_20260101_10-00-00.mp4",
+        "recording-20260301-090000.mp4",
+        "holiday.mp4",
+    ] {
+        fs::write(videos.join(name), b"video").expect("video");
+    }
+    let mut agent =
+        agent(&directory, calls.clone(), b"", b"", false).with_recordings(Some(videos.clone()));
+    let listed = agent.snapshot().expect("snapshot").recordings;
+    let names: Vec<_> = listed.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "recording-20260301-090000.mp4",
+            "recording_20260101_10-00-00.mp4"
+        ]
+    );
+    assert_eq!(listed[0].stamp.as_deref(), Some("20260301090000"));
+    agent
+        .execute("play_recording", Some(&listed[0].id), -1)
+        .expect("play");
+    assert_eq!(calls.lock().expect("calls").args[0].0, "xdg-open");
+    assert!(agent.execute("delete_recording", Some("r0-0"), -1).is_err());
+    agent
+        .execute("delete_recording", Some(&listed[0].id), -1)
+        .expect("delete");
+    assert!(!videos.join(names[0]).exists());
+    assert!(videos.join("holiday.mp4").exists());
+}
+
+#[test]
+fn elapsed_time_stops_while_paused() {
+    let paused = PauseState::default().toggled(5_000);
+    assert_eq!(paused.elapsed_ms(1_000, 60_000), 4_000);
+    let resumed = paused.toggled(9_000);
+    assert_eq!(resumed.elapsed_ms(1_000, 10_000), 5_000);
+    let recording = Recording {
+        pid: 1,
+        path: "/v/r.mp4".into(),
+        target: "DP-1".into(),
+        started_at_ms: 1_000,
+    };
+    let state = recorder_state(Some(&recording), paused, 8_000);
+    assert_eq!((state.state, state.elapsed_ms), ("paused", 4_000));
+    assert_eq!(recorder_state(None, paused, 8_000).state, "idle");
+}
+
+#[test]
+fn frame_regions_scale_and_clamp_to_the_frame() {
+    assert_eq!(
+        pixel_rect([100.0, 50.0, 200.0, 100.0], [1920.0, 1080.0], (3840, 2160)),
+        Some((200, 100, 400, 200))
+    );
+    assert_eq!(
+        pixel_rect([-10.0, 0.0, 30.0, 2000.0], [1920.0, 1080.0], (1920, 1080)),
+        Some((0, 0, 20, 1080))
+    );
+    assert_eq!(
+        pixel_rect([0.0, 0.0, 0.0, 5.0], [10.0, 10.0], (10, 10)),
+        None
+    );
+    assert_eq!(
+        pixel_rect([0.0, 0.0, 5.0, 5.0], [0.0, 10.0], (10, 10)),
+        None
+    );
 }
 
 struct TempDir(PathBuf);

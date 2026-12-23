@@ -33,6 +33,9 @@ pub struct Renderer {
     pub(crate) images: crate::effects::ImageCache,
     image_renderer: Option<crate::effects::ImageRenderer>,
     pub(crate) moon_art: std::sync::Arc<std::sync::OnceLock<crate::effects::Layer>>,
+    graph: Option<crate::graph_render::GraphRenderer>,
+    shapes: Option<crate::shape_render::ShapeRenderer>,
+    programs: Option<crate::shader_node::ShaderNodeRenderer>,
 }
 
 impl Renderer {
@@ -79,7 +82,16 @@ impl Renderer {
             images: Default::default(),
             image_renderer: None,
             moon_art: Default::default(),
+            graph: None,
+            shapes: None,
+            programs: None,
         }
+    }
+
+    /// Drops cached textures no scene node names.
+    pub(crate) fn retain_images(&self, scene: &Scene) {
+        let ids = scene.image_ids();
+        self.images.borrow_mut().retain(|id, _| ids.contains(id));
     }
 
     pub fn draw(
@@ -89,15 +101,24 @@ impl Renderer {
         scene: &Scene,
         size: [u32; 2],
     ) -> Result<()> {
-        let ids = scene.image_ids();
-        self.images.borrow_mut().retain(|id, _| ids.contains(id));
+        self.retain_images(scene);
         self.draw_with_clear(gpu, view, scene, size, BACKGROUND)
     }
 
     pub(crate) fn prepare(&mut self, gpu: &Gpu, scene: &Scene, size: [u32; 2]) -> Result<()> {
         let mut index = 0;
         for operation in scene.paint_ops(Bounds::new(0.0, 0.0, size[0] as f32, size[1] as f32)) {
-            if let PaintOp::Image { image, .. } = &operation {
+            let textures: Vec<&crate::scene::ImageAsset> = match &operation {
+                PaintOp::Image { image, .. } => vec![image],
+                PaintOp::Graph { frame, .. } => frame
+                    .glow
+                    .iter()
+                    .chain(frame.hires.iter().flatten())
+                    .collect(),
+                PaintOp::Program { frame, .. } => frame.images.iter().collect(),
+                _ => Vec::new(),
+            };
+            for image in textures {
                 if self.image_renderer.is_none() {
                     self.image_renderer =
                         Some(crate::effects::ImageRenderer::new(gpu, self.format)?);
@@ -177,13 +198,58 @@ impl Renderer {
                 remaining = &remaining[1..];
                 continue;
             }
+            if let PaintOp::Graph { clip, frame } = first {
+                let format = self.format;
+                self.graph
+                    .get_or_insert_with(|| crate::graph_render::GraphRenderer::new(gpu, format))
+                    .draw(gpu, view, size, *clip, frame, &self.images)?;
+                remaining = &remaining[1..];
+                continue;
+            }
+            if let PaintOp::Program { clip, frame } = first {
+                let format = self.format;
+                self.programs
+                    .get_or_insert_with(|| crate::shader_node::ShaderNodeRenderer::new(gpu, format))
+                    .draw(gpu, view, size, *clip, frame, &self.images);
+                remaining = &remaining[1..];
+                continue;
+            }
+            if let PaintOp::Shapes { clip, .. } = first {
+                // Neighbours under one clip share a pass.
+                let mut shapes = Vec::new();
+                let mut taken = 0;
+                for op in remaining {
+                    match op {
+                        PaintOp::Shapes {
+                            shapes: next,
+                            offset,
+                            clip: other,
+                        } if other == clip => {
+                            shapes.extend(next.iter().map(|shape| shape.placed(*offset, 1.0)));
+                            taken += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let format = self.format;
+                self.shapes
+                    .get_or_insert_with(|| crate::shape_render::ShapeRenderer::new(gpu, format))
+                    .draw(gpu, view, size, *clip, &shapes);
+                remaining = &remaining[taken..];
+                continue;
+            }
             let text_run = matches!(first, PaintOp::Text(_));
             let count = remaining
                 .iter()
                 .take_while(|op| {
                     !matches!(
                         op,
-                        PaintOp::Surface { .. } | PaintOp::Image { .. } | PaintOp::Path { .. }
+                        PaintOp::Surface { .. }
+                            | PaintOp::Image { .. }
+                            | PaintOp::Path { .. }
+                            | PaintOp::Graph { .. }
+                            | PaintOp::Program { .. }
+                            | PaintOp::Shapes { .. }
                     ) && matches!(op, PaintOp::Text(_)) == text_run
                 })
                 .count();

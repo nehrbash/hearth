@@ -12,11 +12,23 @@ gcc -Wall -Wextra -Werror -shared -fPIC "$(dirname "$0")/../fixtures/pam-test.c"
 printf 'auth required %s mode=password\naccount required %s mode=password\n' \
   "$dir/pam_fixture.so" "$dir/pam_fixture.so" >"$dir/hearth-private"
 
-"$lock" --service hearth-private --config-dir "$dir" \
+# A fingerprint policy that succeeds without addressing the user must not unlock.
+printf 'auth required %s mode=permit\naccount required %s mode=permit\n' \
+  "$dir/pam_fixture.so" "$dir/pam_fixture.so" >"$dir/hearth-silent"
+mkdir "$dir/root"
+: >"$dir/root/config.scm"
+cat >"$dir/root/lock.json" <<'JSON'
+{"left":["weather","media"],"right":["resources","notifications","fetch"],
+ "session":[{"label":"Nothing","command":["true"]}],
+ "avatar":{"path":"/nonexistent","frame":"absent.png"},
+ "fingerprint":{"service":"hearth-silent"}}
+JSON
+
+"$lock" --service hearth-private --config-dir "$dir" --config "$dir/root" \
   ${HEARTH_LOCK_WALLPAPER:+--wallpaper "$HEARTH_LOCK_WALLPAPER"} 2>"$out/lock.log" &
 pid=$!
-sleep 2
-kill -0 "$pid" || { cat "$out/lock.log"; echo "FAIL: locker exited at start"; exit 1; }
+sleep 6
+kill -0 "$pid" || { cat "$out/lock.log"; echo "FAIL: locker exited at start or a silent policy unlocked it"; exit 1; }
 shot 1-locked
 
 wtype "wrong"

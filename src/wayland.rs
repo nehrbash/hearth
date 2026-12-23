@@ -131,6 +131,15 @@ const OTHER_VALUE_FLAGS: &[&str] = &[
     "--animation-snapshots",
 ];
 
+fn parse_level(value: &str) -> Result<Layer> {
+    match value {
+        "background" => Ok(Layer::Background),
+        "bottom" => Ok(Layer::Bottom),
+        "top" => Ok(Layer::Top),
+        other => anyhow::bail!("--level is background, bottom or top, not {other}"),
+    }
+}
+
 /// An edge-docked layer surface: `--layer --edge E --thickness N [--exclusive]
 /// [--monitor OUT] [--stall-timeout 2s|off]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +148,7 @@ pub struct LayerOptions {
     pub thickness: u32,
     pub exclusive: bool,
     pub monitor: Option<String>,
+    pub level: Layer,
     /// Silence after which the producer is declared stalled; `None` disables the watchdog.
     pub stall_timeout: Option<Duration>,
 }
@@ -151,6 +161,7 @@ impl LayerOptions {
             thickness: width,
             exclusive: true,
             monitor,
+            level: Layer::Top,
             stall_timeout: None,
         }
     }
@@ -163,6 +174,7 @@ impl LayerOptions {
         let mut edge = None;
         let mut thickness = None;
         let mut monitor = None;
+        let mut level = Layer::Top;
         let mut stall_timeout = Some(liveness::DEFAULT_STALL_TIMEOUT);
         let mut stall_given = false;
         let mut args = args.iter();
@@ -187,6 +199,7 @@ impl LayerOptions {
                     thickness = Some(parsed);
                 }
                 "--monitor" => monitor = Some(value("--monitor")?.to_owned()),
+                "--level" => level = parse_level(value("--level")?)?,
                 "--stall-timeout" => {
                     stall_timeout = parse_stall_timeout(value("--stall-timeout")?)?;
                     stall_given = true;
@@ -199,8 +212,12 @@ impl LayerOptions {
         }
         if !layer {
             anyhow::ensure!(
-                edge.is_none() && thickness.is_none() && !exclusive && !stall_given,
-                "--edge, --thickness, --exclusive and --stall-timeout require --layer"
+                edge.is_none()
+                    && thickness.is_none()
+                    && !exclusive
+                    && !stall_given
+                    && level == Layer::Top,
+                "--edge, --thickness, --exclusive, --level and --stall-timeout require --layer"
             );
             return Ok(None);
         }
@@ -209,6 +226,7 @@ impl LayerOptions {
             thickness: thickness.context("--layer requires --thickness")?,
             exclusive,
             monitor,
+            level,
             stall_timeout,
         }))
     }
@@ -531,7 +549,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let layer = shell.create_layer_surface(
         &qh,
         compositor.create_surface(&qh),
-        Layer::Top,
+        geometry.as_ref().map_or(Layer::Top, |layer| layer.level),
         Some("hearth"),
         target.as_ref(),
     );
@@ -581,9 +599,18 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         || (options.width, options.height),
         |geometry| geometry.initial_size((options.width, options.height)),
     );
-    let config = surface
+    let mut config = surface
         .get_default_config(&gpu.adapter, initial_width, initial_height)
         .context("No supported surface configuration")?;
+    let transparent = channel_mode
+        && geometry.as_ref().is_some_and(|layer| !layer.exclusive)
+        && surface
+            .get_capabilities(&gpu.adapter)
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+    if transparent {
+        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    }
     let animation = if options.animate {
         Some(Demo::new()?)
     } else {
@@ -616,6 +643,8 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let mut app = App {
         channel_listener,
         geometry,
+        transparent,
+        scale: 1,
         liveness: layer_mode
             .then(|| options.layer.as_ref().and_then(|layer| layer.stall_timeout))
             .map(|timeout| Liveness::new(timeout, Instant::now())),
@@ -829,6 +858,11 @@ fn next_clock_refresh() -> Instant {
 struct App {
     channel_listener: Option<crate::channels::ChannelListener>,
     geometry: Option<LayerOptions>,
+    /// The layer floats over other content, so it clears to nothing and shows
+    /// no producer status of its own.
+    transparent: bool,
+    /// Integer buffer scale of a channel layer; every other view draws at 1.
+    scale: u32,
     liveness: Option<Liveness>,
     heartbeat: Arc<Heartbeat>,
     appearance: Appearance,
@@ -924,6 +958,10 @@ impl App {
             liveness.snapshot(state.connected, Instant::now());
         }
         self.sync_appearance();
+        let session_changed = self
+            .channel_state
+            .as_ref()
+            .is_none_or(|old| old.epoch != state.epoch || old.connected != state.connected);
         let overlay = self.overlay();
         self.advance_interactive()?;
         if let Some(interactive) = &mut self.interactive {
@@ -938,13 +976,14 @@ impl App {
             apply_with_overlay(interactive, &state.nodes, overlay)?;
         }
         self.panel = None;
-        if state.nodes.is_empty()
+        if !self.transparent
+            && state.nodes.is_empty()
             && let Some(data) = &state.data
         {
             match serde_json::from_value::<Snapshot>(data.clone()) {
                 Ok(snapshot) => {
-                    match panel::build(&snapshot, self.config.width, self.config.height, self.view)
-                    {
+                    let (width, height) = self.logical_size();
+                    match panel::build(&snapshot, width, height, self.view) {
                         Ok(panel) => self.panel = Some(panel),
                         Err(error) => eprintln!("channel panel rejected: {error}"),
                     }
@@ -953,6 +992,9 @@ impl App {
             }
         }
         self.channel_state = Some(state);
+        if session_changed && self.configured {
+            self.send_viewport();
+        }
         self.update_layer_input_region()?;
         if self.configured {
             self.draw(qh);
@@ -980,11 +1022,35 @@ impl App {
     }
 
     fn overlay(&self) -> Vec<serde_json::Value> {
-        liveness::overlay_nodes(
-            self.appearance,
-            self.config.width as f32,
-            self.config.height as f32,
+        if self.transparent {
+            return Vec::new();
+        }
+        let (width, height) = self.logical_size();
+        liveness::overlay_nodes(self.appearance, width as f32, height as f32)
+    }
+
+    fn logical_size(&self) -> (u32, u32) {
+        (
+            self.config.width / self.scale,
+            self.config.height / self.scale,
         )
+    }
+
+    fn send_viewport(&self) {
+        if let (Some(listener), Some(state)) = (&self.channel_listener, &self.channel_state)
+            && state.connected
+            && !listener.send_viewport(state, self.logical_size(), self.scale, true)
+        {
+            eprintln!("viewport delivery unavailable");
+        }
+    }
+
+    /// Sizes the buffer for a LOGICAL surface at the current scale.
+    fn resize_buffer(&mut self, logical: (u32, u32)) {
+        self.config.width = logical.0 * self.scale;
+        self.config.height = logical.1 * self.scale;
+        self.layer.wl_surface().set_buffer_scale(self.scale as i32);
+        self.surface.configure(&self.gpu.device, &self.config);
     }
 
     fn refresh_liveness(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -1189,13 +1255,15 @@ impl App {
         if self.channel_listener.is_some() {
             self.panel = None;
             if let Some(state) = &self.channel_state
+                && !self.transparent
                 && state.nodes.is_empty()
                 && let Some(data) = &state.data
             {
                 match serde_json::from_value::<Snapshot>(data.clone())
                     .map_err(anyhow::Error::from)
                     .and_then(|snapshot| {
-                        panel::build(&snapshot, self.config.width, self.config.height, self.view)
+                        let (width, height) = self.logical_size();
+                        panel::build(&snapshot, width, height, self.view)
                     }) {
                     Ok(panel) => self.panel = Some(panel),
                     Err(error) => eprintln!("channel panel rejected: {error}"),
@@ -1567,13 +1635,20 @@ impl App {
                 [self.config.width, self.config.height],
             )?;
         } else if let (Some(scene), Some(renderer)) = (&mut self.scene, &mut self.renderer) {
-            renderer.draw(
+            renderer.draw_with_clear(
                 &self.gpu,
                 &view,
                 scene,
                 [self.config.width, self.config.height],
+                if self.transparent {
+                    wgpu::Color::TRANSPARENT
+                } else {
+                    crate::render::BACKGROUND
+                },
             )?;
             scene.take_damage();
+        } else if self.transparent {
+            self.gpu.clear(&view, wgpu::Color::TRANSPARENT);
         } else {
             self.gpu.clear(
                 &view,
@@ -1624,10 +1699,28 @@ impl CompositorHandler for App {
     fn scale_factor_changed(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: i32,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        scale: i32,
     ) {
+        let scale = scale.clamp(1, 8) as u32;
+        if self.channel_listener.is_none()
+            || surface != self.layer.wl_surface()
+            || scale == self.scale
+        {
+            return;
+        }
+        let Some(interactive) = &mut self.interactive else {
+            return;
+        };
+        interactive.set_scale(scale);
+        let logical = self.logical_size();
+        self.scale = scale;
+        if self.configured {
+            self.resize_buffer(logical);
+            self.send_viewport();
+            self.draw(qh);
+        }
     }
     fn transform_changed(
         &mut self,
@@ -1697,14 +1790,19 @@ impl LayerShellHandler for App {
         if layer != &self.layer {
             return;
         }
+        let mut logical = self.logical_size();
         if config.new_size.0 > 0 {
-            self.config.width = config.new_size.0;
+            logical.0 = config.new_size.0;
         }
         if config.new_size.1 > 0 {
-            self.config.height = config.new_size.1;
+            logical.1 = config.new_size.1;
         }
-        self.surface.configure(&self.gpu.device, &self.config);
+        let resized = !self.configured || logical != self.logical_size();
+        self.resize_buffer(logical);
         self.configured = true;
+        if resized {
+            self.send_viewport();
+        }
         if self.liveness.is_some() {
             self.sync_appearance();
             let base = self
@@ -2185,7 +2283,9 @@ impl App {
         let layer = self.layer_shell.create_layer_surface(
             qh,
             self.compositor.create_surface(qh),
-            Layer::Top,
+            self.geometry
+                .as_ref()
+                .map_or(Layer::Top, |layer| layer.level),
             Some("hearth"),
             output.as_ref(),
         );
@@ -2428,6 +2528,7 @@ mod tests {
             thickness: 30,
             exclusive: false,
             monitor: None,
+            level: Layer::Top,
             stall_timeout: None,
         };
         assert_eq!(top.initial_size((480, 320)), (480, 30));

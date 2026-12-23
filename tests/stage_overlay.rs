@@ -543,6 +543,12 @@ fn keyboard_events_carry_generation_and_stale_ones_are_refused() -> Result<()> {
     assert_eq!(producer.read()?["status"], "applied");
     latest(&listener, 2)?;
     assert!(listener.send_input_event(&state, "name", "text", (0.0, 0.0), &json!({"text":"late"})));
+    assert_eq!(
+        producer.read()?["text"],
+        "late",
+        "typing outruns its redraw"
+    );
+    assert!(listener.send_input_event(&state, "name", "activate", (0.0, 0.0), &json!({})));
     producer
         .socket
         .set_read_timeout(Some(Duration::from_millis(300)))?;

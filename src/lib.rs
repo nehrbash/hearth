@@ -27,12 +27,20 @@ pub mod scene_data;
 
 pub mod capture;
 pub mod channels;
+pub mod graph;
+mod graph_render;
+pub mod graph_sim;
 pub mod interactive;
 pub mod layout;
+pub mod lock_widgets;
+pub mod polkit;
 pub mod resources;
 pub mod service_stream;
 pub mod services;
+pub mod shader_node;
+pub mod shape_render;
 pub mod tasks;
+pub mod toplevel_capture;
 pub mod upower;
 
 pub mod guix_actions;

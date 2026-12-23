@@ -221,8 +221,11 @@ fn capacity_and_dnd_are_explicit() -> Result<()> {
     for _ in 0..100 {
         notify(&p, 0, "item", vec![], HashMap::new(), 0)?;
     }
-    assert!(notify(&p, 0, "overflow", vec![], HashMap::new(), 0).is_err());
-    assert!(server.snapshot()?.active.iter().all(|n| !n.popup));
+    let oldest = server.snapshot()?.active.last().expect("oldest").id;
+    notify(&p, 0, "overflow", vec![], HashMap::new(), 0)?;
+    let full = server.snapshot()?;
+    assert_eq!(full.active.len(), 100);
+    assert!(full.active.iter().all(|n| !n.popup && n.id != oldest));
     let id = server.snapshot()?.active[0].id;
     assert_eq!(
         notify(&p, id, "replacement at capacity", vec![], HashMap::new(), 0)?,
@@ -307,12 +310,31 @@ fn replacing_timer_cancels_original_expiry_and_raw_images_are_copied() -> Result
 }
 
 #[test]
+fn a_history_entry_can_be_dismissed_once() -> Result<()> {
+    let f = Fixture::new()?;
+    let server = Server::start(f.config())?;
+    let c = f.connection()?;
+    let p = proxy(&c)?;
+    let id = notify(&p, 0, "old", vec![], HashMap::new(), 0)?;
+    p.call::<_, _, ()>("CloseNotification", &(id,))?;
+    let dismiss = |request: u64| -> Result<serde_json::Value> {
+        let s = server.snapshot()?;
+        f.control(serde_json::json!({"request_id":request,"epoch":s.epoch,"revision":s.revision,"command":{"type":"dismiss","id":id}}))
+    };
+    assert_eq!(server.snapshot()?.history.len(), 1);
+    assert_eq!(dismiss(1)?["status"], "ok");
+    assert!(server.snapshot()?.history.is_empty());
+    assert_ne!(dismiss(2)?["status"], "ok");
+    Ok(())
+}
+
+#[test]
 fn popup_timeout_hides_without_closing_persistent_notification() -> Result<()> {
     let f = Fixture::new()?;
     let server = Server::start(f.config())?;
     let c = f.connection()?;
     let p = proxy(&c)?;
-    let id = notify(&p, 0, "never expire", vec![], HashMap::new(), 0)?;
+    let id = notify(&p, 0, "default timeout", vec![], HashMap::new(), -1)?;
     assert!(server.snapshot()?.active[0].popup);
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
     loop {

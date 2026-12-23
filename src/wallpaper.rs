@@ -7,7 +7,54 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
+
+/// The weight at which a crossfade shows only the incoming image.
+pub const FADE_STEPS: u32 = 256;
+pub const DEFAULT_TRANSITION: Duration = Duration::from_millis(300);
+pub const MAX_TRANSITION: Duration = Duration::from_secs(5);
+
+fn bezier(s: f32, first: f32, second: f32) -> f32 {
+    let rest = 1.0 - s;
+    3.0 * rest * rest * s * first + 3.0 * rest * s * s * second + s * s * s
+}
+
+/// The cubic Bézier easing (0.34, 0.88, 0.34, 1) at time `t` in 0..=1.
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0;
+        if bezier(middle, 0.34, 0.34) < t {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    bezier((low + high) / 2.0, 0.88, 1.0)
+}
+
+/// How far a transition lasting `duration` has come after `elapsed`, in
+/// 0..=[`FADE_STEPS`].
+pub fn fade_weight(elapsed: Duration, duration: Duration) -> u32 {
+    if elapsed >= duration {
+        return FADE_STEPS;
+    }
+    let eased = ease(elapsed.as_secs_f32() / duration.as_secs_f32());
+    ((eased * FADE_STEPS as f32).round() as u32).min(FADE_STEPS)
+}
+
+/// Mixes two images of one size into `out`: `from` at weight 0, `to` at
+/// [`FADE_STEPS`].
+pub fn crossfade(out: &mut [u8], from: &[u8], to: &[u8], weight: u32) {
+    let weight = weight.min(FADE_STEPS);
+    let keep = FADE_STEPS - weight;
+    for ((out, from), to) in out.iter_mut().zip(from).zip(to) {
+        *out = ((u32::from(*from) * keep + u32::from(*to) * weight + FADE_STEPS / 2) / FADE_STEPS)
+            as u8;
+    }
+}
 
 /// Shown where no wallpaper is selected or the image cannot be read; the
 /// Nocturne background.
@@ -277,6 +324,37 @@ pub fn thumbnail(image: &Path, cache: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossfades_from_one_image_to_the_other() {
+        let (from, to) = ([0, 100, 255, 255], [200, 100, 0, 255]);
+        let mixed = |weight| {
+            let mut out = [7; 4];
+            crossfade(&mut out, &from, &to, weight);
+            out
+        };
+        assert_eq!(mixed(0), from);
+        assert_eq!(mixed(FADE_STEPS), to);
+        assert_eq!(mixed(FADE_STEPS + 40), to);
+        assert_eq!(mixed(FADE_STEPS / 2), [100, 100, 128, 255]);
+    }
+
+    #[test]
+    fn fades_ease_and_finish() {
+        let duration = Duration::from_millis(200);
+        assert_eq!(fade_weight(Duration::ZERO, duration), 0);
+        assert_eq!(fade_weight(duration, duration), FADE_STEPS);
+        assert_eq!(fade_weight(Duration::ZERO, Duration::ZERO), FADE_STEPS);
+        let weights: Vec<_> = (0..=10)
+            .map(|step| fade_weight(duration * step / 10, duration))
+            .collect();
+        assert!(
+            weights.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{weights:?}"
+        );
+        // The curve decelerates, so it is past half way at half time.
+        assert!(weights[5] > FADE_STEPS * 3 / 4, "{weights:?}");
+    }
 
     #[test]
     fn selections_name_one_absolute_path() {

@@ -498,7 +498,10 @@
                 (let ((scene (rendered-nodes)))
                   (remember-buttons! scene)
                   (set! connection (make-ui-client socket channel scene (data)))
-                  (ui-connect! connection) (set! connected? #t) (set! dirty? #f)))
+                  (ui-connect! connection) (set! connected? #t)
+(safe-callback
+(lambda () ((hook 'panel-capabilities! noop) model (ui-capabilities connection))))
+(set! dirty? #t)))
               (let drain ()
                 (let ((message (ui-receive connection #:timeout 0)))
                   (when message

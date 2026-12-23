@@ -25,6 +25,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, QueueHandle,
@@ -32,8 +33,7 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 
-const USAGE: &str =
-    "hearth-wallpaper [--config DIR] [--fallback-selection FILE] [run] | set IMAGE | get | serve";
+const USAGE: &str = "hearth-wallpaper [--config DIR] [--fallback-selection FILE] [--transition MS] [run] | set IMAGE | get | serve";
 
 static FALLBACK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -41,9 +41,9 @@ fn current(file: &Path) -> Option<PathBuf> {
     wallpaper::current_selection(file, FALLBACK.get().and_then(|path| path.as_deref()))
 }
 
-/// Removes the config flags from `arguments`, records the fallback selection and
-/// returns the configured overlays.
-fn configure(arguments: &mut Vec<String>) -> Result<Vec<Result<Overlay>>> {
+/// Removes the flags from `arguments`, records the fallback selection and
+/// returns the configured overlays and the crossfade duration.
+fn configure(arguments: &mut Vec<String>) -> Result<(Vec<Result<Overlay>>, Duration)> {
     let mut take = |flag: &str| -> Result<Option<PathBuf>> {
         let Some(at) = arguments.iter().position(|argument| argument == flag) else {
             return Ok(None);
@@ -55,11 +55,22 @@ fn configure(arguments: &mut Vec<String>) -> Result<Vec<Result<Overlay>>> {
     };
     let config = take("--config")?;
     let fallback = take("--fallback-selection")?;
+    let transition = match take("--transition")? {
+        Some(value) => Duration::from_millis(
+            value
+                .to_str()
+                .and_then(|text| text.parse().ok())
+                .context("--transition needs milliseconds")?,
+        )
+        .min(wallpaper::MAX_TRANSITION),
+        None => wallpaper::DEFAULT_TRANSITION,
+    };
     let config = hearth::config::Config::resolve(config.as_deref())?;
     let _ = FALLBACK.set(fallback.or(config.settings()?.wallpaper_fallback));
-    Ok(config
+    let overlays = config
         .wallpaper_overlays()
-        .unwrap_or_else(|error| vec![Err(error)]))
+        .unwrap_or_else(|error| vec![Err(error)]);
+    Ok((overlays, transition))
 }
 /// How often the selection file is re-read.
 const POLL_MS: i32 = 1000;
@@ -71,7 +82,16 @@ struct Surface {
     scale: i32,
     configured: bool,
     drawn: Option<(Option<PathBuf>, u32, u32)>,
+    /// The image of `drawn`, which a running fade ends on.
+    shown: Option<Vec<u8>>,
+    fade: Option<Fade>,
+    frame_pending: bool,
     buffer: Option<Buffer>,
+}
+
+struct Fade {
+    from: Vec<u8>,
+    started: Instant,
 }
 
 struct Wallpapers {
@@ -85,6 +105,8 @@ struct Wallpapers {
     selection: Option<PathBuf>,
     /// A slot empties once its overlay fails, so it is reported only once.
     overlays: Vec<Option<Overlay>>,
+    transition: Duration,
+    qh: QueueHandle<Self>,
 }
 
 impl Wallpapers {
@@ -142,6 +164,9 @@ impl Wallpapers {
             scale,
             configured: false,
             drawn: None,
+            shown: None,
+            fade: None,
+            frame_pending: false,
             buffer: None,
         });
     }
@@ -171,9 +196,48 @@ impl Wallpapers {
             });
         let name = self.outputs.info(&output).and_then(|info| info.name);
         self.composite(&mut pixels, name.as_deref(), (width, height), scale);
+        let transition = self.transition;
         let Some(surface) = self.surfaces.get_mut(index) else {
             return;
         };
+        let from = match (&surface.drawn, &surface.shown) {
+            _ if transition.is_zero() => None,
+            // The first image fades in from the background colour.
+            (None, _) => selection.is_some().then(|| wallpaper::fill(width, height)),
+            (Some((previous, ..)), Some(shown))
+                if *previous != selection && shown.len() == pixels.len() =>
+            {
+                Some(match &surface.fade {
+                    Some(fade) => {
+                        let mut current = vec![0; shown.len()];
+                        let weight = wallpaper::fade_weight(fade.started.elapsed(), transition);
+                        wallpaper::crossfade(&mut current, &fade.from, shown, weight);
+                        current
+                    }
+                    None => shown.clone(),
+                })
+            }
+            _ => None,
+        };
+        surface.fade = from.map(|from| Fade {
+            from,
+            started: Instant::now(),
+        });
+        surface.shown = Some(pixels);
+        surface.drawn = Some(target);
+        self.present(index);
+    }
+
+    /// Commits the surface's image, or the current step of its fade, and asks
+    /// for the next frame while the fade runs.
+    fn present(&mut self, index: usize) {
+        let Some(surface) = self.surfaces.get_mut(index) else {
+            return;
+        };
+        let (Some(shown), Some((_, width, height))) = (&surface.shown, &surface.drawn) else {
+            return;
+        };
+        let (width, height) = (*width, *height);
         let created = self.pool.create_buffer(
             width as i32,
             height as i32,
@@ -184,16 +248,32 @@ impl Wallpapers {
             Ok(created) => created,
             Err(error) => {
                 eprintln!("hearth-wallpaper: cannot allocate a {width}x{height} buffer: {error}");
+                surface.drawn = None;
                 return;
             }
         };
-        let Some(destination) = canvas.get_mut(..pixels.len()) else {
+        let Some(destination) = canvas.get_mut(..shown.len()) else {
             eprintln!("hearth-wallpaper: buffer smaller than a {width}x{height} wallpaper");
+            surface.drawn = None;
             return;
         };
-        destination.copy_from_slice(&pixels);
+        let weight = surface.fade.as_ref().map_or(wallpaper::FADE_STEPS, |fade| {
+            wallpaper::fade_weight(fade.started.elapsed(), self.transition)
+        });
+        match &surface.fade {
+            Some(fade) if weight < wallpaper::FADE_STEPS => {
+                wallpaper::crossfade(destination, &fade.from, shown, weight);
+            }
+            _ => destination.copy_from_slice(shown),
+        }
         let wl_surface = surface.layer.wl_surface();
         wl_surface.set_buffer_scale(surface.scale);
+        if weight >= wallpaper::FADE_STEPS {
+            surface.fade = None;
+        } else if !surface.frame_pending {
+            wl_surface.frame(&self.qh, wl_surface.clone());
+            surface.frame_pending = true;
+        }
         if let Err(error) = buffer.attach_to(wl_surface) {
             eprintln!("hearth-wallpaper: cannot attach buffer: {error}");
             return;
@@ -201,7 +281,6 @@ impl Wallpapers {
         wl_surface.damage_buffer(0, 0, width as i32, height as i32);
         surface.layer.commit();
         surface.buffer = Some(buffer);
-        surface.drawn = Some(target);
     }
 
     fn draw_all(&mut self) {
@@ -236,7 +315,25 @@ impl CompositorHandler for Wallpapers {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        let Some(index) = self
+            .surfaces
+            .iter()
+            .position(|candidate| candidate.layer.wl_surface() == surface)
+        else {
+            return;
+        };
+        self.surfaces[index].frame_pending = false;
+        if self.surfaces[index].fade.is_some() {
+            self.present(index);
+        }
+    }
     fn surface_enter(
         &mut self,
         _: &Connection,
@@ -337,7 +434,7 @@ delegate_layer!(Wallpapers);
 delegate_shm!(Wallpapers);
 delegate_registry!(Wallpapers);
 
-fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>) -> Result<()> {
+fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>, transition: Duration) -> Result<()> {
     let overlays = overlays
         .into_iter()
         .map(|overlay| {
@@ -362,6 +459,8 @@ fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>) -> Result<()> {
         surfaces: Vec::new(),
         selection: current(selection_file),
         overlays,
+        transition,
+        qh: qh.clone(),
     };
     events.roundtrip(&mut state)?;
     let outputs: Vec<_> = state.outputs.outputs().collect();
@@ -482,15 +581,15 @@ fn serve(file: &Path) -> Result<()> {
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = configure(&mut arguments)
-        .and_then(|overlays| Ok((wallpaper::selection_file()?, overlays)))
-        .and_then(|(file, overlays)| {
+        .and_then(|flags| Ok((wallpaper::selection_file()?, flags)))
+        .and_then(|(file, (overlays, transition))| {
             match arguments
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                [] | ["run"] => run(&file, overlays),
+                [] | ["run"] => run(&file, overlays, transition),
                 ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
                 ["serve"] => serve(&file),
                 ["get"] => {

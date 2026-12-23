@@ -46,5 +46,6 @@ pub fn deployed_settings() -> Settings {
         screenshot_dir: None,
         wallpaper_fallback: state.map(|state| state.join("burl/wallpaper/path.txt")),
         guix_defaults: nonempty("BURL_DEFAULTS_FILE").map(PathBuf::from),
+        asset_cache: None,
     }
 }

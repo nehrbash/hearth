@@ -6,7 +6,7 @@ owns zone semantics; this process owns the surface, input and proof. The wire
 protocol, input events and suspension are in [protocol.md](protocol.md).
 
 ```
-hearth --stage [--ui-socket S] [--channel stage] [--stage-control C] [--monitor NAME] [--stage-visible | --stage-show-with-scene]
+hearth --stage [--ui-socket S] [--channel stage] [--stage-control C] [--monitor NAME] [--stage-visible | --stage-show-with-scene] [--stage-escape-status]
 hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket C] [--output NAME] [--token T] [--png PATH] [--inline [--crops JSON]]
 hearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]
 ```
@@ -35,6 +35,10 @@ empty region restores the whole surface and exclusive keyboard focus.
 `"input_region": "nodes"` limits input to the scene's input nodes. The
 keyboard mode is chosen before the surface's first commit, so showing a
 pass-through overlay never steals focus.
+
+`"keyboard": "none"` in the channel `data` keeps pointer input but never takes
+keyboard focus. With `--stage-escape-status` the process exits with status 10
+when Escape hides it. A right click on an input node sends a `context` event.
 
 Before the first show, the reported size is the named output's logical size or
 1920x1080. Hiding keeps the last real size and scale.

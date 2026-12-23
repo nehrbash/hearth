@@ -30,6 +30,7 @@ const NAME: &str = "org.freedesktop.Notifications";
 const OBJECT: &str = "/org/freedesktop/Notifications";
 const MAX_STATE: usize = 4 * 1024 * 1024;
 const MAX_INPUT: usize = 16384;
+const MAX_CLIENTS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -332,11 +333,6 @@ impl Core {
         state.snapshot.fullscreen_source = source.into();
         state.snapshot.fullscreen_error = error;
         state.snapshot.fullscreen = automatic || state.snapshot.fullscreen_manual;
-        if state.snapshot.fullscreen {
-            for n in &mut state.snapshot.active {
-                n.popup = false;
-            }
-        }
         state.snapshot.revision = revision;
         Ok(())
     }
@@ -394,8 +390,14 @@ impl Core {
             match &request.command {
                 Control::Inspect | Control::Subscribe => bail!("Read request is not a mutation"),
                 Control::Dismiss { id } => {
-                    close_state(s, *id, 2)?;
-                    signals.push((*id, 2));
+                    if s.snapshot.active.iter().any(|n| n.id == *id) {
+                        close_state(s, *id, 2)?;
+                        signals.push((*id, 2));
+                    } else {
+                        let before = s.snapshot.history.len();
+                        s.snapshot.history.retain(|n| n.id != *id);
+                        ensure!(s.snapshot.history.len() < before, "Unknown notification");
+                    }
                 }
                 Control::Invoke { id, key } => {
                     let n = s
@@ -444,7 +446,7 @@ impl Core {
                 Control::SetFullscreen { value } => {
                     s.snapshot.fullscreen_manual = *value;
                     s.snapshot.fullscreen = *value || s.snapshot.fullscreen_automatic;
-                    if s.snapshot.fullscreen {
+                    if *value {
                         for n in &mut s.snapshot.active {
                             n.popup = false;
                         }
@@ -636,17 +638,8 @@ impl Interface {
             );
             let urgency = hint::<u8>(&hints, "urgency")?.unwrap_or(1);
             let now = Instant::now();
-            let expiry = if urgency == 2 || expire_timeout == 0 {
-                None
-            } else {
-                Some(
-                    now + Duration::from_millis(if expire_timeout == -1 {
-                        5000
-                    } else {
-                        expire_timeout as u64
-                    }),
-                )
-            };
+            let expiry = (urgency != 2 && expire_timeout > 0)
+                .then(|| now + Duration::from_millis(expire_timeout as u64));
             let mut n = Notification {
                 id: 1,
                 revision: 0,
@@ -675,7 +668,7 @@ impl Interface {
                 closed_reason: None,
                 created_at_ms: millis(),
                 deadline: expiry,
-                popup_deadline: Some(now + Duration::from_millis(5000)),
+                popup_deadline: None,
             };
             validate_record(&n)?;
             n.image = crate::notification_images::resolve(
@@ -690,16 +683,20 @@ impl Interface {
                 n.image = image_hint(&legacy)?;
             }
             validate_record(&n)?;
-            self.0.change(|s| {
+            let mut evicted = None;
+            let id = self.0.change(|s| {
                 let existing = s
                     .snapshot
                     .active
                     .iter()
                     .position(|old| old.id == replaces_id);
-                ensure!(
-                    existing.is_some() || s.snapshot.active.len() < 100,
-                    "Active notification limit reached"
-                );
+                if existing.is_none()
+                    && s.snapshot.active.len() >= 100
+                    && let Some(oldest) = s.snapshot.active.last().map(|n| n.id)
+                {
+                    close_state(s, oldest, 1)?;
+                    evicted = Some(oldest);
+                }
                 let id = if existing.is_some() {
                     replaces_id
                 } else {
@@ -714,14 +711,24 @@ impl Interface {
                     .revision
                     .checked_add(1)
                     .context("Revision exhausted")?;
-                n.popup = !s.snapshot.dnd && !s.snapshot.fullscreen;
+                let shown_for = match u64::try_from(expire_timeout) {
+                    Ok(ms) if ms > 0 => ms,
+                    _ if s.snapshot.fullscreen_automatic => 2000,
+                    _ => 5000,
+                };
+                n.popup_deadline = Some(now + Duration::from_millis(shown_for));
+                n.popup = !s.snapshot.dnd && !s.snapshot.fullscreen_manual;
                 if let Some(index) = existing {
                     s.snapshot.active[index] = n;
                 } else {
                     s.snapshot.active.insert(0, n);
                 }
                 Ok(id)
-            })
+            })?;
+            if let Some(evicted) = evicted {
+                self.0.signal_closed(evicted, 1)?;
+            }
+            Ok(id)
         })()
         .map_err(dbus_error)
     }
@@ -930,10 +937,10 @@ fn serve(listener: UnixListener, core: Core, stop: Arc<AtomicBool>) -> Result<()
             }
         });
         if fds[0].revents & libc::POLLIN != 0 {
-            for _ in 0..4 {
+            for _ in 0..MAX_CLIENTS {
                 match listener.accept() {
                     Ok((socket, _)) => {
-                        if clients.len() >= 4 {
+                        if clients.len() >= MAX_CLIENTS {
                             continue;
                         }
                         socket.set_nonblocking(true)?;

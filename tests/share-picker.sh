@@ -8,15 +8,18 @@ out=$(mktemp /tmp/hearth-share-XXXXXX)
 trap 'rm -f -- "$out"' EXIT
 export XDPH_WINDOW_SHARING_LIST='7[HC>]test[HT>]A window[HE>]0[HA>]'
 
+# The panel is a window or an overlay, as the config root's panels.json says.
+shown() { { hyprctl clients; hyprctl layers; } | grep -q 'title: Hearth — share\|namespace: hearth-stage'; }
+
 # pick KEY... : open the picker, press each key, and wait for it to answer.
 pick() {
   "$bin/hearth-share-picker" --allow-token >"$out" &
   picker=$!
   for _ in $(seq 50); do
-    hyprctl clients | grep -q 'title: Hearth — share' && break
+    shown && break
     sleep 0.2
   done
-  hyprctl clients | grep -q 'title: Hearth — share' || { echo "FAIL: share panel did not open"; exit 1; }
+  shown || { echo "FAIL: share panel did not open"; exit 1; }
   sleep 0.5
   for key; do
     wtype -k "$key"

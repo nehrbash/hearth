@@ -919,6 +919,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "zbus",
  "zeroize",

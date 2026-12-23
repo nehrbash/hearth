@@ -50,8 +50,9 @@ its reconnect baseline.
 ```
 
 `nodes` and `upsert` are arrays of complete node objects. Upserts replace existing
-keys in place or append new keys. `remove` is an array of keys. Duplicate upserts,
-duplicate removals, and keys present in both arrays are rejected. Omitted patch
+keys in place or append new keys. `remove` is an array of keys. A key in both arrays
+moves to the end of the paint order. Duplicate upserts and duplicate removals are
+rejected. Omitted patch
 `data` preserves existing data; a supplied value, including null, replaces it.
 Baseline data is optional. Data does not execute code.
 
@@ -89,7 +90,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |
 | `state` | Producer-selected state name, default `""` |
-| `states` | Name-to-style map; styles may override `color` and `offset` |
+| `states` | Name-to-style map; styles may override `color`, `offset` and, on a rect, `border`, which switches without a transition |
 | `transition_ms` | Default transition duration, 150 ms |
 | `transitions` | Optional per-property durations: `color` and `offset` |
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
@@ -163,6 +164,11 @@ A `--layer` surface takes pointer input only inside the union of the resolved bo
 with `input: true` or `"block"` and of scrolling groups, each cut to its scroll clips; the
 region is replaced in the commit that applies the layout. A stale or baseline-less surface
 takes none. Advertised by `input_region`.
+
+A `--layer` surface sends `viewport` when its producer connects and when its size or scale
+changes, and draws at the output's integer scale. One without `--exclusive` floats over other
+content: it clears to transparent and draws no producer status. `--level background|bottom|top`
+(default `top`) picks its layer.
 
 Tab (focus cycling) scrolls the newly focused node into view in every scrolling ancestor; a
 pointer press does not, so a click never moves the row under the cursor.
@@ -371,6 +377,100 @@ also counts. After `--stall-timeout` (default 2 s, `off` disables it) of
 silence the renderer marks the channel stale, kills the producer through a pidfd
 taken from the owner's baseline connection, and after a further 500 ms dims the
 scene and draws a stale marker. Other renderers accept and ignore `ping`.
+
+## Graphs, shapes and shaders
+
+Capabilities `graph`, `shapes` and `key_capture`; `shader` only with a shader root.
+Positions are logical pixels and colours are `[r,g,b,a]` in 0..1. A `line` is
+`[width,color]` or `{"width":w,"color":c}`.
+
+### `graph_model`
+
+`{"kind":"graph_model","model":{...}}` draws nothing; it is the static half of a graph.
+
+| Field | Meaning |
+| --- | --- |
+| `styles` | ≤64 of `{fill, glyph, font_family, glyph_color, glyph_size, image: "contain"\|"cover"}` |
+| `ids` | ≤2048 unique ids of 1..256 bytes |
+| `style`, `radius`, `glow`, `label` | One per id: style index, radius in 1/16 px, idle glow ×100, label ≤512 bytes |
+| `image`, `hires`, `glyph` | Optional, one per id or empty: asset names and a glyph overriding the style's |
+| `edges` | Flat index pairs, ≤8192; duplicates merge, self edges are rejected |
+
+An asset that cannot be read leaves the glyph in its place; it never rejects the patch.
+
+### `graph`
+
+`{"kind":"graph","bounds":[...],"input":true,"graph":{...}}` lays out and draws a model.
+The renderer owns positions, camera, hover and drags; they survive patches by id.
+
+| Field | Meaning |
+| --- | --- |
+| `model` | Key of a `graph_model` node |
+| `classes`, `class` | ≤64 of `{radius:[mul,add], cap, opacity, attract, z, glow, border: line, image_opacity, rank: 0..4, pickable}` and one index per node |
+| `place` | `[index, x, y, radius×16, attract×1000]` rows, world origin at the viewport centre |
+| `pick` | `{node, radius, attract}`: centred, and ignored by the forces |
+| `selected` | `{node, radius, ms, others_cap}` |
+| `mode` | `focus` (default) or `rank` |
+| `focus` | `{dim, incident: line, other: line, idle: line}` |
+| `ranks`, `links` | Five edge lines by the lower-ranked end; the line from the selection to its neighbours |
+| `borders`, `glow` | `{current, hover}` lines; `{image, scale, current, hover}` |
+| `labels` | `{nodes, width, size, hover_size, gap, color, outline, font_family}` |
+| `orbit`, `motion` | Idle sway, default false; transitions, default true |
+| `fade` | `{from, to, ms, easing}`, `easing` one of `linear`, `in_cubic`, `out_cubic`, `in_out_cubic` |
+| `heat`, `view`, `command` | One-shot, applied when `id` changes: `{id, alpha}`; `{id, zoom, x, y, node, margins:[l,t,r,b], ms, easing}`; `{id, op:"step", direction:[x,y]}` |
+| `physics` | Overrides `cell`, `repulsion`, `spring_length`, `spring_k`, `collide_padding`, `damping`, `max_speed`, `alpha_decay`, `alpha_min`, `ticks`, `radius_lerp` |
+
+Dragging pins a node after 4 px of travel, dragging the background pans, and the wheel
+zooms about the pointer within 0.25..4. A pointer on a graph never moves keyboard focus.
+
+A graph reports `{"type":"input","event":"graph","key":...,"action":...}` with `node` and
+`zoom`:
+
+| `action` | When |
+| --- | --- |
+| `select` | Click on a node that is neither selected nor picked |
+| `activate` | Click on the selected or picked node |
+| `step` | A `command` ran; `node` may be null and `command_id` names it |
+| `near` | The directional neighbours of the selection, or of the pick, or with neither of the viewport centre (`node` null) changed |
+| `hover` | The node under the pointer changed |
+| `camera` | The camera moved, at most 10 Hz plus once at rest |
+
+`select`, `step` and `near` carry `near`, the neighbour ids `[north,east,south,west]`.
+
+### Companions
+
+- `{"kind":"graph_node","graph":key,"node":id,"ring":{...}}` draws that node, with an
+  optional ring, at its own place in the paint order. `ring` is
+  `{gap, width, color, ticks, major_every, major:[width,length,opacity], minor:[...]}`;
+  `gap` is added to the node's diameter.
+- `"anchor_to":{"graph":key,"node":id,"edge":"center"|"left"|"right"|"top"|"bottom"}` on a
+  group moves its contents to that point of the node, and hides them while it is absent.
+
+### Shapes
+
+A `rect` also takes `radius`, `border` (a line) and
+`gradient:{angle, stops:[[at,color],...]}` with 1..8 ordered stops; angle 0 runs left to
+right and 90 top to bottom. The rect's `color` tints the gradient, so leave it white to show
+the stops as written. `{"kind":"curves","curves":[{points,width,color}]}` draws up to
+256 cubic strokes: `points` is `[x0,y0,...,x3,y3]` and `width` is `[start,end]`.
+
+### `shader`
+
+`{"kind":"shader","bounds":[...],"shader":{name, images, params, camera_of, fps, progress}}`
+runs the file `name` (ending `.wgsl`) from the shader root: at most four asset images, sixteen parameters, the
+camera of the graph `camera_of`, `fps` (default 30) and `progress:{from,to,ms,easing}`. The
+file defines `@fragment fn fragment(input: VertexOut) -> @location(0) vec4<f32>` returning
+premultiplied linear colour; the renderer supplies `VertexOut{position, uv}`, the uniform
+`u{size, scale, time, age, progress, pad, camera, params}`, the sampler `samp` and the
+textures `image0`..`image3`.
+
+### Captured keys
+
+`"capture_keys":["Tab","Escape"]` on an input node delivers those keys to it as `keypress`
+events while it is focused, instead of cycling focus or dismissing the surface.
+
+The stage overlay and ordinary windows handle graph input. A `--layer` surface draws graphs
+but reports no `graph` events and ignores `capture_keys`.
 
 ## Overlay suspension
 

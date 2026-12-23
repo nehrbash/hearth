@@ -17,7 +17,7 @@ use crate::{
     window_host,
 };
 
-pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive]] [-- ARGS...]";
+pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]";
 pub const BAR_USAGE: &str = "hearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]";
 
 const BAR_SCRIPT: &str = "bar.scm";
@@ -37,6 +37,8 @@ pub struct Layer {
     pub edge: Edge,
     pub thickness: u32,
     pub exclusive: bool,
+    /// On the bottom layer, under windows.
+    pub below: bool,
 }
 
 pub type Size = (u32, u32);
@@ -88,7 +90,7 @@ impl RunSpec {
         let mut config = None::<PathBuf>;
         let mut channel = "run".to_owned();
         let (mut title, mut size, mut min_size, mut monitor) = (None, None, None, None);
-        let (mut edge, mut thickness, mut exclusive) = (None, None, false);
+        let (mut edge, mut thickness, mut exclusive, mut below) = (None, None, false, false);
         let mut rest = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -109,6 +111,13 @@ impl RunSpec {
                 "--edge" => edge = Some(Edge::parse(&value(&mut args, "--edge")?)?),
                 "--thickness" => thickness = Some(value(&mut args, "--thickness")?.parse::<u32>()?),
                 "--exclusive" => exclusive = true,
+                "--level" => {
+                    below = match value(&mut args, "--level")?.as_str() {
+                        "bottom" => true,
+                        "top" => false,
+                        other => bail!("--level is bottom or top, not {other}"),
+                    }
+                }
                 "--" => rest.extend(args.by_ref()),
                 other => bail!("Unknown argument: {other}\n{RUN_USAGE}"),
             }
@@ -125,12 +134,13 @@ impl RunSpec {
                     edge: edge.context("--surface layer requires --edge")?,
                     thickness,
                     exclusive,
+                    below,
                 })
             }
             _ => {
                 ensure!(
-                    edge.is_none() && thickness.is_none() && !exclusive,
-                    "--edge, --thickness and --exclusive require --surface layer"
+                    edge.is_none() && thickness.is_none() && !exclusive && !below,
+                    "--edge, --thickness, --exclusive and --level require --surface layer"
                 );
                 None
             }
@@ -169,6 +179,9 @@ impl RunSpec {
                 out.push(layer.thickness.to_string().into());
                 if layer.exclusive {
                     out.push("--exclusive".into());
+                }
+                if layer.below {
+                    out.extend(["--level", "bottom"].map(OsString::from));
                 }
                 out.extend(["--stall-timeout", STALL_TIMEOUT].map(OsString::from));
             }
@@ -385,6 +398,8 @@ mod tests {
             "--thickness",
             "32",
             "--exclusive",
+            "--level",
+            "bottom",
             "--monitor",
             "DP-1",
         ])
@@ -399,6 +414,8 @@ mod tests {
                 "--thickness",
                 "32",
                 "--exclusive",
+                "--level",
+                "bottom",
                 "--stall-timeout",
                 "2s",
                 "--monitor",

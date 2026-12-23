@@ -181,6 +181,9 @@ pub enum Node {
     },
 
     Text(Label),
+    Graph(Arc<crate::graph::GraphFrame>),
+    Shapes(Arc<[crate::shape_render::Shape]>),
+    Program(Arc<crate::shader_node::ShaderFrame>),
     Rect {
         bounds: Bounds,
         color: [f32; 4],
@@ -222,6 +225,19 @@ pub enum PaintOp {
     },
     Rect(Quad),
     Text(Label),
+    Graph {
+        clip: Bounds,
+        frame: Arc<crate::graph::GraphFrame>,
+    },
+    Program {
+        clip: Bounds,
+        frame: Arc<crate::shader_node::ShaderFrame>,
+    },
+    Shapes {
+        shapes: Arc<[crate::shape_render::Shape]>,
+        offset: [f32; 2],
+        clip: Bounds,
+    },
 }
 
 #[derive(Default)]
@@ -335,6 +351,21 @@ impl Scene {
                             "Invalid color"
                         );
                     }
+                    Node::Graph(frame) => {
+                        anyhow::ensure!(
+                            frame.bounds.translated(offset).valid(),
+                            "Invalid graph bounds"
+                        );
+                    }
+                    Node::Shapes(shapes) => {
+                        anyhow::ensure!(shapes.iter().all(|s| s.valid()), "Invalid shape");
+                    }
+                    Node::Program(frame) => {
+                        anyhow::ensure!(
+                            frame.bounds.translated(offset).valid(),
+                            "Invalid shader bounds"
+                        );
+                    }
                     Node::Group {
                         offset: local,
                         children,
@@ -387,6 +418,22 @@ impl Scene {
                             u64::from(image.width()) * u64::from(image.height()),
                         );
                     }
+                    Node::Graph(frame) => {
+                        for image in frame.glow.iter().chain(frame.hires.iter().flatten()) {
+                            seen.insert(
+                                image.id(),
+                                u64::from(image.width()) * u64::from(image.height()),
+                            );
+                        }
+                    }
+                    Node::Program(frame) => {
+                        for image in &frame.images {
+                            seen.insert(
+                                image.id(),
+                                u64::from(image.width()) * u64::from(image.height()),
+                            );
+                        }
+                    }
                     Node::Group { children, .. }
                     | Node::Clip { children, .. }
                     | Node::Layer { children, .. } => images(children, seen),
@@ -415,6 +462,11 @@ impl Scene {
                     Node::Image { image, .. } => {
                         ids.insert(image.id());
                     }
+                    Node::Graph(frame) => {
+                        let held = frame.glow.iter().chain(frame.hires.iter().flatten());
+                        ids.extend(held.map(ImageAsset::id));
+                    }
+                    Node::Program(frame) => ids.extend(frame.images.iter().map(ImageAsset::id)),
                     Node::Group { children, .. }
                     | Node::Clip { children, .. }
                     | Node::Layer { children, .. } => visit(children, ids),
@@ -502,6 +554,27 @@ impl Scene {
                                     Some([visible.x, visible.y, visible.width, visible.height]);
                                 out.push(PaintOp::Text(label));
                             }
+                        }
+                    }
+                    Node::Graph(frame) => {
+                        if let Some(clip) = frame.bounds.translated(offset).intersection(clip) {
+                            out.push(PaintOp::Graph {
+                                clip,
+                                frame: frame.clone(),
+                            });
+                        }
+                    }
+                    Node::Shapes(shapes) => out.push(PaintOp::Shapes {
+                        shapes: shapes.clone(),
+                        offset,
+                        clip,
+                    }),
+                    Node::Program(frame) => {
+                        if let Some(clip) = frame.bounds.translated(offset).intersection(clip) {
+                            out.push(PaintOp::Program {
+                                clip,
+                                frame: frame.clone(),
+                            });
                         }
                     }
                     Node::Rect { bounds, color } => {

@@ -339,6 +339,60 @@ type Measurer = (FontSystem, MeasureCache);
 static MEASURER: std::sync::LazyLock<std::sync::Mutex<Measurer>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new((font_system(false), Default::default())));
 
+/// Straight-alpha sRGB pixels of one ellipsised line centred in the label's bounds.
+pub(crate) fn raster_line(label: &Label) -> Result<Vec<u8>> {
+    let [_, _, width, height] = label.bounds.map(f32::ceil);
+    ensure!(
+        (1.0..=4096.0).contains(&width) && (1.0..=512.0).contains(&height),
+        "Invalid raster size"
+    );
+    let (width, height) = (width as usize, height as usize);
+    let mut label = label.clone();
+    label.overflow = Overflow::Ellipsis;
+    label.bounds = [0.0, 0.0, width as f32, label.font_size * 1.35];
+    let mut guard = MEASURER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Text shaper is unusable"))?;
+    let fonts = &mut guard.0;
+    let buffer = shape(fonts, &label);
+    let line_width = buffer
+        .layout_runs()
+        .fold(0.0_f32, |w, run| w.max(run.line_w));
+    let left = ((width as f32 - line_width) / 2.0).round() as i32;
+    let top = ((height as f32 - label.font_size * 1.35) / 2.0).round() as i32;
+    let [r, g, b, a] = label.color;
+    let mut pixels = vec![0u8; width * height * 4];
+    buffer.draw(
+        fonts,
+        &mut SwashCache::new(),
+        Color::rgba(r, g, b, a),
+        |x, y, w, h, color| {
+            let [sr, sg, sb, sa] = color.as_rgba();
+            if sa == 0 {
+                return;
+            }
+            for dy in 0..h as i32 {
+                for dx in 0..w as i32 {
+                    let (px, py) = (x + left + dx, y + top + dy);
+                    if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+                        continue;
+                    }
+                    let at = (py as usize * width + px as usize) * 4;
+                    let under = u32::from(pixels[at + 3]) * (255 - u32::from(sa)) / 255;
+                    let out = u32::from(sa) + under;
+                    for (channel, source) in [sr, sg, sb].into_iter().enumerate() {
+                        let kept = u32::from(pixels[at + channel]) * under;
+                        pixels[at + channel] =
+                            ((u32::from(source) * u32::from(sa) + kept) / out) as u8;
+                    }
+                    pixels[at + 3] = out as u8;
+                }
+            }
+        },
+    );
+    Ok(pixels)
+}
+
 /// `[width, height]` of `text` as an unclipped `Label` would draw it, in `font_size` units.
 /// `Wrap` breaks lines at `width`; other overflows measure their first line, unbroken.
 pub fn measure(

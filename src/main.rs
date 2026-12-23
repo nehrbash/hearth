@@ -75,9 +75,16 @@ fn stage_command(args: Vec<String>) -> Result<()> {
                 if let Some(fonts) = config.fonts_dir() {
                     hearth::text::load_config_fonts(&fonts)?;
                 }
-                config
+                if let Some(shaders) = config.shaders_dir() {
+                    hearth::shader_node::install_root(&shaders)?;
+                }
+                let roots: Vec<PathBuf> = config
                     .assets_dir()
-                    .map(|root| hearth::resources::AssetRoots::open(&[root]).map(Arc::new))
+                    .into_iter()
+                    .chain(config.asset_cache_dir()?)
+                    .collect();
+                (!roots.is_empty())
+                    .then(|| hearth::resources::AssetRoots::open(&roots).map(Arc::new))
                     .transpose()?
             }
             None => None,
@@ -139,7 +146,7 @@ fn resolve_trailing_config(args: impl Iterator<Item = String>, usage: &str) -> R
     Config::resolve(config.as_deref())
 }
 
-const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom); --hover leaves the desktop beside it usable.\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive]] [-- ARGS...]\n  Starts a renderer and a Guile controller together.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
+const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom); --hover leaves the desktop beside it usable.\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]\n  Starts a renderer and a Guile controller together.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--level background|bottom|top] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide] [--stage-escape-status]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
@@ -228,6 +235,7 @@ fn main() -> Result<()> {
     let mut stage_visible = false;
     let mut stage_show_with_scene = false;
     let mut stage_exit_on_hide = false;
+    let mut stage_escape_status = false;
     let mut window_title = None;
     let mut window_min_size = None;
     let mut window_retain = false;
@@ -239,7 +247,7 @@ fn main() -> Result<()> {
     let mut channel_size: Option<(u32, u32)> = None;
     let mut animation_snapshots: Option<PathBuf> = None;
     let mut config_root: Option<PathBuf> = None;
-    let mut asset_root: Option<PathBuf> = None;
+    let mut asset_roots: Vec<PathBuf> = Vec::new();
     let mut shader_root: Option<PathBuf> = None;
     let all_args: Vec<String> = std::env::args().skip(1).collect();
     let mut args = all_args.iter().cloned();
@@ -320,13 +328,11 @@ fn main() -> Result<()> {
             "--config" => {
                 config_root = Some(args.next().context("--config requires a directory")?.into())
             }
-            "--asset-root" => {
-                asset_root = Some(
-                    args.next()
-                        .context("--asset-root requires a directory")?
-                        .into(),
-                )
-            }
+            "--asset-root" => asset_roots.push(
+                args.next()
+                    .context("--asset-root requires a directory")?
+                    .into(),
+            ),
             "--shader-root" => {
                 shader_root = Some(
                     args.next()
@@ -335,7 +341,7 @@ fn main() -> Result<()> {
                 )
             }
             "--layer" | "--exclusive" => {}
-            "--edge" | "--thickness" | "--stall-timeout" => {
+            "--edge" | "--thickness" | "--stall-timeout" | "--level" => {
                 args.next()
                     .with_context(|| format!("{arg} requires a value"))?;
             }
@@ -351,6 +357,7 @@ fn main() -> Result<()> {
             "--stage-show-with-scene" => stage_show_with_scene = true,
             "--window-retain" => window_retain = true,
             "--stage-exit-on-hide" => stage_exit_on_hide = true,
+            "--stage-escape-status" => stage_escape_status = true,
             "--stage-control" => {
                 stage_control = Some(
                     args.next()
@@ -380,24 +387,29 @@ fn main() -> Result<()> {
             hearth::text::load_config_fonts(&fonts)?;
         }
     }
-    for (flag, root) in [
-        ("--asset-root", &asset_root),
-        ("--shader-root", &shader_root),
-    ] {
-        if let Some(root) = root {
-            anyhow::ensure!(
-                root.is_dir(),
-                "{flag} {} is not a directory",
-                root.display()
-            );
-        }
+    for (flag, root) in asset_roots
+        .iter()
+        .map(|root| ("--asset-root", root))
+        .chain(shader_root.iter().map(|root| ("--shader-root", root)))
+    {
+        anyhow::ensure!(
+            root.is_dir(),
+            "{flag} {} is not a directory",
+            root.display()
+        );
+    }
+    if let Some(root) = &shader_root {
+        hearth::shader_node::install_root(root)?;
     }
     anyhow::ensure!(
         options.layer.is_none() || !stage,
         "--layer cannot be combined with --stage or --window"
     );
-    let assets = asset_root
-        .map(|root| hearth::resources::AssetRoots::open(&[root]).map(Arc::new))
+    let assets = (!asset_roots.is_empty())
+        .then(|| {
+            asset_roots.extend(hearth::capture::frame_root());
+            hearth::resources::AssetRoots::open(&asset_roots).map(Arc::new)
+        })
         .transpose()?;
     options.assets = assets.clone();
     anyhow::ensure!(
@@ -426,7 +438,7 @@ fn main() -> Result<()> {
         } else {
             options.channel.clone()
         };
-        return hearth::stage_overlay::run(hearth::stage_overlay::StageOptions {
+        let escaped = hearth::stage_overlay::run(hearth::stage_overlay::StageOptions {
             channel_socket: match options.channel_socket {
                 Some(path) => path,
                 None => hearth::stage_overlay::default_channel_socket()?,
@@ -449,10 +461,18 @@ fn main() -> Result<()> {
                 None => hearth::stage_overlay::Presentation::Overlay,
             },
             assets,
-        });
+        })?;
+        if escaped && stage_escape_status {
+            std::process::exit(hearth::stage_overlay::ESCAPE_STATUS);
+        }
+        return Ok(());
     }
     anyhow::ensure!(
-        stage_control.is_none() && !stage_visible && !stage_show_with_scene && !stage_exit_on_hide,
+        stage_control.is_none()
+            && !stage_visible
+            && !stage_show_with_scene
+            && !stage_exit_on_hide
+            && !stage_escape_status,
         "Stage lifecycle options require --stage"
     );
     anyhow::ensure!(

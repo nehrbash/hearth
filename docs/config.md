@@ -13,6 +13,7 @@ runs its built-in desktop panels and default theme.
 | `tokens.json` | Theme tokens: the core colours, `spacing`, `font_size`. |
 | `workers.json` | `{"version":1,"workers":{NAME:{...}}}`. An entry with `class` is a hub service; one without is private to panels: `{argv[, oneshot]}`. Format in [hub.md](hub.md#workersjson). |
 | `settings.json` | Paths the generic workers read; below. |
+| `lock.json` | Widgets, session buttons and lock/unlock commands of `hearth-lock`. |
 | `assets/`, `shaders/` | Passed to every renderer as `--asset-root` and `--shader-root`. |
 | `scheme/`, `ccache/` | The config's own Guile modules, ahead of Hearth's. |
 

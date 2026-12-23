@@ -82,10 +82,14 @@
       (filter (lambda (name) (not (hash-ref registry name))) (panel-manifest-names))
       '()))
 
+;; Only a hook the module defines or re-exports counts: a panel that imports
+;; another panel must not inherit that panel's hooks.
 (define (panel-hook-ref panel hook)
   (let* ((module (or (resolve-module (panel-module panel) #:ensure #f)
                      (error "Panel module not found" (panel-name panel) (panel-module panel))))
-         (variable (module-variable module hook)))
+         (interface (module-public-interface module))
+         (variable (or (module-local-variable module hook)
+                       (and interface (module-variable interface hook)))))
     (and variable (variable-bound? variable) (variable-ref variable))))
 
 ;; The hook procedure, DEFAULT when the module does not export it, or an error

@@ -44,10 +44,15 @@ const CAPABILITIES: &[&str] = &[
     "font",
     "letter_spacing",
     "context",
+    "graph",
+    "shapes",
+    "key_capture",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is
 /// refused at hello rather than on every asset node.
 const ASSET_CAPABILITY: &str = "asset";
+/// Advertised only when a shader root is installed.
+const SHADER_CAPABILITY: &str = "shader";
 /// How long a patch may wait for its assets to decode before it is rejected.
 const ASSET_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Updates one client may have waiting on asset decodes; each holds up to a 1 MiB message.
@@ -230,7 +235,8 @@ impl ChannelListener {
         self.mailbox.lock().ok()?.error.take()
     }
     fn send(&self, value: Value) -> bool {
-        let Ok(mut mailbox) = self.mailbox.try_lock() else {
+        // Waits: every holder is brief, and giving up here would lose a click.
+        let Ok(mut mailbox) = self.mailbox.lock() else {
             return false;
         };
         if mailbox.outbound.len() >= MAX_QUEUE {
@@ -303,8 +309,21 @@ impl ChannelListener {
                     | "keypress"
                     | "scroll"
                     | "drag"
+                    | "graph"
             )
             || !extra.iter().all(|(name, value)| match name.as_str() {
+                "action" => value.as_str().is_some_and(|v| {
+                    matches!(
+                        v,
+                        "select" | "activate" | "step" | "near" | "hover" | "camera"
+                    )
+                }),
+                "node" => graph_id(value),
+                "near" => value
+                    .as_array()
+                    .is_some_and(|v| v.len() == 4 && v.iter().all(graph_id)),
+                "zoom" => value.as_f64().is_some_and(f64::is_finite),
+                "command_id" => value.is_u64(),
                 "text" => value
                     .as_str()
                     .is_some_and(|v| v.len() <= crate::clipboard::MAX_PASTE_BYTES),
@@ -376,6 +395,10 @@ impl Drop for ChannelListener {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+/// A graph node id in an event, or null.
+fn graph_id(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|id| id.len() <= 256)
 }
 fn drain(socket: &UnixStream) -> io::Result<()> {
     let mut socket = socket;
@@ -572,10 +595,7 @@ fn apply(
             let mut updated = BTreeSet::new();
             for node in array(value, "upsert")? {
                 let key = name(&node, "key")?;
-                ensure!(
-                    updated.insert(key.clone()) && !removed.contains(&key),
-                    "Duplicate or conflicting patch key"
-                );
+                ensure!(updated.insert(key.clone()), "Duplicate patch key");
                 if let Some(index) = nodes
                     .iter()
                     .position(|node| node.get("key").and_then(Value::as_str) == Some(&key))
@@ -728,6 +748,9 @@ fn run(
     if assets.is_some() {
         capabilities.push(ASSET_CAPABILITY);
     }
+    if crate::shader_node::installed() {
+        capabilities.push(SHADER_CAPABILITY);
+    }
     while !stop.load(Ordering::Acquire) {
         let mut fds = vec![
             libc::pollfd {
@@ -822,6 +845,16 @@ fn run(
                     same_epoch
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
+                } else if event["type"] == "input"
+                    && matches!(event["event"].as_str(), Some("text" | "keypress"))
+                {
+                    // Typing outruns the redraw it causes; the key is still checked below.
+                    same_epoch
+                        && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
+                        && event
+                            .get("_connection")
+                            .and_then(Value::as_u64)
+                            .is_none_or(|connection| Some(connection) == stored.owner)
                 } else {
                     same_epoch
                         && seq == Some(stored.snapshot.seq)

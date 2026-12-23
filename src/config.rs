@@ -115,6 +115,21 @@ impl Config {
         self.dir("shaders")
     }
 
+    /// The writable second asset root `settings.json` names, created private. It is only
+    /// meaningful after `assets_dir`, whose names stay unprefixed.
+    pub fn asset_cache_dir(&self) -> Result<Option<PathBuf>> {
+        let Some(dir) = self.settings()?.asset_cache else {
+            return Ok(None);
+        };
+        if self.assets_dir().is_none() {
+            return Ok(None);
+        }
+        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir)
+            .with_context(|| format!("Cannot create {}", dir.display()))?;
+        Ok(Some(dir))
+    }
+
     /// Fonts text nodes may name in `font_family`.
     pub fn fonts_dir(&self) -> Option<PathBuf> {
         self.dir("fonts")
@@ -150,6 +165,13 @@ impl Config {
         let mut args = self.child_args();
         if let Some(assets) = self.assets_dir() {
             args.extend(["--asset-root".into(), assets.into_os_string()]);
+            match self.asset_cache_dir() {
+                Ok(Some(cache)) => {
+                    args.extend(["--asset-root".into(), cache.into_os_string()]);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("asset cache not used: {error:#}"),
+            }
         }
         if let Some(shaders) = self.shaders_dir() {
             args.extend(["--shader-root".into(), shaders.into_os_string()]);
@@ -464,6 +486,7 @@ pub struct Settings {
     pub screenshot_dir: Option<PathBuf>,
     pub wallpaper_fallback: Option<PathBuf>,
     pub guix_defaults: Option<PathBuf>,
+    pub asset_cache: Option<PathBuf>,
 }
 
 const MAX_OVERLAYS: usize = 8;
@@ -571,6 +594,7 @@ struct RawSettings {
     screenshot_dir: Option<String>,
     wallpaper_fallback: Option<String>,
     guix_defaults: Option<String>,
+    asset_cache: Option<String>,
     // Untyped so a bad overlay cannot fail the workers that read paths.
     wallpaper_overlays: Option<serde_json::Value>,
 }
@@ -601,6 +625,7 @@ impl RawSettings {
             screenshot_dir: path("screenshot_dir", self.screenshot_dir)?,
             wallpaper_fallback: path("wallpaper_fallback", self.wallpaper_fallback)?,
             guix_defaults: path("guix_defaults", self.guix_defaults)?,
+            asset_cache: path("asset_cache", self.asset_cache)?,
         })
     }
 }

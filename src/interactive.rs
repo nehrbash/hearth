@@ -1,5 +1,6 @@
 use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
+    graph::{self, Graph, GraphEvent},
     image_data, layout,
     path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
     resources::{AssetRef, AssetRoots, MAX_CHANNEL_BYTES, Waker},
@@ -7,6 +8,8 @@ use crate::{
         Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
     },
     scene_data::TextOverflow,
+    shader_node::{MAX_PARAMS, ShaderFrame, ShaderSpec},
+    shape_render::{CurveWire, Gradient, MAX_CURVES, Shape},
     text::{Font, Label, Overflow},
 };
 use anyhow::{Result, ensure};
@@ -27,7 +30,135 @@ enum Kind {
     Group,
     Image,
     Path,
+    GraphModel,
+    Graph,
+    GraphNode,
+    Curves,
+    Shader,
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AnchorEdge {
+    #[default]
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Pins a group's origin to a graph node's screen position.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct AnchorTo {
+    graph: String,
+    node: String,
+    #[serde(default)]
+    edge: AnchorEdge,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct GraphNodeSpec {
+    graph: String,
+    node: String,
+    #[serde(default)]
+    ring: Option<graph::Ring>,
+}
+
+#[derive(Clone, Debug)]
+struct ModelRef(Arc<graph::Model>);
+impl PartialEq for ModelRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The kind-specific payload of a node, parsed once per patch.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Extra {
+    #[default]
+    None,
+    Model(ModelRef),
+    Graph(Box<graph::Spec>),
+    GraphNode(Box<GraphNodeSpec>),
+    Anchor(Box<AnchorTo>),
+    Curves(Arc<[CurveWire]>),
+    Shader(Box<ShaderSpec>),
+}
+
+fn parse_extra(kind: &Kind, value: &Value) -> Result<Extra> {
+    let field = |name: &str| {
+        value
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("requires {name}"))
+    };
+    Ok(match kind {
+        Kind::GraphModel => Extra::Model(ModelRef(graph::model(field("model")?)?)),
+        Kind::Graph => Extra::Graph(Box::new(graph::Spec::parse(field("graph")?)?)),
+        Kind::GraphNode => {
+            let spec = GraphNodeSpec::deserialize(value)?;
+            if let Some(ring) = &spec.ring {
+                ring.validate()?;
+            }
+            Extra::GraphNode(Box::new(spec))
+        }
+        Kind::Curves => {
+            let curves = Vec::<CurveWire>::deserialize(field("curves")?)?;
+            ensure!(curves.len() <= MAX_CURVES, "more than {MAX_CURVES} curves");
+            for curve in &curves {
+                curve.validate()?;
+            }
+            Extra::Curves(curves.into())
+        }
+        Kind::Shader => {
+            let spec = ShaderSpec::deserialize(field("shader")?)?;
+            spec.validate()?;
+            Extra::Shader(Box::new(spec))
+        }
+        Kind::Group => match value.get("anchor_to").filter(|v| !v.is_null()) {
+            Some(anchor) => Extra::Anchor(Box::new(AnchorTo::deserialize(anchor)?)),
+            None => Extra::None,
+        },
+        Kind::Rect | Kind::Text | Kind::Image | Kind::Path => Extra::None,
+    })
+}
+
+/// Checks the references one node's payload makes to others.
+fn check_extra(
+    nodes: &[Definition],
+    extras: &[Extra],
+    keys: &HashMap<&str, usize>,
+    index: usize,
+) -> Result<()> {
+    let graph = |key: &str| {
+        keys.get(key)
+            .filter(|at| nodes[**at].kind == Kind::Graph)
+            .ok_or_else(|| anyhow::anyhow!("{key} is not a graph node"))
+    };
+    match &extras[index] {
+        Extra::Graph(spec) => {
+            let model = keys.get(spec.model.as_str()).map(|at| &extras[*at]);
+            let Some(Extra::Model(model)) = model else {
+                anyhow::bail!("{} is not a graph_model node", spec.model);
+            };
+            spec.check(&model.0)?;
+        }
+        Extra::GraphNode(spec) => {
+            graph(&spec.graph)?;
+        }
+        Extra::Anchor(anchor) => {
+            graph(&anchor.graph)?;
+        }
+        Extra::Shader(spec) => {
+            if let Some(key) = &spec.camera_of {
+                graph(key)?;
+            }
+        }
+        Extra::None | Extra::Model(_) | Extra::Curves(_) => {}
+    }
+    Ok(())
+}
+
 /// `rgba` is raw pixels from Scheme; `png` is base64 PNG from a stage image zone; `asset`
 /// names a PNG in the renderer's asset root and takes its size from the file.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
@@ -196,6 +327,7 @@ fn decoded_png(png: &str, width: u32, height: u32) -> Result<ImageAsset> {
 struct Style {
     color: Option<[f32; 4]>,
     offset: Option<[f32; 2]>,
+    border: Option<graph::Line>,
 }
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 struct Durations {
@@ -626,6 +758,16 @@ struct Definition {
     autofocus: bool,
     #[serde(default)]
     clipboard_text: Option<String>,
+    /// Keys delivered to this node while focused instead of acting on the surface.
+    #[serde(default)]
+    capture_keys: Vec<String>,
+    /// Rect corner radius.
+    #[serde(default)]
+    radius: f32,
+    #[serde(default)]
+    border: Option<graph::Line>,
+    #[serde(default)]
+    gradient: Option<Gradient>,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -683,7 +825,59 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
     let mut unique_images = HashSet::new();
     let mut assets: HashMap<String, AssetRef> = HashMap::new();
     let mut rendered = 0usize;
+    let mut extras = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
+        let extra = parse_extra(&node.kind, &values[index])
+            .map_err(|error| anyhow::anyhow!("node {}: {error:#}", node.key))?;
+        if let Extra::Shader(spec) = &extra {
+            for name in &spec.images {
+                if assets.contains_key(name) {
+                    continue;
+                }
+                let asset = roots
+                    .ok_or_else(|| anyhow::anyhow!("no asset root is configured"))
+                    .and_then(|roots| roots.resolve(name))
+                    .map_err(|error| anyhow::anyhow!("shader node {}: {error:#}", node.key))?;
+                asset_bytes += asset.rgba_bytes();
+                assets.insert(name.clone(), asset);
+            }
+        }
+        extras.push(extra);
+        ensure!(
+            matches!(node.kind, Kind::Rect)
+                || (node.radius == 0.0 && node.border.is_none() && node.gradient.is_none()),
+            "node {}: radius, border and gradient need a rect",
+            node.key
+        );
+        ensure!(
+            node.radius.is_finite() && (0.0..=8192.0).contains(&node.radius),
+            "node {}: invalid radius",
+            node.key
+        );
+        if let Some(border) = &node.border {
+            border.validate()?;
+        }
+        if let Some(gradient) = &node.gradient {
+            gradient.validate()?;
+        }
+        ensure!(
+            node.capture_keys.is_empty()
+                || (node.input.activates()
+                    && node.capture_keys.len() <= 2
+                    && node
+                        .capture_keys
+                        .iter()
+                        .all(|key| matches!(key.as_str(), "Tab" | "Escape"))),
+            "node {}: capture_keys takes Tab and Escape on an input node",
+            node.key
+        );
+        ensure!(
+            !matches!(node.kind, Kind::Graph | Kind::Shader)
+                || node.layout.is_some()
+                || (node.bounds[2] > 0.0 && node.bounds[3] > 0.0),
+            "node {}: bounds must be positive",
+            node.key
+        );
         ensure!(
             !node.autofocus || node.input.activates(),
             "Autofocus requires an input node"
@@ -697,7 +891,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
         );
         // Interactive groups are flattened by scene(); a path emits Group, Clip and Path.
         rendered += match node.kind {
-            Kind::Group => 0,
+            Kind::Group | Kind::GraphModel => 0,
             Kind::Path => PATH_SCENE_NODES,
             _ => 1,
         };
@@ -922,6 +1116,14 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                     && style.offset.as_ref().is_none_or(|offset| bounded(offset)),
                 "Invalid state style"
             );
+            if let Some(border) = &style.border {
+                ensure!(
+                    matches!(node.kind, Kind::Rect),
+                    "node {}: a state border needs a rect",
+                    node.key
+                );
+                border.validate()?;
+            }
         }
     }
     ensure!(
@@ -951,8 +1153,13 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
         }
     }
     validate_children(&nodes, &keys)?;
+    for index in 0..nodes.len() {
+        check_extra(&nodes, &extras, &keys, index)
+            .map_err(|error| anyhow::anyhow!("node {}: {error:#}", nodes[index].key))?;
+    }
     Ok(Parsed {
         definitions: nodes,
+        extras,
         assets,
     })
 }
@@ -960,6 +1167,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
 /// A parsed scene and the asset files its image nodes name, opened and header-checked.
 struct Parsed {
     definitions: Vec<Definition>,
+    extras: Vec<Extra>,
     assets: HashMap<String, AssetRef>,
 }
 
@@ -1116,10 +1324,15 @@ pub fn validate_nodes_with(
 struct Retained {
     definition: Definition,
     image: Option<ImageAsset>,
+    extra: Extra,
+    /// A shader node's textures.
+    textures: Vec<ImageAsset>,
     mesh: PathCache,
     color: Prop<Rgba>,
     x: Prop<f64>,
     y: Prop<f64>,
+    /// Switches with the state; borders do not tween.
+    border: Option<graph::Line>,
 }
 impl Borrow<Definition> for Retained {
     fn borrow(&self) -> &Definition {
@@ -1129,9 +1342,13 @@ impl Borrow<Definition> for Retained {
 impl Retained {
     fn new(definition: Definition, image: Option<ImageAsset>) -> Result<Self> {
         let (color, offset) = style(&definition, false, false, false);
+        let border = state_border(&definition, false, false, false);
         Ok(Self {
             definition,
+            border,
             image,
+            extra: Extra::None,
+            textures: Vec::new(),
             mesh: PathCache::default(),
             color: Prop::new(Rgba(color.map(f64::from)))?,
             x: Prop::new(f64::from(offset[0]))?,
@@ -1140,6 +1357,7 @@ impl Retained {
     }
     fn retarget(&mut self, hover: bool, pressed: bool, focus: bool) -> Result<()> {
         let (color, offset) = style(&self.definition, hover, pressed, focus);
+        self.border = state_border(&self.definition, hover, pressed, focus);
         let transition = |ms| -> Result<Transition> {
             Ok(Transition::Tween {
                 duration: Seconds::new(f64::from(ms) / 1000.0)?,
@@ -1183,10 +1401,14 @@ fn text_overflow(overflow: TextOverflow) -> Overflow {
         TextOverflow::Ellipsis => Overflow::Ellipsis,
     }
 }
-fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4], [f32; 2]) {
-    let mut color = node.color;
-    let mut offset = node.offset;
-    for name in [
+/// The styles in effect, later ones overriding earlier ones.
+fn active_styles(
+    node: &Definition,
+    hover: bool,
+    pressed: bool,
+    focus: bool,
+) -> impl DoubleEndedIterator<Item = &Style> {
+    [
         Some(node.state.as_str()),
         focus.then_some("focus"),
         hover.then_some("hover"),
@@ -1194,14 +1416,25 @@ fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4
     ]
     .into_iter()
     .flatten()
-    {
-        if let Some(style) = node.states.get(name) {
-            if let Some(value) = style.color {
-                color = value;
-            }
-            if let Some(value) = style.offset {
-                offset = value;
-            }
+    .filter_map(|name| node.states.get(name))
+}
+
+fn state_border(node: &Definition, hover: bool, pressed: bool, focus: bool) -> Option<graph::Line> {
+    active_styles(node, hover, pressed, focus)
+        .filter_map(|style| style.border)
+        .next_back()
+        .or(node.border)
+}
+
+fn style(node: &Definition, hover: bool, pressed: bool, focus: bool) -> ([f32; 4], [f32; 2]) {
+    let mut color = node.color;
+    let mut offset = node.offset;
+    for style in active_styles(node, hover, pressed, focus) {
+        if let Some(value) = style.color {
+            color = value;
+        }
+        if let Some(value) = style.offset {
+            offset = value;
         }
     }
     (color, offset)
@@ -1265,7 +1498,24 @@ pub struct InteractiveScene {
     scale: f32,
     dirty: bool,
     assets: Option<Arc<AssetRoots>>,
+    graphs: BTreeMap<String, Graph>,
+    programs: BTreeMap<String, Program>,
+    clock: f32,
+    /// The graph under the pointer, and the one holding a press.
+    graph_over: Option<String>,
+    graph_held: Option<String>,
 }
+
+/// When a shader node appeared and where its progress is.
+#[derive(Clone, Debug)]
+struct Program {
+    born: f32,
+    wanted: Option<graph::Fade>,
+    progress: graph::Tween,
+}
+
+/// The frame interval while only idle sway or a shader clock is running.
+const IDLE_FPS: f32 = 30.0;
 impl InteractiveScene {
     pub fn new() -> Self {
         Self::default()
@@ -1281,6 +1531,7 @@ impl InteractiveScene {
     pub fn apply(&mut self, nodes: &[Value]) -> Result<bool> {
         let Parsed {
             definitions,
+            extras,
             assets,
         } = parse(nodes, self.assets.as_deref())?;
         let interactive = |key: &String| {
@@ -1307,7 +1558,23 @@ impl InteractiveScene {
         let mut images: HashMap<ImageDefinition, ImageAsset> = HashMap::new();
         let mut changed = self.nodes.len() != definitions.len();
         let mut retained = Vec::with_capacity(definitions.len());
-        for (index, definition) in definitions.into_iter().enumerate() {
+        for (index, (definition, extra)) in definitions.into_iter().zip(extras).enumerate() {
+            let mut textures = Vec::new();
+            if let Extra::Shader(spec) = &extra {
+                for name in &spec.images {
+                    let (Some(file), Some(roots)) = (assets.get(name), &self.assets) else {
+                        anyhow::bail!("shader node {}: {name:?} unresolved", definition.key);
+                    };
+                    let ignore: Waker = Arc::new(|| {});
+                    match roots.request(file, &ignore)? {
+                        Some(image) => textures.push(image),
+                        None => anyhow::bail!(
+                            "shader node {}: asset {name:?} is still decoding",
+                            definition.key
+                        ),
+                    }
+                }
+            }
             let image = if let Some(data) = &definition.image {
                 if let Some(image) = images.get(data) {
                     Some(image.clone())
@@ -1358,8 +1625,8 @@ impl InteractiveScene {
             changed |= self
                 .nodes
                 .get(index)
-                .is_none_or(|n| n.definition != definition || n.image != image);
-            let node = if let Some(old) = previous.get(definition.key.as_str()) {
+                .is_none_or(|n| n.definition != definition || n.image != image || n.extra != extra);
+            let mut node = if let Some(old) = previous.get(definition.key.as_str()) {
                 let mut node = (*old).clone();
                 node.definition = definition;
                 node.image = image;
@@ -1367,6 +1634,8 @@ impl InteractiveScene {
             } else {
                 Retained::new(definition, image)?
             };
+            node.extra = extra;
+            node.textures = textures;
             retained.push(node);
         }
         let flow = flow_order(&retained);
@@ -1462,6 +1731,8 @@ impl InteractiveScene {
         self.resolved = resolved;
         self.scroll_max = scroll_max;
         self.scrolled = scrolled;
+        changed |= self.sync_graphs();
+        self.sync_programs();
         self.hover = hover;
         self.pressed = pressed;
         self.focus = self.focus.take().filter(|key| {
@@ -1476,6 +1747,226 @@ impl InteractiveScene {
         self.dirty |= changed;
         Ok(changed)
     }
+    fn sync_graphs(&mut self) -> bool {
+        let mut old = std::mem::take(&mut self.graphs);
+        let mut changed = false;
+        for index in 0..self.nodes.len() {
+            let Extra::Graph(spec) = &self.nodes[index].extra else {
+                continue;
+            };
+            let model = self.nodes.iter().find_map(|node| match &node.extra {
+                Extra::Model(model) if node.definition.key == spec.model => Some(model.0.clone()),
+                _ => None,
+            });
+            let Some(model) = model else {
+                continue;
+            };
+            let [_, _, width, height] = self.geometry(index);
+            let size = [width, height];
+            let key = self.nodes[index].definition.key.clone();
+            let graph = match old.remove(&key) {
+                Some(mut graph) => {
+                    changed |= graph.update(model, (**spec).clone(), size);
+                    graph
+                }
+                None => {
+                    changed = true;
+                    Graph::new(model, (**spec).clone(), size)
+                }
+            };
+            self.graphs.insert(key, graph);
+        }
+        for held in [&mut self.graph_over, &mut self.graph_held] {
+            if held
+                .as_ref()
+                .is_some_and(|key| !self.graphs.contains_key(key))
+            {
+                *held = None;
+            }
+        }
+        changed || !old.is_empty()
+    }
+
+    fn sync_programs(&mut self) {
+        let mut old = std::mem::take(&mut self.programs);
+        let now = self.clock;
+        for node in &self.nodes {
+            let Extra::Shader(spec) = &node.extra else {
+                continue;
+            };
+            let mut program = old.remove(&node.definition.key).unwrap_or(Program {
+                born: now,
+                wanted: None,
+                progress: graph::Tween::fixed(1.0),
+            });
+            if program.wanted != spec.progress {
+                program.wanted.clone_from(&spec.progress);
+                program.progress = spec.progress.as_ref().map_or_else(
+                    || graph::Tween::fixed(1.0),
+                    |p| graph::Tween::new(p.from, p.to, now, p.ms / 1000.0, p.easing),
+                );
+            }
+            self.programs.insert(node.definition.key.clone(), program);
+        }
+    }
+
+    fn shader_fps(&self) -> f32 {
+        self.nodes
+            .iter()
+            .filter_map(|node| match &node.extra {
+                Extra::Shader(spec) => Some(spec.fps),
+                _ => None,
+            })
+            .fold(0.0, f32::max)
+    }
+
+    /// Whether something needs frames at display rate.
+    fn busy(&self) -> bool {
+        self.nodes.iter().any(Retained::active)
+            || self.graphs.values().any(Graph::busy)
+            || self
+                .programs
+                .values()
+                .any(|p| p.progress.active(self.clock))
+    }
+
+    /// When only the idle sway or a shader clock is running, the interval to draw at.
+    pub fn idle_interval(&self) -> Option<std::time::Duration> {
+        if self.busy() {
+            return None;
+        }
+        let fps = if self.graphs.values().any(Graph::idling) {
+            IDLE_FPS
+        } else {
+            self.shader_fps().min(IDLE_FPS)
+        };
+        (fps > 0.0).then(|| std::time::Duration::from_secs_f32(1.0 / fps.max(1.0)))
+    }
+
+    /// Reports since the last call, by graph node key.
+    pub fn take_graph_events(&mut self) -> Vec<(String, GraphEvent)> {
+        self.graphs
+            .iter_mut()
+            .flat_map(|(key, graph)| {
+                graph
+                    .take_events()
+                    .into_iter()
+                    .map(|event| (key.clone(), event))
+            })
+            .collect()
+    }
+
+    pub fn graph(&self, key: &str) -> Option<&Graph> {
+        self.graphs.get(key)
+    }
+
+    /// The cursor the graph under the pointer wants; `None` when no graph is.
+    pub fn graph_cursor(&self) -> Option<graph::Cursor> {
+        let key = self.graph_held.as_ref().or(self.graph_over.as_ref())?;
+        self.graphs.get(key).map(Graph::cursor)
+    }
+
+    /// Zooms the graph under the point, if one is topmost there.
+    pub fn graph_wheel(&mut self, x: f32, y: f32, steps: f32) -> bool {
+        let Some(key) = self.wheel_at(x, y) else {
+            return false;
+        };
+        let Some(origin) = self.graph_origin(&key) else {
+            return false;
+        };
+        let Some(graph) = self.graphs.get_mut(&key) else {
+            return false;
+        };
+        graph.wheel([x - origin[0], y - origin[1]], steps);
+        self.dirty = true;
+        true
+    }
+
+    /// Whether the focused node asked for this key.
+    pub fn captures_key(&self, name: &str) -> bool {
+        self.focused().is_some_and(|focused| {
+            self.nodes.iter().any(|node| {
+                node.definition.key == focused
+                    && node.definition.capture_keys.iter().any(|k| k == name)
+            })
+        })
+    }
+
+    /// Finishes graph layout, art and transitions at once, for offline rendering.
+    pub fn settle(&mut self) {
+        for graph in self.graphs.values_mut() {
+            graph.settle(self.assets.as_deref());
+        }
+        self.clock += 60.0;
+        self.dirty = true;
+    }
+
+    /// Top-left corner of a node's geometry in surface pixels.
+    fn absolute(&self, index: usize) -> [f32; 2] {
+        let mut chain = vec![index];
+        while let Some(parent) = self.nodes[chain[chain.len() - 1]]
+            .definition
+            .parent
+            .as_deref()
+            && chain.len() <= 64
+        {
+            match self.nodes.iter().position(|n| n.definition.key == parent) {
+                Some(at) => chain.push(at),
+                None => break,
+            }
+        }
+        let mut offset = [0.0f32; 2];
+        for &at in chain.iter().skip(1).rev() {
+            let node = &self.nodes[at];
+            let [ox, oy] = self.origin(at);
+            offset[0] += node.x.value() as f32 + ox;
+            offset[1] += node.y.value() as f32 + oy;
+            if scrolls(&node.definition) {
+                offset[1] -= self.scroll_offset(at);
+            }
+        }
+        let node = &self.nodes[index];
+        let [x, y, _, _] = self.geometry(index);
+        [
+            offset[0] + node.x.value() as f32 + x,
+            offset[1] + node.y.value() as f32 + y,
+        ]
+    }
+
+    /// The logical corner a node draws at, given its animated offset from its parent.
+    fn definition_origin(&self, index: usize, offset: [f32; 2]) -> [f32; 2] {
+        let [x, y, _, _] = self.geometry(index);
+        [offset[0] + x, offset[1] + y]
+    }
+
+    fn graph_origin(&self, key: &str) -> Option<[f32; 2]> {
+        let index = self.nodes.iter().position(|n| n.definition.key == key)?;
+        Some(self.absolute(index))
+    }
+
+    /// The offset a node's contents start from: `offset`, unless the node is anchored to a
+    /// graph node. `None` hides an anchored group whose node is absent.
+    fn placed(&self, index: usize, offset: [f32; 2]) -> Option<[f32; 2]> {
+        let Extra::Anchor(anchor) = &self.nodes[index].extra else {
+            return Some(offset);
+        };
+        let (at, radius) = self.graphs.get(&anchor.graph)?.node_screen(&anchor.node)?;
+        let origin = self.graph_origin(&anchor.graph)?;
+        let shift = match anchor.edge {
+            AnchorEdge::Center => [0.0, 0.0],
+            AnchorEdge::Left => [-radius, 0.0],
+            AnchorEdge::Right => [radius, 0.0],
+            AnchorEdge::Top => [0.0, -radius],
+            AnchorEdge::Bottom => [0.0, radius],
+        };
+        let [ox, oy] = self.origin(index);
+        let node = &self.nodes[index];
+        Some([
+            origin[0] + at[0] + shift[0] - ox + node.x.value() as f32,
+            origin[1] + at[1] + shift[1] - oy + node.y.value() as f32,
+        ])
+    }
+
     /// Turns on keyboard focus: presses focus input nodes and Tab cycles them.
     pub fn enable_focus(&mut self) {
         self.focus_enabled = true;
@@ -1504,7 +1995,7 @@ impl InteractiveScene {
         fn visit(scene: &InteractiveScene, parent: Option<&str>, keys: &mut Vec<String>) {
             for &index in scene.children(parent) {
                 let definition = &scene.nodes[index].definition;
-                if definition.input.activates() {
+                if definition.input.activates() && definition.kind != Kind::Graph {
                     keys.push(definition.key.clone());
                 }
                 if definition.kind == Kind::Group {
@@ -1621,6 +2112,14 @@ impl InteractiveScene {
             changed |= node.x.advance(delta).changed;
             changed |= node.y.advance(delta).changed;
         }
+        let step = delta.get() as f32;
+        self.clock += step;
+        for graph in self.graphs.values_mut() {
+            let moving = graph.busy() || graph.idling();
+            graph.advance(step, self.assets.as_deref());
+            changed |= moving;
+        }
+        changed |= !self.programs.is_empty() && self.shader_fps() > 0.0;
         self.dirty |= changed;
         FrameChange {
             changed,
@@ -1628,7 +2127,7 @@ impl InteractiveScene {
         }
     }
     pub fn is_active(&self) -> bool {
-        self.nodes.iter().any(Retained::active)
+        self.busy() || self.idle_interval().is_some()
     }
     pub fn take_damage(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
@@ -1719,6 +2218,9 @@ impl InteractiveScene {
                 offset[0] + node.x.value() as f32,
                 offset[1] + node.y.value() as f32,
             ];
+            let Some(offset) = self.placed(index, offset) else {
+                continue;
+            };
             let [x, y, w, h] = self.geometry(index);
             let [ox, oy] = self.origin(index);
             let mut inner = [offset[0] + ox, offset[1] + oy];
@@ -1753,6 +2255,9 @@ impl InteractiveScene {
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
                 ];
+                let Some(offset) = scene.placed(index, offset) else {
+                    continue;
+                };
                 let [x, y, w, h] = scene.geometry(index);
                 let bounds = [offset[0] + x, offset[1] + y, w, h];
                 let takes = match d.input {
@@ -1796,6 +2301,9 @@ impl InteractiveScene {
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
                 ];
+                let Some(offset) = scene.placed(index, offset) else {
+                    continue;
+                };
                 let [x, y, width, height] = scene.geometry(index);
                 let color = node.color.value().0.map(|v| v as f32);
                 let s = scene.scale();
@@ -1806,10 +2314,88 @@ impl InteractiveScene {
                     height * s,
                 );
                 match definition.kind {
+                    Kind::Rect
+                        if definition.radius > 0.0
+                            || definition.border.is_some()
+                            || node.border.is_some()
+                            || definition.gradient.is_some() =>
+                    {
+                        output.push(Node::Shapes(Arc::from([Shape::Rect {
+                            bounds: Bounds::new(x, y, width, height),
+                            radius: definition.radius * s,
+                            fill: color,
+                            border: node.border.map(|line| graph::Line {
+                                width: line.width * s,
+                                ..line
+                            }),
+                            gradient: definition.gradient.clone(),
+                        }])))
+                    }
                     Kind::Rect => output.push(Node::Rect {
                         bounds: Bounds::new(x, y, width, height),
                         color,
                     }),
+                    Kind::GraphModel => {}
+                    Kind::Graph => {
+                        if let Some(graph) = scene.graphs.get(&definition.key) {
+                            let at = scene.definition_origin(index, offset);
+                            let skip: Vec<String> = scene
+                                .nodes
+                                .iter()
+                                .filter_map(|n| match &n.extra {
+                                    Extra::GraphNode(spec) if spec.graph == definition.key => {
+                                        Some(spec.node.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            output.push(Node::Graph(Arc::new(graph.frame(at, s, None, &skip))));
+                        }
+                    }
+                    Kind::GraphNode => {
+                        if let Extra::GraphNode(spec) = &node.extra
+                            && let Some(graph) = scene.graphs.get(&spec.graph)
+                            && let Some(at) = scene.graph_origin(&spec.graph)
+                        {
+                            let only = Some((spec.node.as_str(), spec.ring.as_ref()));
+                            output.push(Node::Graph(Arc::new(graph.frame(at, s, only, &[]))));
+                        }
+                    }
+                    Kind::Curves => {
+                        if let Extra::Curves(curves) = &node.extra {
+                            let at = scene.definition_origin(index, offset);
+                            let shapes: Vec<Shape> = curves
+                                .iter()
+                                .map(|curve| Shape::Cubic(*curve).placed(at, s))
+                                .collect();
+                            output.push(Node::Shapes(shapes.into()));
+                        }
+                    }
+                    Kind::Shader => {
+                        if let Extra::Shader(spec) = &node.extra {
+                            let program = scene.programs.get(&definition.key);
+                            let camera = spec
+                                .camera_of
+                                .as_ref()
+                                .and_then(|key| scene.graphs.get(key))
+                                .map_or([0.0, 0.0, 1.0], Graph::camera);
+                            let mut params = [0.0; MAX_PARAMS];
+                            for (slot, value) in params.iter_mut().zip(&spec.params) {
+                                *slot = *value;
+                            }
+                            output.push(Node::Program(Arc::new(ShaderFrame {
+                                bounds: Bounds::new(x, y, width, height),
+                                name: spec.name.clone(),
+                                images: node.textures.clone(),
+                                params,
+                                scale: s,
+                                time: scene.clock,
+                                age: program.map_or(0.0, |p| scene.clock - p.born),
+                                progress: program.map_or(1.0, |p| p.progress.value(scene.clock)),
+                                camera: [camera[0], camera[1], camera[2], 0.0],
+                            })));
+                        }
+                    }
                     Kind::Text => {
                         let mut label = Label::new(
                             &definition.text,
@@ -1917,12 +2503,25 @@ impl InteractiveScene {
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
                 ];
+                let Some(offset) = scene.placed(index, offset) else {
+                    continue;
+                };
                 let [x, y, w, h] = scene.geometry(index);
                 if accepts(d.input)
                     && contains(clip, point)
                     && contains([offset[0] + x, offset[1] + y, w, h], point)
                 {
                     *hit = Some(d.key.clone());
+                }
+                // A node lifted above other chrome still belongs to its graph.
+                if let Extra::GraphNode(spec) = &node.extra
+                    && contains(clip, point)
+                    && let Some(graph) = scene.graphs.get(&spec.graph)
+                    && let Some((at, radius)) = graph.node_screen(&spec.node)
+                    && let Some(origin) = scene.graph_origin(&spec.graph)
+                    && (point[0] - origin[0] - at[0]).hypot(point[1] - origin[1] - at[1]) <= radius
+                {
+                    *hit = Some(spec.graph.clone());
                 }
                 if d.kind == Kind::Group {
                     let [ox, oy] = scene.origin(index);
@@ -1948,6 +2547,9 @@ impl InteractiveScene {
         } else {
             self.input_at(x, y)
         };
+        if let Some(events) = self.graph_pointer(kind, [x, y], hit.as_deref()) {
+            return events;
+        }
         let mut events = Vec::new();
         let mut focus_target: Option<Option<String>> = None;
         let mut emit = |key: String, event: &str| {
@@ -2004,6 +2606,54 @@ impl InteractiveScene {
         events
     }
 
+    /// Routes a pointer event to a graph. `Some` means the graph consumed it, which never
+    /// moves keyboard focus.
+    fn graph_pointer(
+        &mut self,
+        kind: PointerKind,
+        point: [f32; 2],
+        hit: Option<&str>,
+    ) -> Option<Vec<InputEvent>> {
+        // A press that began on another node stays with that node.
+        let target = self.graph_held.clone().or_else(|| {
+            hit.filter(|key| self.pressed.is_none() && self.graphs.contains_key(*key))
+                .map(str::to_owned)
+        });
+        let target = target.filter(|_| kind != PointerKind::Leave);
+        if let Some(over) = self.graph_over.take()
+            && target.as_ref() != Some(&over)
+        {
+            if let Some(graph) = self.graphs.get_mut(&over) {
+                graph.leave();
+                self.dirty = true;
+            }
+            self.graph_held = None;
+        }
+        let key = target?;
+        let origin = self.graph_origin(&key)?;
+        let at = [point[0] - origin[0], point[1] - origin[1]];
+        let graph = self.graphs.get_mut(&key)?;
+        match kind {
+            PointerKind::Move => graph.motion(at),
+            PointerKind::Press => graph.press(at),
+            PointerKind::Release => graph.release(at),
+            PointerKind::Leave => graph.leave(),
+        }
+        self.graph_held = graph.pressed().then(|| key.clone());
+        self.graph_over = Some(key);
+        self.dirty = true;
+        let mut events = Vec::new();
+        if let Some(previous) = self.hover.take() {
+            events.push(InputEvent {
+                key: previous,
+                event: "hover_leave".into(),
+            });
+            let result = self.retarget_states();
+            debug_assert!(result.is_ok());
+        }
+        Some(events)
+    }
+
     fn retarget_states(&mut self) -> Result<()> {
         let focused = self
             .nodes
@@ -2022,13 +2672,24 @@ impl InteractiveScene {
             }
         }
         for (index, node) in self.nodes.iter_mut().enumerate() {
-            let before = (node.color.value(), node.x.value(), node.y.value());
+            let before = (
+                node.color.value(),
+                node.x.value(),
+                node.y.value(),
+                node.border,
+            );
             node.retarget(
                 self.hover.as_deref() == Some(&node.definition.key),
                 self.pressed.as_deref() == Some(&node.definition.key),
                 focus[index],
             )?;
-            self.dirty |= before != (node.color.value(), node.x.value(), node.y.value());
+            self.dirty |= before
+                != (
+                    node.color.value(),
+                    node.x.value(),
+                    node.y.value(),
+                    node.border,
+                );
         }
         Ok(())
     }
@@ -2036,6 +2697,28 @@ impl InteractiveScene {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hover_state_switches_the_border() -> Result<()> {
+        let line = |v: f32| json!({"width":1,"color":[v,v,v,1]});
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"r","kind":"rect","bounds":[0,0,20,20],"input":true,
+            "border":line(0.2),"states":{"hover":{"border":line(0.8)}}}),
+        ])?;
+        let red = |scene: &InteractiveScene| scene.nodes[0].border.map(|line| line.color[0]);
+        assert_eq!(red(&scene), Some(0.2));
+        scene.pointer(PointerKind::Move, 5.0, 5.0);
+        assert_eq!(red(&scene), Some(0.8));
+        scene.pointer(PointerKind::Move, 50.0, 50.0);
+        assert_eq!(red(&scene), Some(0.2));
+        assert!(
+            InteractiveScene::new()
+                .apply(&[json!({"key":"g","kind":"group","states":{"hover":{"border":line(0.8)}}})])
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn text_nodes_name_their_font() -> Result<()> {
         let text = |family: &str, weight: u32| {

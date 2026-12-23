@@ -139,6 +139,8 @@
             ;; The renderer never stores a rejected seq, so the latest one is reused; otherwise
             ;; loops gating on applied = seq, and input matching ui-seq, would stall for good.
             ((equal? (ui-field message "status") "rejected")
+             (format (current-error-port) "UI channel ~a rejected seq ~a: ~s\n"
+                     (ui-channel client) (car candidate) (ui-field message "reason"))
              (rollback! client)
              (when (= (car candidate) (ui-seq client)) (set-ui-seq! client (ui-applied-seq client))))))))
     (when message (flush-queued! client))
@@ -223,14 +225,26 @@
                           (if (eq? data unchanged) '() `((data . ,data))))))
 
 ;; (UPSERT . REMOVE) vectors turning node array OLD into NEW, compared by key and structure.
+;; Array order is paint order and new keys append, so from the first key out of place on,
+;; every node is removed and sent again in order.
 (define (ui-diff old new)
-  (let ((before (key-table old)) (after (key-table new)))
-    (cons (list->vector (filter (lambda (node) (not (equal? (hash-ref before (ui-field node "key")) node)))
-                                (vector->list new)))
-          (list->vector (filter-map (lambda (node)
-                                      (let ((key (ui-field node "key")))
-                                        (and (not (hash-ref after key)) key)))
-                                    (vector->list old))))))
+  (let* ((before (key-table old)) (after (key-table new))
+         (key-of (lambda (node) (ui-field node "key")))
+         (changed? (lambda (node) (not (equal? (hash-ref before (key-of node)) node))))
+         (gone (filter-map (lambda (node) (and (not (hash-ref after (key-of node))) (key-of node)))
+                           (vector->list old)))
+         (retained (filter-map (lambda (node) (and (hash-ref after (key-of node)) (key-of node)))
+                               (vector->list old))))
+    (let loop ((nodes (vector->list new)) (retained retained) (upsert '()))
+      (cond
+        ((null? retained)
+         (cons (list->vector (append (reverse upsert) nodes)) (list->vector gone)))
+        ((and (pair? nodes) (equal? (key-of (car nodes)) (car retained)))
+         (loop (cdr nodes) (cdr retained)
+               (if (changed? (car nodes)) (cons (car nodes) upsert) upsert)))
+        (else
+         (cons (list->vector (append (reverse upsert) nodes))
+               (list->vector (append gone retained))))))))
 (define (ui-in-flight? client) (pair? (ui-pending client)))
 
 ;; One patch stays in flight: a rejection then rolls the mirror back to exactly what the renderer

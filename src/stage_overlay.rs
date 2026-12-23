@@ -89,6 +89,8 @@ const MAX_INLINE_PNG: usize = 512 * 1024;
 /// Base64 across the full screenshot and every crop; keeps an inspect reply under `MAX_REPLY`.
 const MAX_INLINE_TOTAL: usize = 896 * 1024;
 const MAX_REPLY: usize = 1024 * 1024;
+/// Exit status `--stage-escape-status` reports when Escape closed the overlay.
+pub const ESCAPE_STATUS: i32 = 10;
 const NOMINAL_SIZE: (u32, u32) = (1920, 1080);
 
 #[derive(Clone, Debug)]
@@ -667,7 +669,14 @@ pub fn input_rects(data: Option<&Value>, logical: (u32, u32)) -> Option<Vec<[i32
     (!out.is_empty()).then_some(out)
 }
 
-fn keyboard_for(rects: Option<&Vec<[i32; 4]>>) -> KeyboardInteractivity {
+fn keyboard_for(data: Option<&Value>, rects: Option<&Vec<[i32; 4]>>) -> KeyboardInteractivity {
+    if data
+        .and_then(|data| data.get("keyboard"))
+        .and_then(Value::as_str)
+        == Some("none")
+    {
+        return KeyboardInteractivity::None;
+    }
     match rects {
         None => KeyboardInteractivity::Exclusive,
         Some(list) if list.is_empty() => KeyboardInteractivity::None,
@@ -957,7 +966,10 @@ pub(crate) fn wheel(
     steps: [f64; 2],
 ) -> Wheel {
     let pixels = crate::interactive::wheel_pixels(steps[1], delta[1]);
-    if scene.scroll(position.0 as f32, position.1 as f32, pixels) {
+    let notches = pixels / crate::interactive::SCROLL_STEP;
+    if scene.graph_wheel(position.0 as f32, position.1 as f32, notches)
+        || scene.scroll(position.0 as f32, position.1 as f32, pixels)
+    {
         return Wheel::Scrolled;
     }
     let Some(rendered) = rendered else {
@@ -1095,12 +1107,16 @@ struct Stage {
     presented: Option<Rendered>,
     frames: u64,
     frame_pending: bool,
+    /// The next slow frame while only idle animation runs.
+    idle_deadline: Option<Instant>,
+    graph_cursor: Option<crate::graph::Cursor>,
     last_frame: Option<Instant>,
     started: Instant,
     errors: VecDeque<(u64, String)>,
     show_waiters: Vec<mpsc::SyncSender<Value>>,
     exit: bool,
     exit_on_hide: bool,
+    escaped: bool,
     show_with_scene: bool,
     inspection: Option<PendingInspection>,
     inspection_wake: UnixStream,
@@ -1415,7 +1431,7 @@ impl Stage {
                     input_rects(data, (u32::MAX, u32::MAX))
                 };
                 layer.set_keyboard_interactivity(if self.transparent {
-                    keyboard_for(requested.as_ref())
+                    keyboard_for(data, requested.as_ref())
                 } else {
                     KeyboardInteractivity::Exclusive
                 });
@@ -1478,6 +1494,7 @@ impl Stage {
         self.visible = None;
         self.invalidate_focus_epoch();
         self.frame_pending = false;
+        self.idle_deadline = None;
         self.pointer_inside = false;
         self.send_viewport();
         for waiter in self.show_waiters.drain(..) {
@@ -1648,7 +1665,7 @@ impl Stage {
             return;
         }
         // A pass-through overlay must not hold the keyboard while the pointer works the desktop.
-        layer.set_keyboard_interactivity(keyboard_for(rects.as_ref()));
+        layer.set_keyboard_interactivity(keyboard_for(data, rects.as_ref()));
         let wl = visible.role.wl_surface();
         match &rects {
             None => wl.set_input_region(None),
@@ -1680,7 +1697,46 @@ impl Stage {
         Ok(())
     }
 
+    fn tick_idle(&mut self) {
+        if self.idle_deadline.is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+        self.idle_deadline = None;
+        if let Err(error) = self.advance() {
+            self.record_error(format!("idle clock failed: {error}"));
+        }
+        self.draw();
+    }
+
+    fn flush_graph_events(&mut self) {
+        let events = self.interactive.take_graph_events();
+        let Some(state) = self.channel_state.clone().filter(|s| s.connected) else {
+            return;
+        };
+        for (key, event) in events {
+            let mut fields = serde_json::Map::from_iter([
+                ("action".into(), json!(event.action)),
+                ("node".into(), json!(event.node)),
+                ("zoom".into(), json!(event.zoom)),
+            ]);
+            if let Some(near) = event.near {
+                fields.insert("near".into(), json!(near));
+            }
+            if let Some(id) = event.command_id {
+                fields.insert("command_id".into(), json!(id));
+            }
+            let extra = self.extra(&state, fields);
+            if !self
+                .channel_listener
+                .send_input_event(&state, &key, "graph", (0.0, 0.0), &extra)
+            {
+                self.record_error(format!("graph {} for {key} not delivered", event.action));
+            }
+        }
+    }
+
     fn draw(&mut self) {
+        self.flush_graph_events();
         if let Err(error) = self.draw_frame() {
             self.record_error(format!("render failed: {error:#}"));
         }
@@ -1706,6 +1762,7 @@ impl Stage {
         };
         let view = frame.texture.create_view(&Default::default());
         if self.transparent {
+            self.renderer.retain_images(&scene);
             self.renderer.draw_with_clear(
                 &self.gpu,
                 &view,
@@ -1716,7 +1773,9 @@ impl Stage {
         } else {
             self.renderer.draw(&self.gpu, &view, &scene, size)?;
         }
-        let animating = self.interactive.is_active();
+        let idle = self.interactive.idle_interval();
+        self.idle_deadline = idle.map(|interval| started + interval);
+        let animating = idle.is_none() && self.interactive.is_active();
         if animating && !self.frame_pending {
             self.frame_pending = true;
             visible
@@ -1905,6 +1964,19 @@ impl Stage {
             self.send_key_press("Escape", &mods, repeat);
             return;
         }
+        let captured = match event.keysym {
+            Keysym::Tab | Keysym::ISO_Left_Tab => Some("Tab"),
+            Keysym::Escape => Some("Escape"),
+            _ => None,
+        };
+        if let Some(name) = captured
+            && self.interactive.captures_key(name)
+        {
+            if !(repeat && name == "Escape") {
+                self.send_key_press(name, &mods, repeat);
+            }
+            return;
+        }
         match translate_for_role(
             event.keysym,
             event.utf8.as_deref(),
@@ -1913,7 +1985,10 @@ impl Stage {
             self.interactive.focused_role(),
         ) {
             KeyAction::Ignore => {}
-            KeyAction::Hide => self.hide(),
+            KeyAction::Hide => {
+                self.escaped = true;
+                self.hide();
+            }
             KeyAction::Focus { reverse } => {
                 if repeat {
                     return;
@@ -2030,6 +2105,22 @@ impl Stage {
             .interactive
             .pointer(kind, position.0 as f32, position.1 as f32);
         self.refresh_focus_epoch();
+        let graph_cursor = self.interactive.graph_cursor();
+        if graph_cursor != self.graph_cursor {
+            self.graph_cursor = graph_cursor;
+            let icon = match graph_cursor {
+                Some(crate::graph::Cursor::Pointer) => CursorIcon::Pointer,
+                Some(crate::graph::Cursor::Grabbing) => CursorIcon::Grabbing,
+                Some(crate::graph::Cursor::Default) | None => CursorIcon::Default,
+            };
+            let result = self
+                .pointer
+                .as_ref()
+                .map(|(_, pointer)| pointer.set_cursor(&self._connection, icon));
+            if let Some(Err(error)) = result {
+                self.record_error(format!("Cannot set pointer cursor: {error}"));
+            }
+        }
         if let Some(hover) = events
             .iter()
             .rev()
@@ -2356,6 +2447,7 @@ impl PointerHandler for Stage {
             }
             if matches!(event.kind, PointerEventKind::Enter { .. }) {
                 self.pointer_inside = true;
+                self.graph_cursor = None;
                 let result = self
                     .pointer
                     .as_ref()
@@ -2363,6 +2455,10 @@ impl PointerHandler for Stage {
                 if let Some(Err(error)) = result {
                     self.record_error(format!("Cannot set pointer cursor: {error}"));
                 }
+            }
+            if matches!(event.kind, PointerEventKind::Release { button: 0x111, .. }) {
+                self.context_event(event.position);
+                continue;
             }
             let kind = match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -2379,6 +2475,27 @@ impl PointerHandler for Stage {
             if let Some(kind) = kind {
                 self.pointer_event(kind, event.position);
             }
+        }
+    }
+}
+
+impl Stage {
+    fn context_event(&mut self, (x, y): (f64, f64)) {
+        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+            return;
+        };
+        if let Some(key) = self.interactive.input_at(x as f32, y as f32)
+            && !self.channel_listener.send_input(
+                &state.channel,
+                state.epoch,
+                state.seq,
+                &key,
+                "context",
+                x,
+                y,
+            )
+        {
+            self.record_error(format!("Input delivery unavailable for {key}"));
         }
     }
 }
@@ -2632,7 +2749,8 @@ impl ShmHandler for Stage {
     }
 }
 
-pub fn run(options: StageOptions) -> Result<()> {
+/// Shows the overlay until it exits; true when Escape closed it.
+pub fn run(options: StageOptions) -> Result<bool> {
     prepare_socket(&options.channel_socket)?;
     let shutdown = Shutdown::new()?;
     let channel_listener =
@@ -2745,12 +2863,15 @@ pub fn run(options: StageOptions) -> Result<()> {
         presented: None,
         frames: 0,
         frame_pending: false,
+        idle_deadline: None,
+        graph_cursor: None,
         last_frame: None,
         started: Instant::now(),
         errors: VecDeque::new(),
         show_waiters: Vec::new(),
         exit: false,
         exit_on_hide: options.exit_on_hide,
+        escaped: false,
         show_with_scene: options.show_with_scene,
         inspection: None,
         inspection_wake,
@@ -2777,6 +2898,7 @@ pub fn run(options: StageOptions) -> Result<()> {
             break;
         }
         stage.fire_repeats();
+        stage.tick_idle();
         let Some(guard) = events.prepare_read() else {
             continue;
         };
@@ -2822,7 +2944,13 @@ pub fn run(options: StageOptions) -> Result<()> {
                 revents: 0,
             },
         ];
-        let timeout = stage.repeater.deadline().map_or(-1, |at| {
+        let deadline = stage
+            .repeater
+            .deadline()
+            .into_iter()
+            .chain(stage.idle_deadline)
+            .min();
+        let timeout = deadline.map_or(-1, |at| {
             at.saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(1000) as i32
@@ -2855,7 +2983,7 @@ pub fn run(options: StageOptions) -> Result<()> {
         }
     }
     eprintln!("stage_frames={}", stage.frames);
-    Ok(())
+    Ok(stage.escaped && stage.exit)
 }
 
 /// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
@@ -2894,6 +3022,7 @@ pub fn snapshot_scrolled(
     let mut scene = InteractiveScene::with_assets(assets);
     scene.set_scale(scale);
     scene.apply(nodes)?;
+    scene.settle();
     for (key, pixels) in scrolls {
         ensure!(
             scene.scroll_to(key, *pixels),
@@ -2989,11 +3118,21 @@ mod tests {
         assert!(!follows_nodes(None));
         let rects = input_rects(Some(&json!({"input_region": "none"})), (10, 10));
         assert_eq!(rects, Some(Vec::new()));
-        assert_eq!(keyboard_for(rects.as_ref()), KeyboardInteractivity::None);
-        assert_eq!(keyboard_for(None), KeyboardInteractivity::Exclusive);
         assert_eq!(
-            keyboard_for(Some(&vec![[0, 0, 1, 1]])),
+            keyboard_for(None, rects.as_ref()),
+            KeyboardInteractivity::None
+        );
+        assert_eq!(keyboard_for(None, None), KeyboardInteractivity::Exclusive);
+        assert_eq!(
+            keyboard_for(None, Some(&vec![[0, 0, 1, 1]])),
             KeyboardInteractivity::OnDemand
+        );
+        assert_eq!(
+            keyboard_for(
+                Some(&json!({"keyboard": "none"})),
+                Some(&vec![[0, 0, 1, 1]])
+            ),
+            KeyboardInteractivity::None
         );
     }
 

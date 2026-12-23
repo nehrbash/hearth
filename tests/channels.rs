@@ -193,6 +193,75 @@ fn ownership_input_receipts_and_subscriptions_are_channel_scoped() -> Result<()>
 }
 
 #[test]
+fn a_key_removed_and_upserted_in_one_patch_moves_to_the_end() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    client.send(json!({"type":"baseline","channel":"ui","epoch":1,"seq":1,"nodes":[node("a"),node("b")],"data":{}}))?;
+    assert_eq!(client.read()?["status"], "applied");
+    client.send(json!({"type":"patch","channel":"ui","epoch":1,"seq":2,"upsert":[node("new"),node("a")],"remove":["a"]}))?;
+    assert_eq!(client.read()?["status"], "applied");
+    let state = latest(&listener, |state| {
+        state.channels.get("ui").is_some_and(|ui| ui.seq == 2)
+    })?;
+    let keys: Vec<_> = state.channels["ui"]
+        .nodes
+        .iter()
+        .map(|node| node["key"].clone())
+        .collect();
+    assert_eq!(keys, ["b", "new", "a"]);
+    Ok(())
+}
+
+#[test]
+fn typing_against_an_older_scene_is_delivered() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    assert_eq!(client.baseline("desktop", 4, 1)?["status"], "applied");
+    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
+    let old = old.channels["desktop"].clone();
+    assert_eq!(client.baseline("desktop", 4, 2)?["status"], "applied");
+    latest(&listener, |state| state.channels["desktop"].seq == 2)?;
+    assert!(listener.send_input_event(&old, "button", "text", (0.0, 0.0), &json!({"text":"x"})));
+    assert_eq!(client.read()?["text"], "x");
+    Ok(())
+}
+
+#[test]
+fn input_is_accepted_while_scenes_are_being_published() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    assert_eq!(client.baseline("desktop", 1, 1)?["status"], "applied");
+    let state = latest(&listener, |state| state.channels.contains_key("desktop"))?;
+    let state = state.channels["desktop"].clone();
+    let mut busy = Client::connect(&path)?;
+    let publisher = std::thread::spawn(move || -> Result<()> {
+        for seq in 1..=400 {
+            busy.baseline("other", 1, seq)?;
+        }
+        Ok(())
+    });
+    let mut refused = 0;
+    while !publisher.is_finished() {
+        for _ in 0..50 {
+            refused += u32::from(!listener.send_viewport(&state, (10, 10), 1, true));
+        }
+        while client.read()?["type"] != "viewport" {}
+        for _ in 1..50 {
+            client.read()?;
+        }
+    }
+    publisher.join().expect("publisher")?;
+    assert_eq!(refused, 0);
+    Ok(())
+}
+
+#[test]
 fn superseded_advisory_input_is_dropped_but_stale_activation_is_rejected() -> Result<()> {
     let directory = Directory::new()?;
     let path = directory.0.join("socket");
@@ -352,7 +421,7 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
     client.send(json!({"type":"hello","major":2,"capabilities":["future-capability"],"required_capabilities":["channels","patch","inspect","input","presented","subscribe","path","layout","flow_order","image_source","letter_spacing"]}))?;
     let reply = client.read()?;
     assert!(reply["session_id"].is_string());
-    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(14));
+    assert_eq!(reply["capabilities"].as_array().map(Vec::len), Some(17));
     assert!(reply["capabilities"].as_array().is_some_and(|c| {
         ["path", "layout", "flow_order", "image_source"]
             .iter()

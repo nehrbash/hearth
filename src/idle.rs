@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command},
 };
 
-pub const USAGE: &str = "hearth-idle [--timeout SECONDS COMMAND [--resume COMMAND]]... [--before-sleep COMMAND]\nCommands run with sh -c. A command still running from its last trigger is not started again.";
+pub const USAGE: &str = "hearth-idle [--timeout SECONDS COMMAND [--resume COMMAND]]... [--before-sleep COMMAND] [--lock COMMAND] [--inhibit-when-audio] [--inhibit-when-charging] [--inhibit-file PATH]\nCommands run with sh -c. A command still running from its last trigger is not started again.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {

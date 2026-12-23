@@ -21,6 +21,11 @@ ImageMagick's `convert` (`HEARTH_CONVERT` overrides it) decodes and scales the
 first frame, so any format it reads works, including SVG. An unreadable image
 or no selection paints the Nocturne background colour and logs the error.
 
+A new selection crossfades over the old one, and the first image fades in from
+the background colour. `--transition MS` sets the duration (default 300, at
+most 5000, 0 switches at once). A mode or scale change repaints without a fade.
+Each output keeps its current image in memory to fade from.
+
 ## Overlays
 
 The config root's `settings.json` may list up to eight images to composite over
