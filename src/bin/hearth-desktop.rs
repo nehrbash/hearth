@@ -544,6 +544,18 @@ fn main() {
         }
         return;
     }
+    if let [flag, class] = arguments.as_slice()
+        && flag == "--class-icon"
+    {
+        match desktop_apps::class_icon(class) {
+            Ok(icon) => println!("{}", serde_json::json!({ "icon": icon })),
+            Err(error) => {
+                eprintln!("hearth-desktop: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     match parse_sources(&arguments).and_then(with_settings) {
         Ok(parsed) => {
             let _ = SOURCES.set(parsed);

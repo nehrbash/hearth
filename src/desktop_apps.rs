@@ -651,6 +651,33 @@ pub fn window_icon(
         .map(small_icon))
 }
 
+/// The icon of the application whose desktop entry claims window class `class`.
+pub fn class_icon(class: &str) -> Result<Option<hearth::icons::Icon>> {
+    ensure!(
+        !class.is_empty() && class.len() <= 256,
+        "Invalid window class"
+    );
+    let inventory = apps()?;
+    let wanted = normalize_app_class(class);
+    let named = inventory
+        .iter()
+        .find(|app| {
+            normalize_app_class(&app.id) == wanted
+                || app
+                    .startup_wm_class
+                    .as_deref()
+                    .is_some_and(|value| normalize_app_class(value) == wanted)
+        })
+        .and_then(|app| app.icon.clone());
+    let lower = class.to_lowercase();
+    Ok(named
+        .as_deref()
+        .into_iter()
+        .chain([class, lower.as_str(), "application-x-executable"])
+        .find_map(|name| hearth::icons::resolve(name, None).ok().flatten())
+        .map(small_icon))
+}
+
 fn find_app_identity<'a>(
     inventory: &'a [DesktopApp],
     id: &str,
