@@ -781,29 +781,18 @@ impl Server {
         }
         .method_timeout(Duration::from_millis(400))
         .build()?;
-        ensure!(
-            matches!(
-                connection.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())?,
-                RequestNameReply::PrimaryOwner
-            ),
-            "Notification service is already owned"
-        );
-        let listener = UnixListener::bind(&config.socket)?;
-        let metadata = fs::symlink_metadata(&config.socket)?;
-        let socket_file = SocketFile {
-            path: config.socket.clone(),
-            identity: (metadata.dev(), metadata.ino()),
-        };
-        fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
         let core = Core {
             state: Arc::new(Mutex::new(state)),
             path: config.state_file,
             bus: connection,
         };
-        core.bus
-            .object_server()
-            .at(OBJECT, Interface(core.clone()))?;
+        let (listener, socket_file) = match core.claim(&config.socket) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                core.release();
+                return Err(error);
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_core = core.clone();
@@ -837,7 +826,7 @@ impl Server {
                 Ok(server)
             }
             Err(error) => {
-                let _ = core.bus.object_server().remove::<Interface, _>(OBJECT);
+                core.release();
                 Err(error.into())
             }
         }
@@ -858,8 +847,39 @@ impl Drop for Server {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        let _ = self.core.bus.object_server().remove::<Interface, _>(OBJECT);
-        let _ = self.core.bus.release_name(NAME);
+        self.core.release();
+    }
+}
+impl Core {
+    /// Serves the object, takes the bus name and binds `socket`; on failure
+    /// the caller must `release`.
+    fn claim(&self, socket: &Path) -> Result<(UnixListener, SocketFile)> {
+        // Clients call as soon as the name has an owner, so the object comes first.
+        self.bus
+            .object_server()
+            .at(OBJECT, Interface(self.clone()))?;
+        ensure!(
+            matches!(
+                self.bus
+                    .request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())?,
+                RequestNameReply::PrimaryOwner
+            ),
+            "Notification service is already owned"
+        );
+        let listener = UnixListener::bind(socket)?;
+        let metadata = fs::symlink_metadata(socket)?;
+        let socket_file = SocketFile {
+            path: socket.to_owned(),
+            identity: (metadata.dev(), metadata.ino()),
+        };
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok((listener, socket_file))
+    }
+    /// The served object holds the connection, so dropping it frees neither.
+    fn release(&self) {
+        let _ = self.bus.object_server().remove::<Interface, _>(OBJECT);
+        let _ = self.bus.release_name(NAME);
     }
 }
 struct Client {
