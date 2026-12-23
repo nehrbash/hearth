@@ -43,7 +43,7 @@ const MAX_STDIN_BYTES: usize = 256 * 1024;
 const MAX_STDERR_LINE: usize = 4096;
 const MAX_WORKERS_FILE: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 64;
-const STALL: Duration = Duration::from_secs(10);
+const DEFAULT_STALL: Duration = Duration::from_secs(10);
 const HELLO_DEADLINE: Duration = Duration::from_secs(2);
 const STOP_TERM_AFTER: Duration = Duration::from_millis(500);
 const STOP_KILL_AFTER: Duration = Duration::from_secs(1);
@@ -727,6 +727,8 @@ impl Conn {
 pub struct HubOptions {
     pub config: Option<PathBuf>,
     pub socket: Option<PathBuf>,
+    /// How long a client's pending output may make no progress; 10 s when unset.
+    pub stall_timeout: Option<Duration>,
 }
 
 pub struct Hub {
@@ -737,6 +739,7 @@ pub struct Hub {
     instance: String,
     listener: UnixListener,
     socket: PathBuf,
+    stall: Duration,
     _lock: fs::File,
 }
 
@@ -857,6 +860,7 @@ impl Hub {
             instance: random_instance()?,
             listener,
             socket,
+            stall: options.stall_timeout.unwrap_or(DEFAULT_STALL),
             _lock: lock,
         };
         for index in 0..hub.services.len() {
@@ -976,7 +980,7 @@ impl Hub {
                 consider(conn.deadline);
             }
             if conn.has_output() {
-                consider(conn.last_progress + STALL);
+                consider(conn.last_progress + self.stall);
             }
         }
         for service in &self.services {
@@ -2023,7 +2027,7 @@ impl Hub {
             .values()
             .filter(|conn| {
                 (!conn.hello && now >= conn.deadline)
-                    || (conn.has_output() && now.duration_since(conn.last_progress) >= STALL)
+                    || (conn.has_output() && now.duration_since(conn.last_progress) >= self.stall)
             })
             .map(|conn| conn.sub)
             .collect();

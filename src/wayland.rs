@@ -247,7 +247,7 @@ impl LayerOptions {
     }
 }
 
-fn parse_stall_timeout(value: &str) -> Result<Option<Duration>> {
+pub fn parse_stall_timeout(value: &str) -> Result<Option<Duration>> {
     if value == "off" {
         return Ok(None);
     }

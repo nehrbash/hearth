@@ -101,10 +101,15 @@ struct Harness {
     dir: PathBuf,
     socket: PathBuf,
     hub: Option<Child>,
+    args: &'static [&'static str],
 }
 
 impl Harness {
     fn start(workers: Value) -> Result<Self> {
+        Self::start_with(workers, &[])
+    }
+
+    fn start_with(workers: Value, args: &'static [&'static str]) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!(
             "hearth-hub-{}-{}",
             std::process::id(),
@@ -136,6 +141,7 @@ impl Harness {
             dir,
             socket,
             hub: None,
+            args,
         };
         harness.hub = Some(harness.spawn_hub()?);
         harness.wait_socket()?;
@@ -148,6 +154,7 @@ impl Harness {
             .arg(self.dir.join("cfg"))
             .arg("--socket")
             .arg(&self.socket)
+            .args(self.args)
             .env("D", &self.dir)
             .stderr(Stdio::null())
             .spawn()
@@ -1156,7 +1163,7 @@ fn a_broken_config_root_still_serves_the_built_ins() -> Result<()> {
 
 #[test]
 fn a_stalled_subscriber_is_cut_off_and_the_others_keep_flowing() -> Result<()> {
-    let harness = Harness::start(standard_workers())?;
+    let harness = Harness::start_with(standard_workers(), &["--stall-timeout", "2s"])?;
     let (mut stalled, _) = harness.hello()?;
     stalled.subscribe_observed("obs")?;
     let (mut healthy, _) = harness.hello()?;
@@ -1175,7 +1182,7 @@ fn a_stalled_subscriber_is_cut_off_and_the_others_keep_flowing() -> Result<()> {
     // The stalled client has not read since it subscribed, so its socket
     // buffer is full and its write has made no progress for the stall window.
     thread::sleep(
-        Duration::from_secs(11)
+        Duration::from_secs(3)
             .checked_sub(started.elapsed())
             .unwrap_or_default(),
     );

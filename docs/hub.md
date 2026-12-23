@@ -8,7 +8,7 @@ global cancels and workers bound to one requester never pass through it; those
 stay private to the panel that spawns them.
 
 ```sh
-hearth-hub [--config DIR] [--socket PATH]
+hearth-hub [--config DIR] [--socket PATH] [--stall-timeout TIME]
 hearth hub-cat SERVICE [--hub PATH]
 ```
 
@@ -455,7 +455,7 @@ reason it stays outside the hub.
 | In-flight actions per service, all subscribers         | 16                                      | `rejected`                                       |
 | Worker stdin queue                                     | 16 lines or 256 KiB                     | `rejected` / `error`                             |
 | Connections                                            | 64                                      | refuse the accept, log                           |
-| Write stall: pending output with no progress           | 10 s                                    | disconnect                                       |
+| Write stall: pending output with no progress           | 10 s, or `--stall-timeout`              | disconnect                                       |
 | `hello` deadline                                       | 2 s                                     | disconnect                                       |
 | Worker stderr                                          | 4 KiB per line, prefixed with the service | truncated                                      |
 | Worker stop                                            | close stdin, 500 ms, SIGTERM, 1 s, SIGKILL |                                               |
