@@ -291,8 +291,13 @@ fn sigterm_reaps_a_blocked_region_selector_and_resumes_private_panel() -> Result
 
     let deadline = Instant::now() + DEADLINE;
     let selector_pid = loop {
-        if let Ok(pid) = fs::read_to_string(&pid_file) {
-            break pid.trim().parse::<u32>()?;
+        // The file exists before the selector has written its pid.
+        if let Ok(pid) = fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u32>()
+        {
+            break pid;
         }
         ensure!(Instant::now() < deadline, "fake selector did not start");
         thread::sleep(Duration::from_millis(10));

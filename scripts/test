@@ -1,0 +1,158 @@
+#!/usr/bin/env -S guile --no-auto-compile -s
+!#
+;; Run the Rust test programs and Guile suites side by side:
+;;   guix shell -m manifest.scm -- scripts/test [--jobs N] [--only TEXT] [--also DIR]
+;; --only keeps the tests whose name contains TEXT; --also adds the suites of a
+;; config root such as Burl's.
+(use-modules (ice-9 format)
+             (ice-9 ftw)
+             (ice-9 match)
+             (ice-9 popen)
+             (ice-9 rdelim)
+             (ice-9 textual-ports)
+             ((ice-9 threads) #:select (total-processor-count))
+             (json)
+             (srfi srfi-1)
+             (srfi srfi-9))
+
+(define root (dirname (dirname (canonicalize-path (current-filename)))))
+(define time-limit "300")
+;; Workers, libraries and tools that live beside the suites and take arguments.
+(define helpers '("fixture" "mock-" "bar_hang" "render-panel" "channel_latency"))
+
+(define-record-type <job>
+  (make-job name gpu? command)
+  job?
+  (name job-name)
+  (gpu? job-gpu?)
+  (command job-command))
+
+(define (seconds) (/ (get-internal-real-time) 1.0 internal-time-units-per-second))
+
+;; Starting several Vulkan devices at once can stall, so programs that open one
+;; share a single lane and run their own tests one at a time.
+(define (uses-gpu? source)
+  (or (string-suffix? "/src/lib.rs" source)
+      (string-contains (call-with-input-file source get-string-all) "Gpu")))
+
+(define (cargo-jobs)
+  "Build the test programs and return a job for each."
+  (let ((port (open-pipe* OPEN_READ "cargo" "test" "--no-run" "--message-format=json")))
+    (let loop ((jobs '()))
+      (let ((line (read-line port)))
+        (if (eof-object? line)
+            (if (eqv? 0 (status:exit-val (close-pipe port)))
+                (reverse jobs)
+                (exit 1))
+            (let* ((message (json-string->scm line))
+                   (program (assoc-ref message "executable"))
+                   (target (assoc-ref message "target")))
+              (loop
+               (if (and (string? program)
+                        (eq? #t (assoc-ref (assoc-ref message "profile") "test")))
+                   (let* ((source (assoc-ref target "src_path"))
+                          (gpu? (->bool (uses-gpu? source))))
+                     (cons (make-job (string-append "rust " (assoc-ref target "name")) gpu?
+                                     (list "env" "-C" root
+                                           (string-append "CARGO_MANIFEST_DIR=" root)
+                                           program
+                                           (string-append "--test-threads=" (if gpu? "1" "4"))))
+                           jobs))
+                   jobs))))))))
+
+(define (suite-jobs directory)
+  "Return a job for each Guile suite in DIRECTORY/tests."
+  (let ((path (string-join (delete-duplicates
+                            (append-map (lambda (dir)
+                                          (list (string-append dir "/scheme")
+                                                (string-append dir "/tests")))
+                                        (list directory root)))
+                           ":")))
+    (map (lambda (file)
+           (make-job (string-append (basename (dirname directory)) "/" (basename directory) " "
+                                    (basename file ".scm"))
+                     #f
+                     (list "env" "-C" directory
+                           (string-append "GUILE_LOAD_PATH=" path ":" (or (getenv "GUILE_LOAD_PATH") ""))
+                           (string-append "HEARTH_TEST_BINARY=" root "/target/debug/hearth")
+                           "guile" "--no-auto-compile" (string-append "tests/" file))))
+         (scandir (string-append directory "/tests")
+                  (lambda (file)
+                    (and (string-suffix? ".scm" file)
+                         (not (any (lambda (part) (string-contains file part)) helpers))))))))
+
+(define (start job log)
+  (let* ((output (open-output-file log))
+         (input (open-input-file "/dev/null"))
+         (pid (spawn "timeout" (cons* "timeout" "--kill-after=5" time-limit (job-command job))
+                     #:input input #:output output #:error output)))
+    (close-port output)
+    (close-port input)
+    pid))
+
+(define (run-jobs jobs width directory)
+  "Run JOBS with at most WIDTH at once and return those that failed."
+  (define (log-of job)
+    (string-append directory "/" (string-map (lambda (c) (if (memv c '(#\space #\/)) #\- c))
+                                             (job-name job))))
+  (let loop ((waiting jobs) (running '()) (failed '()))
+    (let ((next (and (< (length running) width)
+                     (find (lambda (job)
+                             (not (and (job-gpu? job)
+                                       (any (lambda (entry) (job-gpu? (cadr entry))) running))))
+                           waiting))))
+      (cond
+       (next
+        (loop (delete next waiting eq?)
+              (cons (list (start next (log-of next)) next (seconds)) running)
+              failed))
+       ((null? running) (reverse failed))
+       (else
+        (match (waitpid WAIT_ANY)
+          ((pid . status)
+           (match (assv pid running)
+             ((_ job started)
+              (let ((ok? (eqv? 0 (status:exit-val status))))
+                (format #t "~5,1fs ~a ~a~%" (- (seconds) started) (if ok? "ok  " "FAIL")
+                        (job-name job))
+                (unless ok?
+                  (display (call-with-input-file (log-of job) get-string-all)))
+                (force-output)
+                (loop waiting (alist-delete pid running eqv?)
+                      (if ok? failed (cons job failed)))))))))))))
+
+(define (main args)
+  (let parse ((args args)
+              (width (max 1 (quotient (total-processor-count) 2)))
+              (only #f)
+              (roots (list root)))
+    (match args
+      (("--jobs" n . rest) (parse rest (string->number n) only roots))
+      (("--only" text . rest) (parse rest width text roots))
+      (("--also" dir . rest) (parse rest width only (append roots (list (canonicalize-path dir)))))
+      (()
+       (chdir root)
+       (let* ((jobs (append (cargo-jobs) (append-map suite-jobs roots)))
+              (jobs (if only (filter (lambda (job) (string-contains (job-name job) only)) jobs) jobs))
+              (directory (mkdtemp "/tmp/hearth-test-XXXXXX"))
+              (started (seconds))
+              ;; The GPU lane is the longest chain, so it starts first.
+              (failed (call-with-values (lambda () (partition job-gpu? jobs))
+                        (lambda (gpu other) (run-jobs (append gpu other) width directory))))
+              ;; Some tests race real clocks, which a loaded machine loses.
+              (again (if (null? failed) '()
+                         (begin (format #t "Rerunning ~a alone~%" (length failed))
+                                (run-jobs failed 1 directory))))
+              (flaky (lset-difference eq? failed again)))
+         (format #t "~a tests in ~,1fs, ~a failed, ~a flaky~%" (length jobs)
+                 (- (seconds) started) (length again) (length flaky))
+         (for-each (lambda (job) (format #t "  failed ~a~%" (job-name job))) again)
+         (for-each (lambda (job) (format #t "  flaky  ~a~%" (job-name job))) flaky)
+         (if (null? again)
+             (system* "rm" "-r" directory)
+             (format #t "logs: ~a~%" directory))
+         (exit (null? again))))
+      (_ (format (current-error-port) "Usage: test [--jobs N] [--only TEXT] [--also DIR]~%")
+         (exit 2)))))
+
+(main (cdr (command-line)))

@@ -7,14 +7,17 @@ animation; Scheme supplies scene and workspace changes outside the frame loop.
 guix shell -m manifest.scm
 cargo run -- --frames 120
 cargo clippy --all-targets -- -D warnings
-cargo test
+scripts/test
 ```
 
 Development and test builds keep line-number backtraces but disable incremental
 compiler caches to limit disk use. Use `CARGO_PROFILE_DEV_DEBUG=2` when variable
 inspection is needed. Run `cargo clean` after toolchain or build-profile changes
 to remove obsolete artifacts.
-Tests run serially to avoid concurrent Vulkan device initialization stalls.
+`scripts/test` runs the Rust programs and Guile suites in parallel, except those
+that open a Vulkan device, since concurrent initialization can stall. A failed
+test runs again alone and is listed as flaky if it then passes. `--only TEXT`
+selects tests by name. `cargo test` still works and runs serially.
 
 The demo opens a nonexclusive 480×320 layer-shell surface named `hearth` at
 the top right. Without `--frames`, it remains open and redraws on configure;

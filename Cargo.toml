@@ -37,3 +37,7 @@ unwrap_used = "deny"
 [profile.dev]
 debug = "line-tables-only"
 incremental = false
+
+# Unoptimized font shaping and image decoding dominate the tests' run time.
+[profile.dev.package."*"]
+opt-level = 2
