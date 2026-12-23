@@ -176,22 +176,36 @@ fn a_refused_widget_leaves_the_password_field() {
 
 #[test]
 fn side_widgets_keep_clear_of_the_centre() {
-    let nodes = scene(
-        &everything(),
-        &Data::default(),
-        &Theme::default(),
-        1920.0,
-        1080.0,
-        true,
-    );
-    let field = core_layout(1920.0, 1080.0).field;
-    for key in ["w-left", "w-right"] {
-        let bounds = find(&nodes, key).expect("column")["bounds"].clone();
-        let (x, w) = (
-            bounds[0].as_f64().expect("x") as f32,
-            bounds[2].as_f64().expect("w") as f32,
-        );
-        assert!(x + w <= field[0] || x >= field[0] + field[2], "{key}");
+    let (width, height) = (1920.0, 1080.0);
+    let data = Data {
+        players: vec![player("Spotify", PlaybackStatus::Playing)],
+        ..Data::default()
+    };
+    let nodes = scene(&everything(), &data, &Theme::default(), width, height, true);
+    let core = core_layout(width, height);
+    let mut renderer = InteractiveScene::new();
+    renderer.apply(&nodes).expect("valid scene");
+    let mut hits = std::collections::BTreeSet::new();
+    for y in (0..1080).step_by(4) {
+        for x in (0..1920).step_by(4) {
+            let (x, y) = (x as f32, y as f32);
+            let Some(key) = renderer.input_at(x, y) else {
+                continue;
+            };
+            if key.starts_with("w-session-") {
+                let [left, top, w, h] = core.session;
+                assert!(
+                    x >= left && x <= left + w && y >= top && y <= top + h,
+                    "{key} at {x},{y}"
+                );
+            } else {
+                assert!(x < core.field[0] && y > height / 2.0, "{key} at {x},{y}");
+            }
+            hits.insert(key);
+        }
+    }
+    for key in ["w-session-0", "w-session-1", "w-media-play"] {
+        assert!(hits.contains(key), "{key} cannot be clicked");
     }
     assert!(find(&nodes, "w-bogus").is_none());
     let narrow = scene(

@@ -996,7 +996,7 @@ fn centre(look: &Look, width: f32) -> Vec<Value> {
     if !buttons.is_empty() {
         let [x, y, w, h] = core.session;
         let each = (w - 8.0 * (buttons.len() - 1) as f32) / buttons.len() as f32;
-        nodes.push(json!({"key":"w-session","kind":"group","order":6,"bounds":[x, y, w, h]}));
+        nodes.push(json!({"key":"w-session","kind":"group","order":6,"offset":[x, y]}));
         for (index, session) in buttons.iter().enumerate() {
             let ink = if session.danger {
                 look.theme.danger()
@@ -1048,11 +1048,9 @@ pub fn scene(
         ("right", width - MARGIN - side, &config.right),
     ] {
         let parent = format!("w-{column}");
-        nodes.push(
-            json!({"key":parent,"kind":"group","order":5,"bounds":[x, 0, side, height],
-            "offset":[0, 24],"state":if entered { "in" } else { "" },
-            "states":{"in":{"offset":[0, 0]}},"transition_ms":400}),
-        );
+        nodes.push(json!({"key":parent,"kind":"group","order":5,
+            "offset":[x, 24],"state":if entered { "in" } else { "" },
+            "states":{"in":{"offset":[x, 0]}},"transition_ms":400}));
         let mut bottom = height - 32.0;
         for name in names.iter().rev() {
             if !placed.insert(name.as_str()) {
@@ -1066,9 +1064,7 @@ pub fn scene(
                 continue;
             }
             bottom -= h;
-            nodes.push(
-                json!({"key":key,"kind":"group","parent":parent,"bounds":[0, bottom, side, h]}),
-            );
+            nodes.push(json!({"key":key,"kind":"group","parent":parent,"offset":[0, bottom]}));
             nodes.append(&mut children);
             bottom -= GAP;
         }
