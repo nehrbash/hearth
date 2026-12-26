@@ -236,7 +236,7 @@ Occupied sockets show window counts; application-specific icons and popout
 behavior remain separate integrations. Asset provenance and QML capture recipes
 are in [woodland assets](assets/woodland/README.md).
 
-## Scheme scenes and reactive widgets
+## Scheme scenes
 
 ```sh
 cargo run -- --view scene --legacy-listen "$XDG_RUNTIME_DIR/hearth/scene.sock"
@@ -246,11 +246,6 @@ cargo run -- --view scene --state fixtures/scheme-scene.json --snapshot artifact
 
 The `(scene)` module constructs retained scene data for the legacy v1 socket.
 The dedicated widget above uses the v2 keyed protocol. `--view scene` uses a 640×400 demo surface.
-The Rust `SceneBuilder` composes nodes; `BoundScene` connects signals to validated
-scenes. Signals coalesce, unchanged values stay clean, and disposing an owner
-releases its computations. A panicking computation is disposed before unwinding.
-The fixture proves identical Scheme/Rust trees for status, metric and session
-widgets; two PNGs verify a signal-driven update without manual invalidation.
 
 ## Workspace conversations
 

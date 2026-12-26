@@ -45,16 +45,14 @@ use crate::{
     animation_demo::Demo,
     bar_runtime::BarRuntime,
     bar_status::BarStatus,
-    binding::BoundScene,
     gpu::Gpu,
     liveness::{self, Appearance, Heartbeat, Liveness},
     owner::{CommandRequest, OwnerActions},
     owner_panel::{self, OwnerButton},
     panel::{self, Panel},
     protocol::{Snapshot, SnapshotListener, SnapshotStore},
-    reactive::{Runtime, Signal},
     render::{PanelRenderer, Renderer},
-    scene::{Node, Scene},
+    scene::Scene,
     scene_data,
     text::Label,
     workspace_panel,
@@ -626,26 +624,22 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         Some(demo) => Some(demo.scene()?),
         None => options.scene,
     };
-    let bound_scene =
+    let snapshot_scene =
         if matches!(options.view, panel::View::Scene) && !workspace_mode && !channel_mode {
-            let runtime = Runtime::new();
-            let initial = snapshots
+            let nodes = snapshots
                 .current()
                 .map(|snapshot| scene_data::build_nodes(snapshot.scene.as_deref().unwrap_or(&[])))
                 .transpose()?
                 .unwrap_or_default();
-            let nodes = runtime.signal(initial);
-            let input = nodes.clone();
-            let mut bound = BoundScene::new(&runtime, move |context| context.read(&input))?;
-            bound.flush()?;
-            Some((nodes, bound))
+            Some(Scene::new(nodes)?)
         } else {
             None
         };
-    let renderer = (scene.is_some() || bound_scene.is_some() || channel_mode)
+    let renderer = (scene.is_some() || snapshot_scene.is_some() || channel_mode)
         .then(|| Renderer::new(&gpu, config.format));
-    let panel_renderer = ((zones_mode || workspace_mode || channel_mode) && bound_scene.is_none())
-        .then(|| PanelRenderer::new(&gpu, config.format));
+    let panel_renderer = ((zones_mode || workspace_mode || channel_mode)
+        && snapshot_scene.is_none())
+    .then(|| PanelRenderer::new(&gpu, config.format));
     let mut app = App {
         channel_listener,
         geometry,
@@ -692,7 +686,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         gpu,
         config,
         scene,
-        bound_scene,
+        snapshot_scene,
         animation,
         last_frame: None,
         frame_pending: false,
@@ -916,7 +910,7 @@ struct App {
     gpu: Gpu,
     config: wgpu::SurfaceConfiguration,
     scene: Option<Scene>,
-    bound_scene: Option<(Signal<Vec<Node>>, BoundScene)>,
+    snapshot_scene: Option<Scene>,
     renderer: Option<Renderer>,
     panel_renderer: Option<PanelRenderer>,
     panel: Option<Panel>,
@@ -1568,7 +1562,7 @@ impl App {
         let Some(snapshot) = listener.take_latest() else {
             return Ok(());
         };
-        if let Some((input, bound)) = &mut self.bound_scene {
+        if let Some(scene) = &mut self.snapshot_scene {
             let nodes = match scene_data::build_nodes(snapshot.scene.as_deref().unwrap_or(&[])) {
                 Ok(nodes) => nodes,
                 Err(error) => {
@@ -1580,13 +1574,11 @@ impl App {
                 eprintln!("snapshot rejected: {error}");
                 return Ok(());
             }
-            input.set(nodes);
-            let stats = bound.flush()?;
-            let changed = bound.take_damage();
+            scene.replace(nodes)?;
+            let changed = scene.take_damage();
             eprintln!(
-                "scene_snapshot revision={} computations={} changed={changed}",
-                snapshot.revision,
-                stats.effects + stats.memos
+                "scene_snapshot revision={} changed={changed}",
+                snapshot.revision
             );
             if changed && self.configured {
                 self.draw(qh);
@@ -1645,14 +1637,14 @@ impl App {
             .get_current_texture()
             .context("Cannot acquire surface texture")?;
         let view = frame.texture.create_view(&Default::default());
-        if let (Some((_, bound)), Some(renderer)) = (&mut self.bound_scene, &mut self.renderer) {
+        if let (Some(scene), Some(renderer)) = (&mut self.snapshot_scene, &mut self.renderer) {
             renderer.draw(
                 &self.gpu,
                 &view,
-                bound.scene(),
+                scene,
                 [self.config.width, self.config.height],
             )?;
-            bound.take_damage();
+            scene.take_damage();
         } else if let (Some(panel), Some(renderer)) = (&self.panel, &mut self.panel_renderer) {
             renderer.draw(
                 &self.gpu,
