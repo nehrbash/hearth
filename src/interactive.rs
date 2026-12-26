@@ -9,7 +9,9 @@ use crate::{
     },
     scene_data::TextOverflow,
     shader_node::{MAX_PARAMS, ShaderFrame, ShaderSpec},
-    shape_render::{CurveWire, Gradient, MAX_CURVES, Shape},
+    shape_render::{
+        Blob, BlobRect, BlobSpec, CurveWire, Gradient, MAX_BLOB_RECTS, MAX_CURVES, Shape,
+    },
     text::{Font, Label, Overflow},
 };
 use anyhow::{Result, ensure};
@@ -35,6 +37,7 @@ enum Kind {
     GraphNode,
     Curves,
     Shader,
+    Blob,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -84,6 +87,7 @@ enum Extra {
     Anchor(Box<AnchorTo>),
     Curves(Arc<[CurveWire]>),
     Shader(Box<ShaderSpec>),
+    Blob(Box<BlobSpec>),
 }
 
 fn parse_extra(kind: &Kind, value: &Value) -> Result<Extra> {
@@ -114,6 +118,11 @@ fn parse_extra(kind: &Kind, value: &Value) -> Result<Extra> {
             let spec = ShaderSpec::deserialize(field("shader")?)?;
             spec.validate()?;
             Extra::Shader(Box::new(spec))
+        }
+        Kind::Blob => {
+            let spec = BlobSpec::deserialize(value)?;
+            spec.validate()?;
+            Extra::Blob(Box::new(spec))
         }
         Kind::Group => match value.get("anchor_to").filter(|v| !v.is_null()) {
             Some(anchor) => Extra::Anchor(Box::new(AnchorTo::deserialize(anchor)?)),
@@ -154,7 +163,7 @@ fn check_extra(
                 graph(key)?;
             }
         }
-        Extra::None | Extra::Model(_) | Extra::Curves(_) => {}
+        Extra::None | Extra::Model(_) | Extra::Curves(_) | Extra::Blob(_) => {}
     }
     Ok(())
 }
@@ -589,7 +598,7 @@ fn stats_entries() -> usize {
     PATH_STATS.lock().map(|t| t.len()).unwrap_or_default()
 }
 
-/// Tessellation kept with its node; reused until the shape, scale or colour changes.
+/// Tessellation kept with its node; reused until the shape or scale changes.
 type CachedPath = (PathShape, f32, [f32; 4], PathData);
 #[derive(Clone, Default)]
 struct PathCache(Arc<Mutex<Option<CachedPath>>>);
@@ -602,9 +611,11 @@ impl PathCache {
         if let Some((cached, s, c, path)) = slot.as_ref()
             && cached == shape
             && *s == scale
-            && *c == color
         {
-            return Ok(path.clone());
+            if *c == color {
+                return Ok(path.clone());
+            }
+            return path.with_colors(color, color);
         }
         let path = shape.build(scale, color)?;
         *slot = Some((shape.clone(), scale, color, path.clone()));
@@ -872,7 +883,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
             node.key
         );
         ensure!(
-            !matches!(node.kind, Kind::Graph | Kind::Shader)
+            !matches!(node.kind, Kind::Graph | Kind::Shader | Kind::Blob)
                 || node.layout.is_some()
                 || (node.bounds[2] > 0.0 && node.bounds[3] > 0.0),
             "node {}: bounds must be positive",
@@ -1333,6 +1344,8 @@ struct Retained {
     y: Prop<f64>,
     /// Switches with the state; borders do not tween.
     border: Option<graph::Line>,
+    /// Rects Rust adds to a blob's declared ones; they survive patches.
+    blob_rects: Vec<BlobRect>,
 }
 impl Borrow<Definition> for Retained {
     fn borrow(&self) -> &Definition {
@@ -1346,6 +1359,7 @@ impl Retained {
         Ok(Self {
             definition,
             border,
+            blob_rects: Vec::new(),
             image,
             extra: Extra::None,
             textures: Vec::new(),
@@ -1501,6 +1515,8 @@ pub struct InteractiveScene {
     graphs: BTreeMap<String, Graph>,
     programs: BTreeMap<String, Program>,
     clock: f32,
+    /// Moves everything painted; nonzero only while an offset scene is collected.
+    shift: [f32; 2],
     /// The graph under the pointer, and the one holding a press.
     graph_over: Option<String>,
     graph_held: Option<String>,
@@ -1915,7 +1931,7 @@ impl InteractiveScene {
                 None => break,
             }
         }
-        let mut offset = [0.0f32; 2];
+        let mut offset = self.shift;
         for &at in chain.iter().skip(1).rev() {
             let node = &self.nodes[at];
             let [ox, oy] = self.origin(at);
@@ -1931,6 +1947,64 @@ impl InteractiveScene {
             offset[0] + node.x.value() as f32 + x,
             offset[1] + node.y.value() as f32 + y,
         ]
+    }
+
+    /// Where a node is painted now, in logical surface pixels and not cut to scroll clips.
+    /// `None` when `key` is absent or its group is hidden with the graph node it is pinned to.
+    pub fn node_rect(&self, key: &str) -> Option<[f32; 4]> {
+        let find = |key: &str| self.nodes.iter().position(|n| n.definition.key == key);
+        let target = find(key)?;
+        let mut chain = vec![target];
+        let mut parent = self.nodes[target].definition.parent.as_deref();
+        while let Some(key) = parent {
+            let index = find(key)?;
+            chain.push(index);
+            parent = self.nodes[index].definition.parent.as_deref();
+        }
+        let mut offset = [0.0f32; 2];
+        for &index in chain.iter().rev() {
+            let node = &self.nodes[index];
+            let moved = [
+                offset[0] + node.x.value() as f32,
+                offset[1] + node.y.value() as f32,
+            ];
+            let moved = self.placed(index, moved)?;
+            if index == target {
+                let [x, y, width, height] = self.geometry(index);
+                return Some([moved[0] + x, moved[1] + y, width, height]);
+            }
+            let [x, y] = self.origin(index);
+            offset = [moved[0] + x, moved[1] + y];
+            if scrolls(&node.definition) {
+                offset[1] -= self.scroll_offset(index);
+            }
+        }
+        None
+    }
+
+    /// Replaces the rects given to the last call; the ones the node declares stay. Each is
+    /// `([x, y, w, h], radius)` in the coordinates of the blob's `bounds`. Invalid rects and
+    /// those past [`MAX_BLOB_RECTS`] are left out. Returns false, changing nothing, when `key`
+    /// names no blob.
+    pub fn set_blob_rects(&mut self, key: &str, rects: &[([f32; 4], f32)]) -> bool {
+        let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.definition.key == key && node.definition.kind == Kind::Blob)
+        else {
+            return false;
+        };
+        let rects: Vec<BlobRect> = rects
+            .iter()
+            .map(|&(bounds, radius)| BlobRect { bounds, radius })
+            .filter(BlobRect::valid)
+            .take(MAX_BLOB_RECTS)
+            .collect();
+        if node.blob_rects != rects {
+            node.blob_rects = rects;
+            self.dirty = true;
+        }
+        true
     }
 
     /// The logical corner a node draws at, given its animated offset from its parent.
@@ -2288,15 +2362,64 @@ impl InteractiveScene {
         rects
     }
     pub fn scene(&self) -> Result<Scene> {
+        Scene::new(self.painted()?)
+    }
+
+    /// The scene moved by `offset`, cut to `clip` and faded as one group, for sliding a whole
+    /// panel out of an edge. Both are in logical surface pixels, and `clip` does not move with
+    /// `offset`. The offset is rounded to whole physical pixels so text, icons and boxes move
+    /// together. An `opacity` below 1 costs an offscreen target; pass a tight `clip` with it.
+    pub fn scene_offset_clip(
+        &mut self,
+        offset: [f32; 2],
+        clip: Option<Bounds>,
+        opacity: f32,
+    ) -> Result<Scene> {
+        ensure!(
+            bounded(&offset) && opacity.is_finite(),
+            "Invalid scene offset or opacity"
+        );
+        let scale = self.scale();
+        self.shift = offset.map(|v| (v * scale).round() / scale);
+        let painted = self.painted();
+        self.shift = [0.0; 2];
+        let mut nodes = painted?;
+        if opacity < 1.0 {
+            nodes = vec![Node::Fade {
+                opacity: opacity.max(0.0),
+                children: nodes,
+            }];
+        }
+        if let Some(clip) = clip {
+            nodes = vec![Node::Clip {
+                bounds: Bounds::new(
+                    clip.x * scale,
+                    clip.y * scale,
+                    clip.width.max(0.0) * scale,
+                    clip.height.max(0.0) * scale,
+                ),
+                children: nodes,
+            }];
+        }
+        Scene::new(nodes)
+    }
+
+    fn painted(&self) -> Result<Vec<Node>> {
+        // `moving` marks nodes whose position changes from frame to frame.
         fn collect(
             scene: &InteractiveScene,
             parent: Option<&str>,
             offset: [f32; 2],
+            moving: bool,
             output: &mut Vec<Node>,
         ) -> Result<()> {
             for &index in scene.children(parent) {
                 let node = &scene.nodes[index];
                 let definition = &node.definition;
+                let moving = moving
+                    || node.x.is_active()
+                    || node.y.is_active()
+                    || matches!(node.extra, Extra::Anchor(_));
                 let offset = [
                     offset[0] + node.x.value() as f32,
                     offset[1] + node.y.value() as f32,
@@ -2371,6 +2494,19 @@ impl InteractiveScene {
                             output.push(Node::Shapes(shapes.into()));
                         }
                     }
+                    Kind::Blob => {
+                        if let Extra::Blob(spec) = &node.extra {
+                            let mut spec = (**spec).clone();
+                            spec.rects.extend(&node.blob_rects);
+                            let [left, top, w, h] = scene.geometry(index);
+                            let blob = Blob {
+                                bounds: Bounds::new(left, top, w, h),
+                                color,
+                                spec,
+                            };
+                            output.push(Node::Blob(Arc::new(blob.placed(offset, s))));
+                        }
+                    }
                     Kind::Shader => {
                         if let Extra::Shader(spec) = &node.extra {
                             let program = scene.programs.get(&definition.key);
@@ -2401,7 +2537,7 @@ impl InteractiveScene {
                             &definition.text,
                             [x, y, width, height],
                             definition.font_size * s,
-                            color.map(|v| (v * 255.0).round() as u8),
+                            graph::srgb_bytes(color),
                         )
                         .with_family(definition.font().family);
                         label.weight = definition.font().weight;
@@ -2417,6 +2553,7 @@ impl InteractiveScene {
                                 scene,
                                 Some(&definition.key),
                                 [offset[0] + ox, offset[1] + oy - scene.scroll_offset(index)],
+                                moving,
                                 &mut children,
                             )?;
                             output.push(Node::Clip {
@@ -2428,6 +2565,7 @@ impl InteractiveScene {
                                 scene,
                                 Some(&definition.key),
                                 [offset[0] + ox, offset[1] + oy],
+                                moving,
                                 output,
                             )?
                         }
@@ -2440,9 +2578,15 @@ impl InteractiveScene {
                         let path = node.mesh.get(shape, s, color).map_err(|error| {
                             anyhow::anyhow!("path node {}: {error:#}", definition.key)
                         })?;
+                        // An icon at rest between pixels would blur the edges drawn on its grid.
+                        let at = if moving {
+                            [x, y]
+                        } else {
+                            [x.round(), y.round()]
+                        };
                         // Group moves the cached mesh without re-tessellating; Clip confines strokes.
                         output.push(Node::Group {
-                            offset: [x, y],
+                            offset: at,
                             children: vec![Node::Clip {
                                 bounds: Bounds::new(0.0, 0.0, width, height),
                                 children: vec![Node::Path(path)],
@@ -2476,8 +2620,8 @@ impl InteractiveScene {
             Ok(())
         }
         let mut output = Vec::new();
-        collect(self, None, [0.0; 2], &mut output)?;
-        Scene::new(output)
+        collect(self, None, self.shift, false, &mut output)?;
+        Ok(output)
     }
     pub fn input_at(&self, x: f32, y: f32) -> Option<String> {
         self.topmost(x, y, InputMode::activates)
@@ -3196,9 +3340,10 @@ mod tests {
         nodes[1]["color"] = serde_json::json!([0, 1, 0, 1]);
         scene.apply(&nodes)?;
         scene.advance(Seconds::new(1.0)?);
+        let green = mesh(&scene, "a");
         assert!(
-            !mesh(&scene, "a").same_mesh(&scaled),
-            "colour is baked into the mesh"
+            green.same_mesh(&scaled) && green != scaled,
+            "recolouring keeps the mesh"
         );
         nodes[1]["path"] = serde_json::json!({"commands":[["M",0,0],["L",9,9]],"stroke":{}});
         let before = mesh(&scene, "a");
@@ -3971,6 +4116,177 @@ mod tests {
         assert!(rects.contains(&[100.0, 0.0, 20.0, 40.0]));
         assert_eq!(rects.len(), 3);
         assert_eq!(scene.input_at(105.0, 5.0), None, "block reports no node");
+        Ok(())
+    }
+    #[test]
+    fn text_colours_are_encoded_from_linear_with_alpha_unchanged() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"t","kind":"text","bounds":[0,0,90,20],"text":"x",
+            "color":[0.5, 0, 1, 0.5]}),
+        ])?;
+        let operations = scene
+            .scene()?
+            .paint_ops(Bounds::new(0.0, 0.0, 100.0, 100.0));
+        let [crate::scene::PaintOp::Text(label)] = operations.as_slice() else {
+            panic!("expected one label")
+        };
+        assert_eq!(label.color, [188, 0, 255, 128]);
+        Ok(())
+    }
+    fn blob_of(scene: &Scene) -> Option<Arc<Blob>> {
+        let view = Bounds::new(0.0, 0.0, 1000.0, 1000.0);
+        scene.paint_ops(view).into_iter().find_map(|op| match op {
+            crate::scene::PaintOp::Blob { blob, .. } => Some(blob),
+            _ => None,
+        })
+    }
+    #[test]
+    fn blob_rects_from_rust_join_the_declared_ones_and_survive_patches() -> Result<()> {
+        let mut nodes = vec![
+            json!({"key":"frame","kind":"blob","bounds":[0,0,400,300],"color":[1,0,0,1],
+                "smoothing":20,"frame":{"inner":[8,8,384,284],"radius":17},
+                "rects":[{"bounds":[10,10,20,20],"radius":4}]}),
+            json!({"key":"box","kind":"rect","bounds":[0,0,5,5]}),
+        ];
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        scene.take_damage();
+        let popup = ([100.0, 0.0, 50.0, 60.0], 12.0);
+        assert!(!scene.set_blob_rects("absent", &[popup]));
+        assert!(!scene.set_blob_rects("box", &[popup]));
+        assert!(!scene.take_damage());
+        assert!(scene.set_blob_rects("frame", &[popup, ([f32::NAN; 4], 0.0)]));
+        assert!(scene.take_damage());
+        assert!(scene.set_blob_rects("frame", &[popup]));
+        assert!(!scene.take_damage(), "the same rects change nothing");
+        nodes[0]["smoothing"] = json!(10);
+        scene.apply(&nodes)?;
+        scene.set_scale(2);
+        let blob = blob_of(&scene.scene()?).expect("blob");
+        assert_eq!(blob.spec.smoothing, 20.0);
+        let rects: Vec<_> = blob.spec.rects.iter().map(|rect| rect.bounds).collect();
+        assert_eq!(
+            rects,
+            [[20.0, 20.0, 40.0, 40.0], [200.0, 0.0, 100.0, 120.0]]
+        );
+        assert!(scene.set_blob_rects("frame", &[]));
+        let blob = blob_of(&scene.scene()?).expect("blob");
+        assert_eq!(blob.spec.rects.len(), 1, "the declared rect stays");
+        assert!(scene.set_blob_rects("frame", &[popup; MAX_BLOB_RECTS + 4]));
+        let blob = blob_of(&scene.scene()?).expect("blob");
+        assert_eq!(blob.spec.rects.len(), 1 + MAX_BLOB_RECTS);
+        nodes[0]["rects"] = json!([{"bounds":[0,0,-1,0]}]);
+        assert!(reason(&nodes).contains("node frame: invalid blob rect"));
+        nodes[0]["rects"] = json!([]);
+        nodes[0]["bounds"] = json!([0, 0, 0, 0]);
+        assert!(reason(&nodes).contains("bounds must be positive"));
+        Ok(())
+    }
+    #[test]
+    fn radial_gradients_parse_beside_linear_ones() -> Result<()> {
+        use crate::shape_render::GradientKind;
+        let rect = |gradient: Value| -> Result<Option<Gradient>> {
+            let mut scene = InteractiveScene::new();
+            scene.apply(&[
+                json!({"key":"r","kind":"rect","bounds":[0,0,40,20],"gradient":gradient}),
+            ])?;
+            Ok(scene.nodes[0].definition.gradient.clone())
+        };
+        let stops = json!([[0, [1, 1, 1, 1]], [1, [1, 1, 1, 0]]]);
+        let kind = |gradient: Option<Gradient>| gradient.map(|g| g.kind);
+        assert_eq!(
+            kind(rect(json!({"kind":"radial","stops":stops}))?),
+            Some(GradientKind::Radial)
+        );
+        assert_eq!(
+            kind(rect(json!({"angle":90,"stops":stops}))?),
+            Some(GradientKind::Linear)
+        );
+        assert!(rect(json!({"kind":"conic","stops":stops})).is_err());
+        assert!(rect(json!({"kind":"radial","stops":[]})).is_err());
+        Ok(())
+    }
+    #[test]
+    fn node_rect_follows_layout_offsets_and_scroll() -> Result<()> {
+        let mut nodes = vec![
+            json!({"key":"outer","kind":"group","offset":[5,7]}),
+            json!({"key":"list","kind":"group","parent":"outer","bounds":[20,30,100,50],
+                "layout":{"direction":"column","overflow":"scroll"}}),
+        ];
+        for i in 0..4 {
+            nodes.push(json!({"key":format!("r{i}"),"kind":"rect","parent":"list",
+                "layout":{"height":30}}));
+        }
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes)?;
+        assert_eq!(scene.node_rect("list"), Some([25.0, 37.0, 100.0, 50.0]));
+        assert_eq!(scene.node_rect("r1"), Some([25.0, 67.0, 100.0, 30.0]));
+        assert!(scene.scroll_to("list", 10.0));
+        assert_eq!(scene.node_rect("r1"), Some([25.0, 57.0, 100.0, 30.0]));
+        assert_eq!(scene.node_rect("absent"), None);
+        Ok(())
+    }
+    #[test]
+    fn an_offset_scene_moves_under_a_fixed_clip_and_fades_as_one() -> Result<()> {
+        use crate::scene::PaintOp;
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[
+            json!({"key":"a","kind":"rect","bounds":[0,0,40,40]}),
+            json!({"key":"b","kind":"rect","bounds":[20,20,40,40]}),
+        ])?;
+        let view = Bounds::new(0.0, 0.0, 200.0, 200.0);
+        let clip = Bounds::new(0.0, 0.0, 50.0, 50.0);
+        let moved = scene.scene_offset_clip([10.4, 0.0], Some(clip), 1.0)?;
+        let quads: Vec<_> = moved.quads(view).iter().map(|quad| quad.bounds).collect();
+        assert_eq!(
+            quads,
+            [
+                Bounds::new(10.0, 0.0, 40.0, 40.0),
+                Bounds::new(30.0, 20.0, 20.0, 30.0)
+            ]
+        );
+        let faded = scene.scene_offset_clip([0.0; 2], Some(clip), 0.5)?;
+        let operations = faded.paint_ops(view);
+        assert!(matches!(
+            operations.as_slice(),
+            [PaintOp::Fade { operations, .. }] if operations.len() == 2
+        ));
+        let hidden = scene.scene_offset_clip([0.0; 2], None, -1.0)?;
+        assert!(hidden.paint_ops(view).is_empty());
+        assert!(scene.scene_offset_clip([f32::NAN, 0.0], None, 1.0).is_err());
+        assert_eq!(
+            scene.scene()?.quads(view)[0].bounds.x,
+            0.0,
+            "nothing stays moved"
+        );
+        Ok(())
+    }
+    #[test]
+    fn paths_rest_on_whole_pixels_and_move_between_them() -> Result<()> {
+        use crate::scene::PaintOp;
+        let offset = |scene: &InteractiveScene| -> Result<[f32; 2]> {
+            let operations = scene
+                .scene()?
+                .paint_ops(Bounds::new(0.0, 0.0, 500.0, 500.0));
+            match operations.as_slice() {
+                [PaintOp::Path { offset, .. }] => Ok(*offset),
+                _ => anyhow::bail!("expected one path"),
+            }
+        };
+        let mut node = path_node("icon", line());
+        node["bounds"] = json!([10.3, 20.6, 200, 100]);
+        node["transition_ms"] = json!(100);
+        let mut scene = InteractiveScene::new();
+        scene.apply(std::slice::from_ref(&node))?;
+        assert_eq!(offset(&scene)?, [10.0, 21.0]);
+        node["offset"] = json!([10, 0]);
+        scene.apply(&[node])?;
+        scene.advance(Seconds::new(0.05)?);
+        let halfway = offset(&scene)?;
+        assert!((halfway[0] - 15.3).abs() < 0.01, "{halfway:?}");
+        scene.advance(Seconds::new(0.05)?);
+        assert_eq!(offset(&scene)?, [20.0, 21.0]);
         Ok(())
     }
     #[test]

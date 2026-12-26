@@ -75,7 +75,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 
 | Field | Meaning and default |
 | --- | --- |
-| `key`, `kind` | Required identity and `rect`, `text`, `group`, or `image` |
+| `key`, `kind` | Required identity and `rect`, `text`, `group`, `image` or `path`, or a kind under Graphs, shapes and shaders |
 | `parent` | Parent key, default null |
 | `order` | Signed 32-bit ordering value, default 0 |
 | `bounds` | Local `[x,y,width,height]`, default `[0,0,0,0]` |
@@ -168,7 +168,9 @@ takes none. Advertised by `input_region`.
 A `--layer` surface sends `viewport` when its producer connects and when its size or scale
 changes, and draws at the output's integer scale. One without `--exclusive` floats over other
 content: it clears to transparent and draws no producer status. `--level background|bottom|top`
-(default `top`) picks its layer.
+(default `top`) picks its layer. An `--exclusive` surface whose channel data holds
+`exclusive_zone: N`, smaller than its thickness, reserves only N pixels and clears to
+transparent, so it can hide without being unmapped.
 
 Tab (focus cycling) scrolls the newly focused node into view in every scrolling ancestor; a
 pointer press does not, so a click never moves the row under the cursor.
@@ -449,10 +451,23 @@ A graph reports `{"type":"input","event":"graph","key":...,"action":...}` with `
 ### Shapes
 
 A `rect` also takes `radius`, `border` (a line) and
-`gradient:{angle, stops:[[at,color],...]}` with 1..8 ordered stops; angle 0 runs left to
-right and 90 top to bottom. The rect's `color` tints the gradient, so leave it white to show
-the stops as written. `{"kind":"curves","curves":[{points,width,color}]}` draws up to
+`gradient:{kind, angle, stops:[[at,color],...]}` with 1..8 ordered stops. A `linear` gradient
+(the default) runs left to right at angle 0 and top to bottom at 90. A `radial` one runs from
+the centre at 0 to the ellipse that touches the rect's edges at 1, dithered so a glow shows no
+bands; end a glow on its own colour with alpha 0, not on transparent black. The rect's
+`color` tints the gradient, so leave it white to show the stops as written.
+`{"kind":"curves","curves":[{points,width,color}]}` draws up to
 256 cubic strokes: `points` is `[x0,y0,...,x3,y3]` and `width` is `[start,end]`.
+
+`{"kind":"blob","bounds":[...],"color":c,"smoothing":k,"frame":{inner,outer,radius},"rects":[{bounds,radius},...],"shadow":{color,size}}`
+paints one surface out of the area outside the rounded `inner` rectangle of `frame` and up to
+16 rounded rects, joined by circular fillets of radius `smoothing` (default 0). `bounds` clips
+everything drawn. The frame ends at `outer`, by default `bounds`; an `outer` that contains
+`bounds` keeps fillets full beside a thin border. `inner`, `outer` and the rects use the coordinates
+of `bounds`; a rect without width or height draws nothing. `shadow` falls off over `size`
+pixels outside the surface. `frame`, `rects` and `shadow` are optional.
+
+A `path` is antialiased, and one at rest is placed on whole physical pixels.
 
 ### `shader`
 

@@ -13,11 +13,12 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     config::Config,
+    shell::Host,
     wayland::{Edge, Shutdown},
     window_host,
 };
 
-pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]";
+pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--host] [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]";
 pub const BAR_USAGE: &str = "hearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]";
 
 const BAR_SCRIPT: &str = "bar.scm";
@@ -65,6 +66,8 @@ pub struct RunSpec {
     pub size: Option<Size>,
     pub min_size: Option<Size>,
     pub monitor: Option<String>,
+    /// The overlay also draws the panels opened on its output.
+    pub host: bool,
     pub layer: Option<Layer>,
     pub args: Vec<String>,
 }
@@ -91,6 +94,7 @@ impl RunSpec {
         let mut channel = "run".to_owned();
         let (mut title, mut size, mut min_size, mut monitor) = (None, None, None, None);
         let (mut edge, mut thickness, mut exclusive, mut below) = (None, None, false, false);
+        let mut host = false;
         let mut rest = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -111,6 +115,7 @@ impl RunSpec {
                 "--edge" => edge = Some(Edge::parse(&value(&mut args, "--edge")?)?),
                 "--thickness" => thickness = Some(value(&mut args, "--thickness")?.parse::<u32>()?),
                 "--exclusive" => exclusive = true,
+                "--host" => host = true,
                 "--level" => {
                     below = match value(&mut args, "--level")?.as_str() {
                         "bottom" => true,
@@ -146,6 +151,10 @@ impl RunSpec {
             }
         };
         ensure!(
+            !host || surface == Surface::Overlay && monitor.is_some(),
+            "--host requires --surface overlay and --monitor"
+        );
+        ensure!(
             surface == Surface::Window || (title.is_none() && min_size.is_none()),
             "--title and --min-size require --surface window"
         );
@@ -162,6 +171,7 @@ impl RunSpec {
             size,
             min_size,
             monitor,
+            host,
             layer,
             args: rest,
         })
@@ -187,6 +197,9 @@ impl RunSpec {
             }
             (Surface::Overlay, _) => {
                 out.extend(["--stage", "--stage-visible", "--stage-exit-on-hide"].map(Into::into));
+                if self.host {
+                    out.push("--stage-host".into());
+                }
             }
             _ => {
                 out.extend(["--stage", "--window"].map(Into::into));
@@ -244,8 +257,16 @@ pub fn run(spec: &RunSpec) -> Result<()> {
     let root = hearth.join("run");
     window_host::private_directory(&root)?;
     let directory = window_host::PrivateDirectory::unique_child(&root, "r")?;
-    let socket = directory.path().join("ui.sock");
-    let control = directory.path().join("ctl.sock");
+    let (socket, control) = match spec.monitor.as_deref().filter(|_| spec.host) {
+        Some(output) => {
+            let host = Host::prepare(output)?;
+            (host.socket, host.control)
+        }
+        None => (
+            directory.path().join("ui.sock"),
+            directory.path().join("ctl.sock"),
+        ),
+    };
     ensure!(
         socket.as_os_str().as_bytes().len() < 108,
         "XDG runtime path is too long for a Hearth socket"
@@ -436,6 +457,29 @@ mod tests {
         assert!(text.windows(2).any(|w| w == ["--stage-control", "/c"]));
         let overlay = parse(&["x.scm", "--surface", "overlay", "--", "a", "b"]).expect("overlay");
         assert_eq!(overlay.args, ["a", "b"]);
+        assert!(parse(&["x.scm", "--surface", "overlay", "--host"]).is_err());
+        assert!(
+            parse(&[
+                "x.scm",
+                "--surface",
+                "window",
+                "--host",
+                "--monitor",
+                "DP-1"
+            ])
+            .is_err()
+        );
+        let host = parse(&[
+            "x.scm",
+            "--surface",
+            "overlay",
+            "--host",
+            "--monitor",
+            "DP-1",
+        ])
+        .expect("host");
+        let text = strings(host.renderer_args(Path::new("/s"), Path::new("/c")));
+        assert!(text.contains(&"--stage-host".to_owned()));
         assert!(parse(&["x.scm", "--surface", "overlay", "--edge", "left"]).is_err());
     }
 

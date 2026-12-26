@@ -265,6 +265,11 @@ impl LayerOptions {
     }
 }
 
+fn reserved_zone(data: &serde_json::Value, thickness: u32) -> Option<u32> {
+    let zone = data.get("exclusive_zone")?.as_u64()?;
+    u32::try_from(zone).ok().filter(|zone| *zone < thickness)
+}
+
 pub fn parse_stall_timeout(value: &str) -> Result<Option<Duration>> {
     if value == "off" {
         return Ok(None);
@@ -602,15 +607,16 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
     let mut config = surface
         .get_default_config(&gpu.adapter, initial_width, initial_height)
         .context("No supported surface configuration")?;
-    let transparent = channel_mode
-        && geometry.as_ref().is_some_and(|layer| !layer.exclusive)
+    let blends = channel_mode
+        && geometry.is_some()
         && surface
             .get_capabilities(&gpu.adapter)
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
-    if transparent {
+    if blends {
         config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
     }
+    let transparent = blends && geometry.as_ref().is_some_and(|layer| !layer.exclusive);
     let animation = if options.animate {
         Some(Demo::new()?)
     } else {
@@ -644,6 +650,8 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         channel_listener,
         geometry,
         transparent,
+        blends,
+        reserved: None,
         scale: 1,
         liveness: layer_mode
             .then(|| options.layer.as_ref().and_then(|layer| layer.stall_timeout))
@@ -861,6 +869,10 @@ struct App {
     /// The layer floats over other content, so it clears to nothing and shows
     /// no producer status of its own.
     transparent: bool,
+    /// The compositor blends the buffer's alpha.
+    blends: bool,
+    /// The exclusive zone the channel's data asks for, when narrower than the surface.
+    reserved: Option<u32>,
     /// Integer buffer scale of a channel layer; every other view draws at 1.
     scale: u32,
     liveness: Option<Liveness>,
@@ -995,11 +1007,36 @@ impl App {
         if session_changed && self.configured {
             self.send_viewport();
         }
+        self.apply_reserved();
         self.update_layer_input_region()?;
         if self.configured {
             self.draw(qh);
         }
         Ok(())
+    }
+
+    /// `exclusive_zone` in the channel's data lets an exclusive layer give up part of its
+    /// column, which then shows what lies behind.
+    fn apply_reserved(&mut self) {
+        let Some(geometry) = self.geometry.as_ref().filter(|layer| layer.exclusive) else {
+            return;
+        };
+        let thickness = geometry.thickness;
+        let reserved = self
+            .channel_state
+            .as_ref()
+            .and_then(|state| state.data.as_ref())
+            .and_then(|data| reserved_zone(data, thickness));
+        if reserved != self.reserved {
+            self.reserved = reserved;
+            self.layer
+                .set_exclusive_zone(reserved.unwrap_or(thickness) as i32);
+            self.layer.commit();
+        }
+    }
+
+    fn clears_to_nothing(&self) -> bool {
+        self.transparent || (self.blends && self.reserved.is_some())
     }
 
     /// Folds heartbeat and silence into `appearance`; true when it changed.
@@ -1600,6 +1637,7 @@ impl App {
     }
 
     fn draw_frame(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let clears_to_nothing = self.clears_to_nothing();
         let now = Instant::now();
         let delta = self
             .last_frame
@@ -1640,14 +1678,14 @@ impl App {
                 &view,
                 scene,
                 [self.config.width, self.config.height],
-                if self.transparent {
+                if clears_to_nothing {
                     wgpu::Color::TRANSPARENT
                 } else {
                     crate::render::BACKGROUND
                 },
             )?;
             scene.take_damage();
-        } else if self.transparent {
+        } else if clears_to_nothing {
             self.gpu.clear(&view, wgpu::Color::TRANSPARENT);
         } else {
             self.gpu.clear(
@@ -2505,6 +2543,16 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn channel_data_only_narrows_the_exclusive_zone() {
+        let zone = |value| reserved_zone(&serde_json::json!({ "exclusive_zone": value }), 60);
+        assert_eq!(zone(serde_json::json!(10)), Some(10));
+        assert_eq!(zone(serde_json::json!(60)), None);
+        assert_eq!(zone(serde_json::json!(-1)), None);
+        assert_eq!(zone(serde_json::json!("10")), None);
+        assert_eq!(reserved_zone(&serde_json::json!({}), 60), None);
     }
 
     #[test]

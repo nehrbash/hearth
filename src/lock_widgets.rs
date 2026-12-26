@@ -8,7 +8,8 @@ use crate::{
     interactive::InteractiveScene,
     mpris::{Action, ActionRequest, Capabilities, Metadata, PlaybackStatus, Player},
     session_lock::{
-        Backdrop, centered, core_layout, linear, load_thumbnail, read_bounded, rounded,
+        Backdrop, CoreLayout, centered, core_layout, linear, load_backdrop, load_thumbnail,
+        parse_hex, read_bounded, role_colors, rounded, token_colors,
     },
     weather::WeatherState,
 };
@@ -31,11 +32,14 @@ const MAX_SOURCE_IMAGE: u64 = 16 * 1024 * 1024;
 const MAX_TEXT: usize = 160;
 const MAX_ENTRIES: usize = 6;
 const MAX_GROUPS: usize = 4;
-const AVATAR_PIXELS: u32 = 160;
+const MAX_WALLPAPER: u64 = 64 * 1024 * 1024;
+const AVATAR_PIXELS: u32 = 96;
+/// Clear pixels around a round picture: a mipmapped image is not sampled to its very edge,
+/// which would flatten a circle that touches it.
+const ROUND_MARGIN: f32 = 6.0;
 const ART_PIXELS: u32 = 256;
-/// Narrower outputs keep only the centre column.
+/// A narrower centre area keeps only the centre column.
 const SIDE_COLUMNS_ABOVE: f32 = 1100.0;
-const MARGIN: f32 = 24.0;
 const GAP: f32 = 12.0;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,17 +58,98 @@ pub struct Config {
     pub fetch: FetchOptions,
     pub style: Style,
     pub icon_font: Option<String>,
+    /// Glyphs of `icon_font` by use: `lock`, `previous`, `play`, `pause`, `next` and the
+    /// `weather-` names of [`weather_icon`].
+    pub icons: BTreeMap<String, String>,
+    pub palette: Option<PaletteFile>,
+    pub backdrop: BackdropOptions,
+    /// Whether the lock arrives, leaves and drifts with animations.
+    pub motion: bool,
     pub fingerprint: Option<FingerprintOptions>,
     pub on_lock: Vec<String>,
     pub on_unlock: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// A JSON file whose colours replace those of `tokens.json`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PaletteFile {
+    /// May start with `~/` or `$XDG_STATE_HOME/`.
+    pub file: String,
+    /// The member that holds the colours.
+    pub object: String,
+    /// The file's colour name for each token name.
+    pub colors: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct BackdropOptions {
+    /// Shows the selected wallpaper, blurred.
+    pub wallpaper: bool,
+    /// A shader of the config root drawn over it.
+    pub shader: Option<String>,
+    pub images: Vec<String>,
+    pub params: Vec<f32>,
+    pub fps: f32,
+    /// How long the shader's `progress` takes from 0 to 1.
+    pub arrival_ms: f32,
+}
+
+impl Default for BackdropOptions {
+    fn default() -> Self {
+        Self {
+            wallpaper: false,
+            shader: None,
+            images: Vec::new(),
+            params: Vec::new(),
+            fps: 30.0,
+            arrival_ms: 2200.0,
+        }
+    }
+}
+
+impl BackdropOptions {
+    /// The `shader` member of the backdrop's shader node.
+    pub fn shader_node(&self, motion: bool) -> Option<Value> {
+        let name = self.shader.as_ref()?;
+        let fps = if motion {
+            self.fps.clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+        let mut node = json!({"name":name,"images":self.images,"params":self.params,"fps":fps});
+        if motion {
+            node["progress"] = json!({"from":0,"to":1,"easing":"out_cubic",
+                "ms":self.arrival_ms.clamp(0.0, 10_000.0)});
+        }
+        Some(node)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Clock {
     pub twelve_hour: bool,
+    /// Marks a twelve-hour clock `AM` or `PM`.
+    pub meridiem: bool,
     pub font_family: Option<String>,
     pub letter_spacing: f32,
+    /// Token names or `#rrggbb`.
+    pub color: Option<String>,
+    pub date_color: Option<String>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            twelve_hour: false,
+            meridiem: true,
+            font_family: None,
+            letter_spacing: 0.0,
+            color: None,
+            date_color: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -73,6 +158,8 @@ pub struct Avatar {
     pub path: String,
     /// An asset of the config root drawn over the picture.
     pub frame: Option<String>,
+    /// Draws a ringed seal around the picture.
+    pub seal: bool,
     /// Turns a non-PNG picture into a PNG; `{input}` and `{output}` are
     /// replaced.
     pub converter: Vec<String>,
@@ -134,7 +221,18 @@ pub struct FetchOptions {
 pub struct Style {
     pub panel: String,
     pub border: Option<String>,
+    /// The token of an ornamental frame inside each card.
+    pub frame: Option<String>,
     pub radius: f32,
+    /// Differences by widget name.
+    pub cards: BTreeMap<String, Card>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Card {
+    pub radius: Option<f32>,
+    pub frame: Option<bool>,
 }
 
 impl Default for Style {
@@ -142,7 +240,9 @@ impl Default for Style {
         Self {
             panel: "surface".into(),
             border: None,
+            frame: None,
             radius: 12.0,
+            cards: BTreeMap::new(),
         }
     }
 }
@@ -195,6 +295,22 @@ impl Config {
     }
 }
 
+/// The colours of `<root>/tokens.json` under those of the configured palette file, sRGB by
+/// token name. A palette file that cannot be used leaves the tokens.
+pub fn colors(config: &Config, root: Option<&Path>) -> BTreeMap<String, [f32; 4]> {
+    let mut colors = token_colors(root);
+    if let Some(palette) = &config.palette {
+        let theirs = expand(&palette.file)
+            .context("HOME is unset")
+            .and_then(|file| role_colors(&file, &palette.object, &palette.colors));
+        match theirs {
+            Ok(theirs) => colors.extend(theirs),
+            Err(error) => eprintln!("hearth-lock: palette {}: {error:#}", palette.file),
+        }
+    }
+    colors
+}
+
 /// Linear colours by token name.
 #[derive(Clone, Debug, Default)]
 pub struct Theme(BTreeMap<String, [f32; 4]>);
@@ -212,6 +328,14 @@ impl Theme {
             .unwrap_or_else(|| linear(fallback))
     }
 
+    /// The linear colour a config value names: a token or `#rrggbb[aa]`.
+    pub fn color(&self, spec: &str) -> Option<[f32; 4]> {
+        self.0
+            .get(spec)
+            .copied()
+            .or_else(|| parse_hex(spec).map(linear))
+    }
+
     fn surface(&self) -> [f32; 4] {
         self.get("surface", [0.106, 0.118, 0.149, 0.92])
     }
@@ -220,6 +344,9 @@ impl Theme {
     }
     fn primary(&self) -> [f32; 4] {
         self.get("primary", [0.78, 0.682, 0.482, 1.0])
+    }
+    fn on_primary(&self) -> [f32; 4] {
+        self.get("on-primary", [0.145, 0.118, 0.063, 1.0])
     }
     fn text(&self) -> [f32; 4] {
         self.get("text", [0.93, 0.89, 0.8, 1.0])
@@ -415,17 +542,53 @@ pub fn choose_player<'a>(players: &'a [Player], preferred: Option<&str>) -> Opti
         .or_else(|| players.first())
 }
 
+/// The radius of the circle [`round`] leaves in a picture `width` pixels wide.
+fn round_radius(width: u32) -> f32 {
+    let width = width as f32;
+    width / 2.0 - ROUND_MARGIN.min(width / 8.0)
+}
+
 /// Clears the corners so a square picture reads as a circle.
 fn round(mut pixels: Backdrop) -> Backdrop {
     let (w, h) = (pixels.width as f32, pixels.height as f32);
-    let radius = w.min(h) / 2.0;
+    let radius = round_radius(pixels.width.min(pixels.height));
     for (index, pixel) in pixels.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = (index as u32 % pixels.width) as f32 + 0.5 - w / 2.0;
         let y = (index as u32 / pixels.width) as f32 + 0.5 - h / 2.0;
-        let coverage = (radius - (x * x + y * y).sqrt()).clamp(0.0, 1.0);
+        let coverage = (radius + 0.5 - (x * x + y * y).sqrt()).clamp(0.0, 1.0);
         pixel[3] = (f32::from(pixel[3]) * coverage) as u8;
     }
     pixels
+}
+
+/// The middle of `art` cut to a card of `width` x `height` with rounded corners.
+fn card_art(art: &Backdrop, width: f32, height: f32, radius: f32) -> Backdrop {
+    let columns = art.width.max(1);
+    let scale = columns as f32 / width.max(1.0);
+    let rows = ((height * scale) as u32).clamp(1, art.height.max(1));
+    let skipped = (art.height.saturating_sub(rows) / 2) as usize * columns as usize * 4;
+    let mut rgba: Vec<u8> = art
+        .rgba
+        .iter()
+        .skip(skipped)
+        .take(rows as usize * columns as usize * 4)
+        .copied()
+        .collect();
+    let (w, h, r) = (columns as f32, rows as f32, radius * scale);
+    for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (index as u32 % columns) as f32 + 0.5 - w / 2.0;
+        let y = (index as u32 / columns) as f32 + 0.5 - h / 2.0;
+        let (dx, dy) = (x.abs() - (w / 2.0 - r), y.abs() - (h / 2.0 - r));
+        if dx > 0.0 && dy > 0.0 {
+            let coverage = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            pixel[3] = (f32::from(pixel[3]) * coverage) as u8;
+        }
+    }
+    Backdrop {
+        width: columns,
+        height: rows,
+        rgba,
+    }
 }
 
 #[derive(Default)]
@@ -536,7 +699,34 @@ struct Look<'a> {
     config: &'a Config,
     data: &'a Data,
     theme: &'a Theme,
-    height: f32,
+    core: CoreLayout,
+}
+
+impl Look<'_> {
+    /// The icon font and its glyph for a use, when the config gives both.
+    fn icon(&self, name: &str) -> Option<(&str, &str)> {
+        self.config
+            .icon_font
+            .as_deref()
+            .zip(self.config.icons.get(name).map(String::as_str))
+    }
+
+    fn radius(&self, name: &str) -> f32 {
+        let style = &self.config.style;
+        let radius = style.cards.get(name).and_then(|card| card.radius);
+        radius.unwrap_or(style.radius)
+    }
+}
+
+fn faded(color: [f32; 4], alpha: f32) -> [f32; 4] {
+    [color[0], color[1], color[2], color[3] * alpha]
+}
+
+fn mixed(mut color: [f32; 4], to: [f32; 4], amount: f32) -> [f32; 4] {
+    for (slot, to) in color.iter_mut().zip(to).take(3) {
+        *slot += (to - *slot) * amount;
+    }
+    color
 }
 
 fn text(
@@ -551,165 +741,256 @@ fn text(
         "text":content,"font_size":size,"color":color,"overflow":"ellipsis"})
 }
 
-fn button(
-    look: &Look,
+/// Pieces of text side by side in the middle of `bounds`: key suffix, content, size, colour
+/// and font.
+type Piece<'a> = (&'a str, &'a str, f32, [f32; 4], Option<&'a str>);
+
+fn row(
     key: &str,
     parent: &str,
+    order: i32,
     bounds: [f32; 4],
-    label: &str,
-    family: Option<&str>,
-    ink: [f32; 4],
+    gap: f32,
+    pieces: &[Piece],
 ) -> Vec<Value> {
-    let primary = look.theme.primary();
-    let [x, y, w, h] = bounds;
     let mut nodes = vec![
-        rounded(
-            &format!("{key}-face"),
-            Some(parent),
-            2,
-            bounds,
-            h / 2.0,
-            look.theme.raised(),
-        ),
-        json!({"key":key,"kind":"rect","parent":parent,"order":4,"bounds":bounds,"input":true,
-            "color":[0, 0, 0, 0],
-            "states":{"hover":{"color":[primary[0], primary[1], primary[2], 0.25]},
-                      "pressed":{"color":[primary[0], primary[1], primary[2], 0.45]}}}),
+        json!({"key":key,"kind":"group","parent":parent,"order":order,"bounds":bounds,
+            "layout":{"direction":"row","justify":"center","align":"center","gap":gap}}),
     ];
-    let mut content = centered(
-        &format!("{key}-label"),
-        Some(parent),
-        5,
-        [x + 4.0, y + (h - 18.0) / 2.0, w - 8.0, 20.0],
-        label,
-        13.0,
-        ink,
-    );
-    if let Some(family) = family {
-        content[1]["font_family"] = json!(family);
+    for (suffix, content, size, color, family) in pieces {
+        let mut node = json!({"key":format!("{key}-{suffix}"),"kind":"text","parent":key,
+            "text":content,"font_size":size,"color":color,"layout":{}});
+        if let Some(family) = family {
+            node["font_family"] = json!(family);
+        }
+        nodes.push(node);
     }
-    nodes.extend(content);
     nodes
 }
 
-fn panel(look: &Look, key: &str, width: f32, height: f32) -> Vec<Value> {
-    let style = &look.config.style;
-    let mut nodes = Vec::new();
-    let mut inset = 0.0;
-    if let Some(border) = &style.border {
-        nodes.push(rounded(
-            &format!("{key}-border"),
-            Some(key),
-            0,
-            [0.0, 0.0, width, height],
-            style.radius,
-            look.theme.get(border, [0.78, 0.682, 0.482, 0.6]),
-        ));
-        inset = 1.0;
+struct Button<'a> {
+    key: &'a str,
+    parent: &'a str,
+    bounds: [f32; 4],
+    face: [f32; 4],
+    ink: [f32; 4],
+    enabled: bool,
+    /// The icon font and a glyph.
+    icon: Option<(&'a str, &'a str)>,
+    label: &'a str,
+}
+
+fn button(button: &Button) -> Vec<Value> {
+    let [x, y, w, h] = button.bounds;
+    let (face, ink) = if button.enabled {
+        (button.face, button.ink)
+    } else {
+        (faded(button.face, 0.5), faded(button.ink, 0.38))
+    };
+    let mut plate = rounded(
+        button.key,
+        Some(button.parent),
+        4,
+        button.bounds,
+        h / 2.0,
+        face,
+    );
+    plate["input"] = json!(button.enabled);
+    plate["states"] = json!({"hover":{"color":mixed(face, ink, 0.1)},
+        "pressed":{"color":mixed(face, ink, 0.2)}});
+    let mut pieces: Vec<Piece> = Vec::new();
+    if let Some((font, glyph)) = button.icon {
+        pieces.push(("icon", glyph, 18.0, ink, Some(font)));
     }
-    nodes.push(rounded(
-        &format!("{key}-panel"),
-        Some(key),
-        1,
-        [inset, inset, width - 2.0 * inset, height - 2.0 * inset],
-        style.radius - inset,
-        look.theme.get(&style.panel, [0.106, 0.118, 0.149, 0.92]),
+    if !button.label.is_empty() {
+        pieces.push(("label", button.label, 13.0, ink, None));
+    }
+    let mut nodes = vec![plate];
+    nodes.extend(row(
+        &format!("{}-content", button.key),
+        button.parent,
+        5,
+        [x, y, w, h],
+        6.0,
+        &pieces,
     ));
     nodes
 }
 
-fn degrees(value: f64) -> String {
-    format!("{value:.0}°")
+/// The face of a card, with its border when the style has one.
+fn plate(look: &Look, key: &str, part: &str, order: i32, size: [f32; 2], color: [f32; 4]) -> Value {
+    let name = key.strip_prefix("w-").unwrap_or(key);
+    let mut node = rounded(
+        &format!("{key}-{part}"),
+        Some(key),
+        order,
+        [0.0, 0.0, size[0], size[1]],
+        look.radius(name),
+        color,
+    );
+    if let Some(border) = &look.config.style.border {
+        node["border"] = json!([1, look.theme.get(border, [0.78, 0.682, 0.482, 0.6])]);
+    }
+    node
+}
+
+fn panel(look: &Look, key: &str, width: f32, height: f32) -> Vec<Value> {
+    let style = &look.config.style;
+    let color = look.theme.get(&style.panel, [0.106, 0.118, 0.149, 0.92]);
+    let mut nodes = vec![plate(look, key, "panel", 0, [width, height], color)];
+    let name = key.strip_prefix("w-").unwrap_or(key);
+    let framed = style.cards.get(name).and_then(|card| card.frame);
+    let Some(token) = style.frame.as_ref().filter(|_| framed.unwrap_or(true)) else {
+        return nodes;
+    };
+    let ink = look.theme.get(token, [0.78, 0.682, 0.482, 1.0]);
+    let radius = look.radius(name);
+    for (part, inset, alpha) in [("outer", 0.0, 0.27), ("inner", 6.0, 0.084)] {
+        let mut line = rounded(
+            &format!("{key}-frame-{part}"),
+            Some(key),
+            2,
+            [
+                inset,
+                inset,
+                (width - 2.0 * inset).max(1.0),
+                (height - 2.0 * inset).max(1.0),
+            ],
+            radius - inset,
+            [0.0; 4],
+        );
+        line["border"] = json!([1, faded(ink, alpha)]);
+        nodes.push(line);
+    }
+    for (index, (x, y)) in [
+        (18.0, 18.0),
+        (width - 18.0, 18.0),
+        (18.0, height - 18.0),
+        (width - 18.0, height - 18.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        nodes.push(rounded(
+            &format!("{key}-frame-dot-{index}"),
+            Some(key),
+            2,
+            [x - 1.5, y - 1.5, 3.0, 3.0],
+            1.5,
+            faded(ink, 0.45),
+        ));
+    }
+    nodes
+}
+
+/// Three rings with twelve ticks and a tilted square, `[x, y, side]`.
+fn seal(key: &str, parent: Option<&str>, order: i32, area: [f32; 3], ink: [f32; 4]) -> Vec<Value> {
+    let [x, y, side] = area;
+    let mut nodes = Vec::new();
+    for (index, share) in [0.98, 0.88, 0.65].into_iter().enumerate() {
+        let ring = side * share;
+        let inset = (side - ring) / 2.0;
+        let mut node = rounded(
+            &format!("{key}-ring-{index}"),
+            parent,
+            order,
+            [x + inset, y + inset, ring, ring],
+            ring / 2.0,
+            [0.0; 4],
+        );
+        node["border"] = json!([1, faded(ink, 0.55)]);
+        nodes.push(node);
+    }
+    let middle = side / 2.0;
+    let line = |from: [f32; 2], to: [f32; 2]| {
+        let between = |t: f32| {
+            [
+                from[0] + (to[0] - from[0]) * t,
+                from[1] + (to[1] - from[1]) * t,
+            ]
+        };
+        let [near, far] = [between(1.0 / 3.0), between(2.0 / 3.0)];
+        json!({"points":[from[0], from[1], near[0], near[1], far[0], far[1], to[0], to[1]],
+            "width":[1, 1],"color":faded(ink, 0.5)})
+    };
+    let at =
+        |angle: f32, radius: f32| [middle + angle.cos() * radius, middle + angle.sin() * radius];
+    let mut curves: Vec<Value> = (0..12)
+        .map(|tick| {
+            let angle = std::f32::consts::TAU * tick as f32 / 12.0;
+            line(at(angle, side * 0.445), at(angle, side * 0.485))
+        })
+        .collect();
+    // The corners of a square whose sides are 48 % of the seal, standing on one of them.
+    let corner = |index: usize| {
+        at(
+            std::f32::consts::FRAC_PI_2 * index as f32,
+            side * 0.24 * std::f32::consts::SQRT_2,
+        )
+    };
+    curves.extend((0..4).map(|index| line(corner(index), corner(index + 1))));
+    nodes.push(
+        json!({"key":format!("{key}-lines"),"kind":"curves","parent":parent,"order":order,
+        "bounds":[x, y, side, side],"curves":curves}),
+    );
+    nodes
+}
+
+/// The name in `icons` for a WMO weather code.
+pub fn weather_icon(code: u8) -> &'static str {
+    match code {
+        0 | 1 => "weather-clear",
+        2 => "weather-partly-cloudy",
+        3 => "weather-cloudy",
+        45 | 48 => "weather-fog",
+        51..=67 | 80..=82 => "weather-rain",
+        71 | 73 | 77 | 85 => "weather-snow",
+        75 | 86 => "weather-heavy-snow",
+        95 | 96 | 99 => "weather-thunder",
+        _ => "weather-other",
+    }
 }
 
 fn weather(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
     let theme = look.theme;
-    let forecast = look.height >= 900.0;
-    let height = if forecast { 208.0 } else { 140.0 };
+    let height = 140.0;
     let mut nodes = panel(look, key, width, height);
-    let mut line = |name: &str, y: f32, h: f32, content: &str, size: f32, color: [f32; 4]| {
+    let mut line = |name: &str, y: f32, content: &str, size: f32| {
         nodes.extend(centered(
             &format!("{key}-{name}"),
             Some(key),
             3,
-            [8.0, y, width - 16.0, h],
+            [24.0, y, width - 48.0, size * 1.4],
             content,
             size,
-            color,
+            theme.muted(),
         ));
     };
     let Some(state) = &look.data.weather else {
-        line(
-            "empty",
-            height / 2.0 - 10.0,
-            20.0,
-            "Weather unavailable",
-            13.0,
-            theme.muted(),
-        );
+        line("empty", height / 2.0 - 10.0, "Weather unavailable", 13.0);
         return (height, nodes);
     };
-    line(
-        "description",
-        12.0,
-        20.0,
-        &clip(&state.current.description),
-        14.0,
-        theme.muted(),
-    );
-    line(
-        "temperature",
-        34.0,
-        40.0,
-        &degrees(state.current.temperature),
-        30.0,
-        theme.primary(),
-    );
-    let feels = format!("Feels like {}", degrees(state.current.apparent));
-    line("feels", 78.0, 20.0, &feels, 13.0, theme.muted());
-    let range = format!(
-        "High {} • Low {}",
-        degrees(state.today.max),
-        degrees(state.today.min)
-    );
-    line("range", 100.0, 20.0, &range, 12.0, theme.muted());
-    if forecast {
-        let count = (((width - 16.0) / 44.0) as usize).min(state.hours.len());
-        let step = (width - 16.0) / count.max(1) as f32;
-        for (index, hour) in state.hours.iter().take(count).enumerate() {
-            let x = 8.0 + step * index as f32;
-            let time = if index == 0 {
-                "Now".into()
-            } else {
-                clip(&hour.time)
-            };
-            let color = if index == 0 {
-                theme.primary()
-            } else {
-                theme.text()
-            };
-            for (name, y, content) in [
-                ("hour-temperature", 140.0, degrees(hour.temperature)),
-                ("hour-time", 164.0, time),
-            ] {
-                nodes.extend(centered(
-                    &format!("{key}-{name}-{index}"),
-                    Some(key),
-                    3,
-                    [x, y, step, 20.0],
-                    &content,
-                    12.0,
-                    color,
-                ));
-            }
-        }
+    line("description", 26.0, &clip(&state.current.description), 16.0);
+    let unit: String = clip(&state.unit).chars().take(1).collect();
+    let temperature = format!("{:.0}°{unit}", state.current.temperature);
+    let mut pieces: Vec<Piece> = vec![("degrees", &temperature, 44.0, theme.primary(), None)];
+    if let Some((font, glyph)) = look.icon(weather_icon(state.current.code)) {
+        pieces.push(("icon", glyph, 48.0, theme.primary(), Some(font)));
     }
+    nodes.extend(row(
+        &format!("{key}-temperature"),
+        key,
+        3,
+        [8.0, 52.0, width - 16.0, 62.0],
+        12.0,
+        &pieces,
+    ));
     (height, nodes)
 }
 
 fn media(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
     let theme = look.theme;
-    let height = 132.0;
+    let height = 154.0;
     let mut nodes = panel(look, key, width, height);
     let player = choose_player(&look.data.players, look.config.media.player.as_deref());
     let art = player
@@ -718,19 +999,15 @@ fn media(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
         .filter(|(url, (loaded, _))| url == loaded)
         .map(|(_, (_, pixels))| pixels);
     if let Some(art) = art {
-        let crop = (art.width as f32 * height / width).min(art.height as f32);
+        let art = card_art(art, width, height, look.radius("media"));
         nodes.push(
             json!({"key":format!("{key}-art"),"kind":"image","parent":key,"order":1,
             "bounds":[0, 0, width, height],
-            "source":[0, (art.height as f32 - crop) / 2.0, art.width, crop],
             "image":{"width":art.width,"height":art.height,"rgba":art.rgba}}),
         );
         let mut scrim = theme.surface();
         scrim[3] = 0.7;
-        nodes.push(
-            json!({"key":format!("{key}-scrim"),"kind":"rect","parent":key,"order":2,
-            "bounds":[0, 0, width, height],"color":scrim}),
-        );
+        nodes.push(plate(look, key, "scrim", 2, [width, height], scrim));
     }
     let title = player.map_or_else(
         || "Nothing playing".into(),
@@ -747,14 +1024,14 @@ fn media(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
         },
     );
     for (name, y, content, size, color) in [
-        ("title", 16.0, title, 15.0, theme.primary()),
-        ("artist", 40.0, artist, 12.0, theme.muted()),
+        ("title", 28.0, title, 16.0, theme.primary()),
+        ("artist", 52.0, artist, 12.0, theme.muted()),
     ] {
         nodes.extend(centered(
             &format!("{key}-{name}"),
             Some(key),
             3,
-            [12.0, y, width - 24.0, 20.0],
+            [28.0, y, width - 56.0, size * 1.4],
             &content,
             size,
             color,
@@ -763,11 +1040,12 @@ fn media(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
     let playing = player.is_some_and(|p| p.playback_status == PlaybackStatus::Playing);
     let caps = player.map(|p| &p.capabilities);
     let middle = width / 2.0;
-    for (name, x, w, label, able) in [
+    for (name, x, w, icon, label, able) in [
         (
             "previous",
-            middle - 92.0,
+            middle - 88.0,
             40.0,
+            "previous",
             "«",
             caps.is_some_and(|c| c.previous),
         ),
@@ -775,38 +1053,42 @@ fn media(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
             "play",
             middle - 44.0,
             88.0,
+            if playing { "pause" } else { "play" },
             if playing { "❚❚" } else { "▶" },
             caps.is_some_and(|c| c.play || c.pause),
         ),
         (
             "next",
-            middle + 52.0,
+            middle + 48.0,
             40.0,
+            "next",
             "»",
             caps.is_some_and(|c| c.next),
         ),
     ] {
-        let ink = if able { theme.text() } else { theme.muted() };
-        let mut parts = button(
-            look,
-            &format!("w-media-{name}"),
-            key,
-            [x, 76.0, w, 40.0],
-            label,
-            None,
+        let (face, ink) = if name == "play" && playing {
+            (theme.primary(), theme.on_primary())
+        } else {
+            (theme.raised(), theme.text())
+        };
+        let icon = look.icon(icon);
+        nodes.extend(button(&Button {
+            key: &format!("w-media-{name}"),
+            parent: key,
+            bounds: [x, 86.0, w, 40.0],
+            face,
             ink,
-        );
-        if !able {
-            parts[1]["input"] = json!(false);
-        }
-        nodes.extend(parts);
+            enabled: able,
+            icon,
+            label: if icon.is_some() { "" } else { label },
+        }));
     }
     (height, nodes)
 }
 
 fn notifications(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
     let theme = look.theme;
-    let height = (look.height * 0.32).clamp(120.0, 280.0);
+    let height = (look.core.frame[3] * 0.32).clamp(120.0, 280.0);
     let mut nodes = panel(look, key, width, height);
     let notes = look.data.notes.as_ref();
     let count = notes.map_or(0, |n| n.count);
@@ -818,7 +1100,7 @@ fn notifications(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
     nodes.push(text(
         format!("{key}-heading"),
         key,
-        [14.0, 12.0, width - 28.0, 20.0],
+        [16.0, 14.0, width - 32.0, 20.0],
         &heading,
         13.0,
         theme.primary(),
@@ -832,18 +1114,28 @@ fn notifications(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
         Some(_) => None,
     };
     if let Some(placeholder) = placeholder {
+        let side = 64.0;
+        let ink = faded(theme.primary(), 0.5);
+        let top = 24.0 + (height - 24.0 - side - 34.0) / 2.0;
+        nodes.extend(seal(
+            &format!("{key}-seal"),
+            Some(key),
+            3,
+            [(width - side) / 2.0, top, side],
+            ink,
+        ));
         nodes.extend(centered(
             &format!("{key}-placeholder"),
             Some(key),
             3,
-            [8.0, height / 2.0 - 8.0, width - 16.0, 20.0],
+            [16.0, top + side + 12.0, width - 32.0, 20.0],
             placeholder,
             13.0,
             theme.muted(),
         ));
         return (height, nodes);
     }
-    let mut y = 40.0;
+    let mut y = 42.0;
     for (g, group) in notes.into_iter().flat_map(|n| &n.groups).enumerate() {
         if y + 18.0 > height - 8.0 {
             break;
@@ -851,7 +1143,7 @@ fn notifications(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
         nodes.push(text(
             format!("{key}-app-{g}"),
             key,
-            [14.0, y, width - 28.0, 18.0],
+            [16.0, y, width - 32.0, 18.0],
             &format!("{} ({})", group.app, group.count),
             12.0,
             theme.text(),
@@ -900,10 +1192,10 @@ fn resources(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
         let x = 12.0 + column * index as f32;
         let value = value.map_or_else(|| "–".into(), |v| format!("{v}%"));
         for (name, y, h, content, size, color) in [
-            ("label", 12.0, 16.0, label, 10.0, look.theme.primary()),
+            ("label", 14.0, 16.0, label, 10.0, look.theme.primary()),
             ("value", 32.0, 28.0, value, 20.0, look.theme.text()),
         ] {
-            nodes.extend(centered(
+            let mut line = centered(
                 &format!("{key}-{name}-{index}"),
                 Some(key),
                 3,
@@ -911,7 +1203,13 @@ fn resources(look: &Look, key: &str, width: f32) -> (f32, Vec<Value>) {
                 &content,
                 size,
                 color,
-            ));
+            );
+            if name == "label" {
+                line[1]["letter_spacing"] = json!(1.5);
+            } else if let Some(family) = &look.config.clock.font_family {
+                line[1]["font_family"] = json!(family);
+            }
+            nodes.extend(line);
         }
     }
     (height, nodes)
@@ -977,13 +1275,19 @@ fn widget(look: &Look, name: &str, key: &str, width: f32) -> Option<(f32, Vec<Va
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(look, key, width))).ok()
 }
 
-fn centre(look: &Look, width: f32) -> Vec<Value> {
-    let core = core_layout(width, look.height);
+fn centre(look: &Look) -> Vec<Value> {
+    let core = look.core;
     let mut nodes = Vec::new();
+    let [x, y, w, h] = core.avatar;
+    let sealed = look.config.avatar.as_ref().is_some_and(|a| a.seal);
+    if sealed {
+        nodes.extend(seal("w-seal", None, 6, [x, y, w], look.theme.primary()));
+    }
     if let Some(avatar) = &look.data.avatar {
-        let [x, y, w, h] = core.avatar;
+        let share = if sealed { 0.6 } else { 0.8 };
+        let side = w * share * avatar.width as f32 / (2.0 * round_radius(avatar.width));
         nodes.push(json!({"key":"w-avatar","kind":"image","order":6,
-            "bounds":[x + w * 0.1, y + h * 0.1, w * 0.8, h * 0.8],
+            "bounds":[x + (w - side) / 2.0, y + (h - side) / 2.0, side, side],
             "image":{"width":avatar.width,"height":avatar.height,"rgba":avatar.rgba}}));
     }
     if let Some(frame) = &look.data.frame {
@@ -998,60 +1302,57 @@ fn centre(look: &Look, width: f32) -> Vec<Value> {
         let each = (w - 8.0 * (buttons.len() - 1) as f32) / buttons.len() as f32;
         nodes.push(json!({"key":"w-session","kind":"group","order":6,"offset":[x, y]}));
         for (index, session) in buttons.iter().enumerate() {
-            let ink = if session.danger {
-                look.theme.danger()
+            let (face, ink) = if session.danger {
+                match look
+                    .theme
+                    .color("danger-soft")
+                    .zip(look.theme.color("on-danger-soft"))
+                {
+                    Some(pair) => pair,
+                    None => (look.theme.raised(), look.theme.danger()),
+                }
             } else {
-                look.theme.text()
+                (look.theme.raised(), look.theme.text())
             };
-            // A glyph needs the icon font, so it replaces the words.
-            let (label, family) = match (&session.icon, &look.config.icon_font) {
-                (Some(icon), Some(font)) => (icon.clone(), Some(font.as_str())),
-                _ => (clip(&session.label), None),
-            };
-            nodes.extend(button(
-                look,
-                &format!("w-session-{index}"),
-                "w-session",
-                [(each + 8.0) * index as f32, 0.0, each, h],
-                &label,
-                family,
+            let font = look.config.icon_font.as_deref();
+            nodes.extend(button(&Button {
+                key: &format!("w-session-{index}"),
+                parent: "w-session",
+                bounds: [(each + 8.0) * index as f32, 0.0, each, h],
+                face,
                 ink,
-            ));
+                enabled: true,
+                icon: font.zip(session.icon.as_deref()),
+                label: &clip(&session.label),
+            }));
         }
     }
     nodes
 }
 
-/// Widget nodes for one output. `entered` slides the side columns into place.
-pub fn scene(
-    config: &Config,
-    data: &Data,
-    theme: &Theme,
-    width: f32,
-    height: f32,
-    entered: bool,
-) -> Vec<Value> {
+/// Widget nodes for one output.
+pub fn scene(config: &Config, data: &Data, theme: &Theme, width: f32, height: f32) -> Vec<Value> {
     let look = Look {
         config,
         data,
         theme,
-        height,
+        core: core_layout(width, height),
     };
-    let mut nodes = centre(&look, width);
-    if width <= SIDE_COLUMNS_ABOVE {
+    let mut nodes = centre(&look);
+    let [left, top, frame_width, frame_height] = look.core.frame;
+    if frame_width <= SIDE_COLUMNS_ABOVE {
         return nodes;
     }
-    let side = (width * 0.21).min(280.0);
+    let side = (frame_width * 0.21).min(280.0);
     let mut placed = HashSet::new();
     for (column, x, names) in [
-        ("left", MARGIN, &config.left),
-        ("right", width - MARGIN - side, &config.right),
+        ("left", left, &config.left),
+        ("right", left + frame_width - side, &config.right),
     ] {
         let parent = format!("w-{column}");
         nodes.push(json!({"key":parent,"kind":"group","order":5,
-            "offset":[x, 24],"state":if entered { "in" } else { "" },
-            "states":{"in":{"offset":[x, 0]}},"transition_ms":400}));
-        let mut bottom = height - 32.0;
+            "offset":[x, 0]}));
+        let mut bottom = top + frame_height;
         for name in names.iter().rev() {
             if !placed.insert(name.as_str()) {
                 continue;
@@ -1060,7 +1361,7 @@ pub fn scene(
             let Some((h, mut children)) = widget(&look, name, &key, side) else {
                 continue;
             };
-            if bottom - h < 32.0 {
+            if bottom - h < top {
                 continue;
             }
             bottom -= h;
@@ -1088,10 +1389,21 @@ pub fn apply(scene: &mut InteractiveScene, core: Vec<Value>, widgets: Vec<Value>
 }
 
 fn expand(path: &str) -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(rest) = path.strip_prefix("$XDG_STATE_HOME/") {
+        return Some(state_home()?.join(rest));
+    }
     match path.strip_prefix("~/") {
-        Some(rest) => Some(PathBuf::from(std::env::var_os("HOME")?).join(rest)),
+        Some(rest) => Some(home()?.join(rest)),
         None => Some(path.into()),
     }
+}
+
+fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))
 }
 
 /// Runs a child to completion within `limit`, returning its first 4 KiB of
@@ -1130,6 +1442,43 @@ fn temporary(suffix: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(runtime).join(format!("hearth-lock-{}-{suffix}", std::process::id())))
 }
 
+fn is_png(path: &Path) -> Result<bool> {
+    let mut magic = [0; 8];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    Ok(magic == *b"\x89PNG\r\n\x1a\n")
+}
+
+/// The blurred backdrop of any wallpaper. Formats other than PNG are decoded by a child.
+pub fn load_wallpaper(path: &Path) -> Result<Backdrop> {
+    let metadata = std::fs::metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_WALLPAPER,
+        "Wallpaper must be a regular file of at most 64 MiB"
+    );
+    if is_png(path)? {
+        return load_backdrop(path);
+    }
+    let output = temporary("wallpaper.png")?;
+    let program = std::env::var("HEARTH_CONVERT").unwrap_or_else(|_| "convert".into());
+    let argv = [
+        program,
+        format!(
+            "{}[0]",
+            path.to_str().context("Wallpaper path is not UTF-8")?
+        ),
+        "-auto-orient".into(),
+        "-resize".into(),
+        "640x640".into(),
+        format!(
+            "PNG:{}",
+            output.to_str().context("Runtime path is not UTF-8")?
+        ),
+    ];
+    let result = run_bounded(&argv, Duration::from_secs(20)).and_then(|_| load_backdrop(&output));
+    let _ = std::fs::remove_file(&output);
+    result
+}
+
 /// A thumbnail of any picture. Other formats are decoded by a child, so a
 /// decoder crash cannot take the lock with it.
 fn picture(path: &Path, converter: &[String], side: u32, name: &str) -> Result<Backdrop> {
@@ -1138,9 +1487,7 @@ fn picture(path: &Path, converter: &[String], side: u32, name: &str) -> Result<B
         metadata.is_file() && metadata.len() <= MAX_SOURCE_IMAGE,
         "Picture must be a regular file of at most 16 MiB"
     );
-    let mut magic = [0; 8];
-    std::fs::File::open(path)?.read_exact(&mut magic)?;
-    if magic == *b"\x89PNG\r\n\x1a\n" {
+    if is_png(path)? {
         return load_thumbnail(path, side);
     }
     let output = temporary(&format!("{name}.png"))?;
@@ -1285,10 +1632,7 @@ fn notification_state(config: &Config) -> Option<PathBuf> {
     if let Some(path) = &config.notifications.state {
         return expand(path);
     }
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
-    Some(base.join("hearth/notifications.json"))
+    Some(state_home()?.join("hearth/notifications.json"))
 }
 
 /// Local readings, sampled until the lock ends.
@@ -1433,4 +1777,48 @@ pub fn collect(config: &Config) -> mpsc::Receiver<Update> {
         thread::spawn(move || follow_hub(config, sender));
     }
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn white(width: u32, height: u32) -> Backdrop {
+        Backdrop {
+            width,
+            height,
+            rgba: vec![255; (width * height * 4) as usize],
+        }
+    }
+    fn alpha(pixels: &Backdrop, x: u32, y: u32) -> u8 {
+        pixels.rgba[((y * pixels.width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn a_round_picture_keeps_clear_of_its_edges() {
+        for side in [7, 48, 96] {
+            let picture = round(white(side, side));
+            let clear = (ROUND_MARGIN.min(side as f32 / 8.0) - 0.5).max(0.0) as u32;
+            for at in 0..side {
+                for edge in 0..clear {
+                    assert_eq!(alpha(&picture, at, edge), 0);
+                    assert_eq!(alpha(&picture, edge, at), 0);
+                }
+            }
+            assert_eq!(alpha(&picture, side / 2, side / 2), 255);
+        }
+    }
+
+    #[test]
+    fn card_art_takes_the_shape_of_the_card() {
+        let art = card_art(&white(256, 256), 280.0, 154.0, 28.0);
+        assert_eq!((art.width, art.height), (256, 140));
+        assert_eq!(art.rgba.len(), 256 * 140 * 4);
+        assert_eq!(alpha(&art, 0, 0), 0);
+        assert_eq!(alpha(&art, 255, 139), 0);
+        assert_eq!(alpha(&art, 128, 0), 255);
+        assert_eq!(alpha(&art, 0, 70), 255);
+        let strip = card_art(&white(10, 1), 280.0, 154.0, 28.0);
+        assert_eq!((strip.height, strip.rgba.len()), (1, 40));
+    }
 }

@@ -58,6 +58,12 @@ Each target is answered by
 takes at most 32 windows and 16 outputs, sides of 16 to 1024 pixels and 2048 to
 90000 bytes per image.
 
+With `"assets":true` a preview carries `asset`, a PNG named
+`hearth-frames:FILE`, in place of `png`, or `"unchanged":true` when the image is
+as last sent.  `max_bytes` then does not apply.  Each source alternates between
+two files, which the worker removes when it ends.  Without a runtime directory
+the reply is inline as above.
+
 ## hearth-record
 
 ```

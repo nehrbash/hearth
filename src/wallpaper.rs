@@ -1,5 +1,7 @@
 //! Wallpaper selection and image preparation for `hearth-wallpaper`.
 
+pub mod video;
+
 use crate::config::OverlayEdge;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -181,7 +183,8 @@ pub fn overlay_x(edge: OverlayEdge, offset: i64, width: u32, output_width: u32) 
 }
 
 /// Blends straight-alpha RGBA rows `width` pixels wide over opaque BGRA rows
-/// `target_width` pixels wide, starting at `x` and clipped to the target.
+/// or premultiplied ones `target_width` pixels wide, starting at `x` and
+/// clipped to the target.
 pub fn blend_over(target: &mut [u8], target_width: u32, overlay: &[u8], width: u32, x: i64) {
     let (target_width, width) = (i64::from(target_width), i64::from(width));
     let (from, to) = (x.max(0), (x + width).min(target_width));
@@ -206,6 +209,7 @@ pub fn blend_over(target: &mut [u8], target_width: u32, overlay: &[u8], width: u
                     u32::from(above[source]) * alpha + u32::from(below[channel]) * (255 - alpha);
                 below[channel] = ((mixed + 127) / 255) as u8;
             }
+            below[3] = (alpha + (u32::from(below[3]) * (255 - alpha) + 127) / 255) as u8;
         }
     }
 }
@@ -398,6 +402,9 @@ mod tests {
         let mut half = vec![0, 0, 0, 0xff];
         blend_over(&mut half, 1, &[255, 255, 255, 128], 1, 0);
         assert_eq!(half, [128, 128, 128, 0xff]);
+        let mut clear = vec![0; 4];
+        blend_over(&mut clear, 1, &[255, 255, 255, 128], 1, 0);
+        assert_eq!(clear, [128; 4]);
     }
 
     #[test]

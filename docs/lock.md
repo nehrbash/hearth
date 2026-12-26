@@ -1,6 +1,6 @@
 # Session lock
 
-`hearth-lock --service NAME [--config DIR] [--config-dir DIR] [--wallpaper PNG]`
+`hearth-lock --service NAME [--config DIR] [--config-dir DIR] [--wallpaper IMAGE]`
 locks the session through `ext-session-lock-v1` and covers every output,
 including ones added while locked. It unlocks only after a PAM supervisor
 ([pam.md](pam.md)) reports `authenticated` for an attempt this process started.
@@ -20,6 +20,10 @@ of its attempt; a later prompt is shown and waits for new entry. The field holds
 at most 4096 bytes and is zeroized when taken. Scene nodes carry only the dot
 count. Caps lock, Num lock and `pam_faillock` notices show under the field.
 
+Until the compositor confirms the lock only the backdrop is drawn and input is
+ignored. After authentication the screen leaves within 600 ms; if drawing stalls,
+a watchdog releases the lock after 1.5 seconds. It is armed by authentication only.
+
 ## lock.json
 
 `<config root>/lock.json` chooses the widgets. A missing or invalid file means
@@ -27,16 +31,20 @@ none. Every key is optional.
 
 | Key | Value |
 |---|---|
-| `clock` | `{twelve_hour, font_family, letter_spacing}` |
+| `palette` | `{file, object, colors}`: a JSON file of colours that follows the desktop's scheme, the object inside it, and which of its names each `tokens.json` colour takes; a file with any bad colour is ignored whole |
+| `backdrop` | `{wallpaper, shader, images, params, fps, arrival_ms}`: the blurred wallpaper, and a shader under `shaders/` drawn over it with images under `assets/`; `params` are the shader's own numbers |
+| `motion` | `false` turns every animation off |
+| `clock` | `{twelve_hour, meridiem, font_family, letter_spacing, color, date_color}` |
 | `left`, `right` | widget names, top to bottom: `weather`, `media`, `notifications`, `resources`, `fetch`; hidden on outputs 1100 pixels wide or less |
-| `avatar` | `{path, frame, converter}`: the picture, a PNG under `assets/` drawn over it, and the command turning another format into PNG (`{input}`, `{output}`; default `gdk-pixbuf-thumbnailer`) |
+| `avatar` | `{path, frame, seal, converter}`: the picture, a PNG under `assets/` drawn over it, whether a ring is drawn round it, and the command turning another format into PNG (`{input}`, `{output}`; default `gdk-pixbuf-thumbnailer`) |
 | `session` | up to 6 `{label, icon, command, danger}` buttons; `command` is an argv run on click without confirmation |
-| `icon_font` | the family `session[].icon` glyphs are drawn in; without it buttons show labels |
+| `icon_font` | the family icons are drawn in; `session[].icon` stands beside the label |
+| `icons` | glyphs by name: `lock`, `previous`, `play`, `pause`, `next` and `weather-*` |
 | `media` | `{player, art}`: preferred player identity, and whether to show album art (`file:` or `https:`, the latter fetched with `curl`) |
 | `notifications` | `{show, state}`; see below |
 | `resources` | `{disk, fahrenheit}` |
 | `fetch` | `{title, swatches}`; swatches name `tokens.json` colours |
-| `style` | `{panel, border, radius}`; `panel` and `border` name `tokens.json` colours |
+| `style` | `{panel, border, frame, radius, cards}`; `panel`, `border` and `frame` name `tokens.json` colours, `frame` drawing ornamental edges; `cards` gives one widget its own `{radius, frame}` |
 | `fingerprint` | `{service, max_tries, available}`; see below |
 | `on_lock`, `on_unlock` | argv run once the lock is up and after it is released |
 

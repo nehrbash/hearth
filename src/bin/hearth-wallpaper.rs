@@ -1,9 +1,13 @@
-//! Paints the selected wallpaper on every output's background layer.
+//! Paints the selected wallpaper on every output's background layer, and runs
+//! the video wallpaper in place of it.
 
 use anyhow::{Context, Result, bail};
-use hearth::{config::Overlay, wallpaper};
+use hearth::{
+    config::Overlay,
+    wallpaper::{self, video},
+};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
@@ -33,7 +37,7 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 
-const USAGE: &str = "hearth-wallpaper [--config DIR] [--fallback-selection FILE] [--transition MS] [run] | set IMAGE | get | serve";
+const USAGE: &str = "hearth-wallpaper [--config DIR] [--fallback-selection FILE] [--transition MS] [--video-settings FILE] [--video-pointer POINTER] [run] | set IMAGE | get | serve";
 
 static FALLBACK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -41,9 +45,14 @@ fn current(file: &Path) -> Option<PathBuf> {
     wallpaper::current_selection(file, FALLBACK.get().and_then(|path| path.as_deref()))
 }
 
-/// Removes the flags from `arguments`, records the fallback selection and
-/// returns the configured overlays and the crossfade duration.
-fn configure(arguments: &mut Vec<String>) -> Result<(Vec<Result<Overlay>>, Duration)> {
+struct Flags {
+    overlays: Vec<Result<Overlay>>,
+    transition: Duration,
+    video: Option<video::Source>,
+}
+
+/// Removes the flags from `arguments` and records the fallback selection.
+fn configure(arguments: &mut Vec<String>) -> Result<Flags> {
     let mut take = |flag: &str| -> Result<Option<PathBuf>> {
         let Some(at) = arguments.iter().position(|argument| argument == flag) else {
             return Ok(None);
@@ -55,6 +64,16 @@ fn configure(arguments: &mut Vec<String>) -> Result<(Vec<Result<Overlay>>, Durat
     };
     let config = take("--config")?;
     let fallback = take("--fallback-selection")?;
+    let video_settings = take("--video-settings")?;
+    let video_pointer = match take("--video-pointer")? {
+        Some(value) => value
+            .into_os_string()
+            .into_string()
+            .ok()
+            .context("--video-pointer is not UTF-8")?,
+        None => String::new(),
+    };
+    let video = video_settings.map(|file| video::Source::new(file, video_pointer));
     let transition = match take("--transition")? {
         Some(value) => Duration::from_millis(
             value
@@ -70,10 +89,18 @@ fn configure(arguments: &mut Vec<String>) -> Result<(Vec<Result<Overlay>>, Durat
     let overlays = config
         .wallpaper_overlays()
         .unwrap_or_else(|error| vec![Err(error)]);
-    Ok((overlays, transition))
+    Ok(Flags {
+        overlays,
+        transition,
+        video,
+    })
 }
 /// How often the selection file is re-read.
 const POLL_MS: i32 = 1000;
+/// How often the video player is looked after.
+const VIDEO_POLL_MS: i32 = 250;
+/// Lets a burst of output changes end before the player is restarted.
+const OUTPUT_SETTLE: Duration = Duration::from_millis(1500);
 
 struct Surface {
     output: wl_output::WlOutput,
@@ -81,7 +108,10 @@ struct Surface {
     size: (u32, u32),
     scale: i32,
     configured: bool,
-    drawn: Option<(Option<PathBuf>, u32, u32)>,
+    /// A video plays here: the surface is on the bottom layer, clear but for
+    /// the overlays.
+    video: bool,
+    drawn: Option<(Option<PathBuf>, u32, u32, bool)>,
     /// The image of `drawn`, which a running fade ends on.
     shown: Option<Vec<u8>>,
     fade: Option<Fade>,
@@ -154,6 +184,13 @@ impl Wallpapers {
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Over a video this sits above other bottom surfaces.
+        match Region::new(&self.compositor) {
+            Ok(region) => layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region())),
+            Err(error) => eprintln!("hearth-wallpaper: input region: {error}"),
+        }
         layer.set_size(0, 0);
         layer.wl_surface().set_buffer_scale(scale);
         layer.commit();
@@ -163,6 +200,7 @@ impl Wallpapers {
             size: (0, 0),
             scale,
             configured: false,
+            video: false,
             drawn: None,
             shown: None,
             fade: None,
@@ -181,7 +219,9 @@ impl Wallpapers {
         }
         let scale = surface.scale.max(1) as u32;
         let (width, height) = (surface.size.0 * scale, surface.size.1 * scale);
-        let target = (selection.clone(), width, height);
+        let video = surface.video;
+        let selection = selection.filter(|_| !video);
+        let target = (selection.clone(), width, height, video);
         if surface.drawn.as_ref() == Some(&target) {
             return;
         }
@@ -189,7 +229,13 @@ impl Wallpapers {
         let mut pixels = selection
             .as_deref()
             .map(|image| wallpaper::render(image, width, height))
-            .unwrap_or_else(|| Ok(wallpaper::fill(width, height)))
+            .unwrap_or_else(|| {
+                Ok(if video {
+                    vec![0; width as usize * height as usize * 4]
+                } else {
+                    wallpaper::fill(width, height)
+                })
+            })
             .unwrap_or_else(|error| {
                 eprintln!("hearth-wallpaper: {error:#}");
                 wallpaper::fill(width, height)
@@ -201,7 +247,8 @@ impl Wallpapers {
             return;
         };
         let from = match (&surface.drawn, &surface.shown) {
-            _ if transition.is_zero() => None,
+            _ if transition.is_zero() || video => None,
+            (Some((.., true)), _) => None,
             // The first image fades in from the background colour.
             (None, _) => selection.is_some().then(|| wallpaper::fill(width, height)),
             (Some((previous, ..)), Some(shown))
@@ -234,7 +281,7 @@ impl Wallpapers {
         let Some(surface) = self.surfaces.get_mut(index) else {
             return;
         };
-        let (Some(shown), Some((_, width, height))) = (&surface.shown, &surface.drawn) else {
+        let (Some(shown), Some((_, width, height, _))) = (&surface.shown, &surface.drawn) else {
             return;
         };
         let (width, height) = (*width, *height);
@@ -287,6 +334,53 @@ impl Wallpapers {
         for index in 0..self.surfaces.len() {
             self.draw(index);
         }
+    }
+
+    /// Moves each surface under or over the video as `shown` says.
+    fn follow_video(&mut self, shown: Option<&video::Video>) {
+        for index in 0..self.surfaces.len() {
+            let surface = &self.surfaces[index];
+            let name = self
+                .outputs
+                .info(&surface.output)
+                .and_then(|info| info.name);
+            let video = shown.is_some_and(|video| video.covers(name.as_deref()));
+            if surface.video == video {
+                continue;
+            }
+            let surface = &mut self.surfaces[index];
+            surface.video = video;
+            surface.layer.set_layer(if video {
+                Layer::Bottom
+            } else {
+                Layer::Background
+            });
+            surface.layer.commit();
+            self.draw(index);
+        }
+    }
+
+    /// What a running player cannot adapt to.
+    fn geometry(&self) -> Vec<String> {
+        let mut outputs: Vec<_> = self
+            .outputs
+            .outputs()
+            .filter_map(|output| self.outputs.info(&output))
+            .map(|info| {
+                format!(
+                    "{:?}",
+                    (
+                        info.name,
+                        info.scale_factor,
+                        info.logical_position,
+                        info.logical_size,
+                        info.transform
+                    )
+                )
+            })
+            .collect();
+        outputs.sort();
+        outputs
     }
 }
 
@@ -434,7 +528,20 @@ delegate_layer!(Wallpapers);
 delegate_shm!(Wallpapers);
 delegate_registry!(Wallpapers);
 
-fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>, transition: Duration) -> Result<()> {
+fn player() -> video::Supervisor {
+    let program = std::env::var_os("HEARTH_MPVPAPER").unwrap_or_else(|| "mpvpaper".into());
+    let socket = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|runtime| PathBuf::from(runtime).join("hearth-video-wallpaper.sock"));
+    video::Supervisor::new(program, socket)
+}
+
+fn run(selection_file: &Path, flags: Flags) -> Result<()> {
+    let Flags {
+        overlays,
+        transition,
+        video: mut source,
+    } = flags;
     let overlays = overlays
         .into_iter()
         .map(|overlay| {
@@ -467,12 +574,34 @@ fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>, transition: Durati
     for output in outputs {
         state.add_output(&qh, output);
     }
+    let mut player = player();
+    let mut geometry = state.geometry();
+    let mut moved: Option<Instant> = None;
+    let poll_ms = if source.is_some() {
+        VIDEO_POLL_MS
+    } else {
+        POLL_MS
+    };
     loop {
         events.dispatch_pending(&mut state)?;
         let selection = current(selection_file);
         if selection != state.selection {
             state.selection = selection;
             state.draw_all();
+        }
+        if let Some(source) = &mut source {
+            let now = Instant::now();
+            let next = state.geometry();
+            if next != geometry {
+                geometry = next;
+                moved = Some(now);
+            }
+            if moved.is_some_and(|at| now.duration_since(at) >= OUTPUT_SETTLE) {
+                moved = None;
+                player.restart(now);
+            }
+            player.tick(source.poll(), now);
+            state.follow_video(player.shown(now));
         }
         events.flush()?;
         let Some(guard) = events.prepare_read() else {
@@ -483,7 +612,7 @@ fn run(selection_file: &Path, overlays: Vec<Result<Overlay>>, transition: Durati
             events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut fd, 1, POLL_MS) };
+        let ready = unsafe { libc::poll(&mut fd, 1, poll_ms) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -582,14 +711,14 @@ fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = configure(&mut arguments)
         .and_then(|flags| Ok((wallpaper::selection_file()?, flags)))
-        .and_then(|(file, (overlays, transition))| {
+        .and_then(|(file, flags)| {
             match arguments
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                [] | ["run"] => run(&file, overlays, transition),
+                [] | ["run"] => run(&file, flags),
                 ["set", image] => wallpaper::write_selection(&file, Path::new(image)),
                 ["serve"] => serve(&file),
                 ["get"] => {

@@ -163,7 +163,7 @@ fn path_nodes_draw_lines_and_arrowheads_clipped_to_their_bounds() -> Result<()> 
         assert_eq!(at(214, 53), background, "above the arrowhead's slope");
         assert_eq!(at(214, 67), background, "below the arrowhead's slope");
         assert_eq!(at(223, 60), background, "beyond the tip");
-        assert_eq!(at(214, 57), filled, "inside the arrowhead near its slope");
+        assert_eq!(at(212, 58), filled, "inside the arrowhead near its slope");
         assert_eq!(at(120, 52), background, "above the line");
         assert_eq!(at(120, 68), background, "below the line");
         assert_eq!(at(100, 120), filled, "escape line inside its bounds");
@@ -193,9 +193,12 @@ fn path_fill_uses_the_node_colour_and_state_transitions_recolour_it() -> Result<
     ] {
         let pixels = render(&gpu, &node(color), 1)?;
         let at = |x: usize, y: usize| &pixels[(y * 400 + x) * 4..][..4];
-        assert_eq!(
-            at(30, 30),
-            at(130, 30),
+        // The mask and the quad blend a translucent colour through different roundings.
+        assert!(
+            at(30, 30)
+                .iter()
+                .zip(at(130, 30))
+                .all(|(path, rect)| path.abs_diff(*rect) <= 1),
             "path matches a rect of colour {color:?}"
         );
     }

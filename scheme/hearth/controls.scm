@@ -32,7 +32,7 @@
                              #:key (text-size (control-font 'normal))
                              (text-suffix "-text") (text-top 5)
                              (text-left 8) (text-width (- width text-left 8))
-                             (text-height (- height 10)))
+                             (text-height (- height 10)) (radius (/ height 2)))
   (let ((button-color (theme-color style))
         (label-color (theme-color (case style
                                     ((primary) 'on-primary)
@@ -45,7 +45,7 @@
         (states . ((hover . ((offset . ,(vector x (- y 1)))))
                    (pressed . ((offset . ,(vector x (+ y 1))))))))
       `((key . ,(string-append key "-bg")) (parent . ,key) (kind . "rect")
-        (bounds . ,(vector 0 0 width height)) (color . ,button-color)
+        (bounds . ,(vector 0 0 width height)) (radius . ,radius) (color . ,button-color)
         (states . ((focus . ((color . ,(theme-color 'accent)))))))
       `((key . ,(string-append key text-suffix)) (parent . ,key)
         (kind . "text") (order . 1)
@@ -88,9 +88,14 @@
   (list `((key . ,key) (kind . "text") (order . ,order) (text . ,text) (font_size . ,size)
           (color . ,color) (overflow . ,overflow) (layout . ,style))))
 
+(define card-radius 14)
+;; More than half of any button's height; the renderer clamps it to a pill.
+(define pill-radius 999)
+
 ;; Fills its container: the background of a laid-out group.
-(define* (layout-fill key color #:key (input? #f) (order -1) (states '()))
+(define* (layout-fill key color #:key (input? #f) (order -1) (states '()) (radius card-radius))
   (list `((key . ,key) (kind . "rect") (order . ,order) (color . ,color)
+          ,@(if (zero? radius) '() `((radius . ,radius)))
           ,@(if input? '((input . #t)) '())
           ,@(if (null? states) '() `((states . ,states)))
           (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0))))))
@@ -110,7 +115,8 @@
                          (padding . #(8 16 8 16)) (shrink . 0) ,@layout))))
       (adopt key
         (list (layout-fill (string-append key "-bg") (theme-color style)
-                           #:states `((focus . ((color . ,(theme-color 'accent))))))
+                           #:states `((focus . ((color . ,(theme-color 'accent)))))
+                           #:radius pill-radius)
               (list `((key . ,(string-append key "-text")) (kind . "text") (order . 1)
                       (text . ,label) (font_size . ,text-size) (color . ,label-color)
                       (overflow . "ellipsis") (layout . ())

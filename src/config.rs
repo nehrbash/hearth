@@ -382,6 +382,17 @@ pub struct PanelSpec {
     pub min_width: Option<u32>,
     #[serde(default)]
     pub min_height: Option<u32>,
+    /// Drawn on the output's host stage when one runs.
+    #[serde(default = "enabled")]
+    pub hosted: bool,
+    /// Closes and is closed by the other exclusive panels; a panel that is not may be
+    /// open beside them.
+    #[serde(default = "enabled")]
+    pub exclusive: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl PanelSpec {

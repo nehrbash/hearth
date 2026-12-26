@@ -117,6 +117,76 @@ fn paths_fill_stroke_curves_holes_clip_and_layer_match_png() -> Result<()> {
     );
     Ok(())
 }
+fn triangle(color: [f32; 4], stroke: Option<f32>) -> Result<Node> {
+    Ok(Node::Path(PathData::new(
+        &[
+            Move([10.0, 10.0]),
+            Line([50.0, 10.0]),
+            Line([10.0, 50.0]),
+            Close,
+        ],
+        Some(Fill {
+            color,
+            rule: FillRule::NonZero,
+        }),
+        stroke.map(|width| Stroke {
+            color,
+            width,
+            cap: LineCap::Round,
+            join: LineJoin::Round,
+        }),
+    )?))
+}
+#[test]
+fn path_edges_are_smooth_and_translucent_strokes_blend_once() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let red = |nodes: Vec<Node>| -> Result<Vec<u8>> {
+        let pixels = render::offscreen(&gpu, &Scene::new(nodes)?, 64, 64)?;
+        Ok(pixels.chunks(4).map(|pixel| pixel[0]).collect())
+    };
+    let at = |pixels: &[u8], x: usize, y: usize| pixels[y * 64 + x];
+    let solid = red(vec![triangle([1.0; 4], None)?])?;
+    let (inside, outside) = (at(&solid, 15, 15), at(&solid, 60, 60));
+    assert_eq!(inside, 255);
+    let edge = at(&solid, 30, 29);
+    assert!(outside < edge && edge < inside, "{outside} {edge} {inside}");
+    assert_eq!(at(&solid, 9, 20), outside, "whole-pixel edges stay crisp");
+    assert_eq!(at(&solid, 10, 20), inside);
+
+    let veil = [1.0, 1.0, 1.0, 0.5];
+    let outlined = red(vec![triangle(veil, Some(6.0))?])?;
+    assert_eq!(
+        at(&outlined, 11, 20),
+        at(&outlined, 20, 20),
+        "the stroke over the fill is one layer"
+    );
+    Ok(())
+}
+#[test]
+fn a_faded_group_blends_its_overlaps_once() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let pixels = render::offscreen(
+        &gpu,
+        &Scene::new(vec![Node::Clip {
+            bounds: Bounds::new(0.0, 0.0, 40.0, 64.0),
+            children: vec![Node::Fade {
+                opacity: 0.5,
+                children: vec![
+                    rect(5.0, 5.0, 20.0, 20.0, [1.0; 4]),
+                    rect(15.0, 15.0, 40.0, 20.0, [1.0; 4]),
+                    triangle([1.0; 4], None)?,
+                ],
+            }],
+        }])?,
+        64,
+        64,
+    )?;
+    let at = |x: usize, y: usize| pixels[(y * 64 + x) * 4];
+    assert_eq!(at(7, 7), at(20, 20), "an overlap is no brighter");
+    assert!(at(60, 60) < at(20, 20) && at(20, 20) < 255);
+    assert_eq!(at(45, 20), at(60, 60), "cut at the clip");
+    Ok(())
+}
 #[test]
 fn transformed_path_replacement_is_atomic() -> Result<()> {
     let path = leaf()?;

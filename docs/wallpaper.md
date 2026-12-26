@@ -45,6 +45,28 @@ and anything off the output clipped. `width` and `offset` are logical pixels;
 `outputs` limits the overlay to those outputs. A broken overlay is logged once
 and skipped. Changes to the list need a restart of the painter.
 
+## Video
+
+`--video-settings FILE` follows a JSON file and `--video-pointer POINTER` (a
+JSON pointer, default the whole document) names the object in it:
+
+```json
+{"path": "~/Videos/wall.mp4", "output": "DP-1 DP-2", "speed": 0.5, "enabled": true}
+```
+
+While `path` names a file and `enabled` is not false, the painter keeps one
+`mpvpaper` child (`HEARTH_MPVPAPER` overrides it) on the background layer, on
+the named outputs or all of them. A second later the painter's surfaces there
+move to the bottom layer and hold only the overlays, so the still never covers
+the video. `speed` changes reach the running player; a new path or output list,
+or an output changing mode, scale or position, restarts it. A player that exits
+is restarted after 1, 2, 4, 8, 16 and then 30 seconds, and it dies with the
+painter. It pauses while a fullscreen window covers an output, which pauses
+every output, since one process serves them all.
+
+Selecting a still does not end video mode; whoever owns the settings file
+clears `path`.
+
 ## Picker
 
 `hearth panel wallpaper` shows the images in `$XDG_DATA_HOME/wallpaper`

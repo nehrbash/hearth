@@ -1230,8 +1230,8 @@ fn validate_configs(configs: &[MonitorConfig], monitors: &[DisplayMonitor]) -> R
         );
         ensure!(config.transform <= 7, "Invalid display transform");
         ensure!(
-            config.vrr == monitor.config.vrr,
-            "VRR policy is read-only in the display editor"
+            config.vrr == monitor.config.vrr || config.vrr.is_some_and(|policy| policy <= 3),
+            "Invalid VRR policy"
         );
         ensure!(
             matches!(config.bit_depth, 8 | 10),
@@ -1485,8 +1485,11 @@ fn candidate_file(
                 before.identity == after.identity,
                 "Display identities changed"
             );
-            ensure!(before.vrr == after.vrr, "VRR policy is read-only");
             let mut fields = Vec::new();
+            if before.vrr != after.vrr {
+                let policy = after.vrr.context("A VRR policy cannot be removed")?;
+                fields.push(("vrr".into(), policy.to_string()));
+            }
             if before.enabled != after.enabled {
                 fields.push(("disabled".into(), (!after.enabled).to_string()));
             }

@@ -7,7 +7,7 @@ trap 'kill "$panel" "$one" "$two" 2>/dev/null || true' EXIT
 active() { hyprctl -j activewindow | grep -m1 '"title"' | cut -d'"' -f4; }
 count() { hyprctl -j clients | grep -c '"pid"'; }
 open_panel() {
-  "$bin/hearth" panel windows &
+  "$bin/hearth" panel switcher &
   panel=$!
   for _ in $(seq 100); do
     hyprctl layers | grep -q 'namespace: hearth-stage' && break

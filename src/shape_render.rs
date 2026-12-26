@@ -10,13 +10,29 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use wgpu::util::DeviceExt;
 
+mod blob;
+pub(crate) use blob::BlobRenderer;
+pub use blob::{Blob, BlobFrame, BlobRect, BlobShadow, BlobSpec, MAX_BLOB_RECTS};
+
 pub const MAX_STOPS: usize = 8;
 pub const MAX_CURVES: usize = 256;
 const VERTICES: u32 = 50;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    /// From the centre to the ellipse that touches the rect's edges.
+    Radial,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Gradient {
-    /// Degrees; 0 runs left to right and 90 top to bottom.
+    #[serde(default)]
+    pub kind: GradientKind,
+    /// Degrees; 0 runs left to right and 90 top to bottom. Unused by a radial gradient.
+    #[serde(default)]
     pub angle: f32,
     pub stops: Vec<(f32, Rgba)>,
 }
@@ -157,7 +173,8 @@ fn instance(shape: &Shape) -> Instance {
             }
             if let Some(gradient) = gradient {
                 let (sin, cos) = gradient.angle.to_radians().sin_cos();
-                out.dir = [cos, sin, 0.0, 0.0];
+                let radial = f32::from(u8::from(gradient.kind == GradientKind::Radial));
+                out.dir = [cos, sin, radial, 0.0];
                 let stops = gradient.stops.iter().take(MAX_STOPS);
                 out.params[3] = stops.len() as f32;
                 for (i, (at, color)) in stops.enumerate() {

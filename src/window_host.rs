@@ -1,6 +1,6 @@
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicU64, Ordering},
@@ -94,8 +94,9 @@ impl Drop for PrivateDirectory {
 }
 
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
-    match fs::create_dir(path) {
-        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))?,
+    // Private from the start: another process may check it as soon as it exists.
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
@@ -104,7 +105,8 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o077 == 0,
-        "Directory must be private and owned by this user"
+        "{} must be private and owned by this user",
+        path.display()
     );
     Ok(())
 }

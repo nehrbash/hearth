@@ -12,12 +12,15 @@ use hearth::{
     render::Renderer,
     resources::{AssetRef, AssetRoots, Waker},
     session_lock::{
-        Backdrop, Face, Key, LockModel, LockPalette, Phase, load_backdrop, token_colors,
+        Backdrop, Face, Key, LockModel, LockPalette, Phase, linear,
+        stage::{Frame, Layers, Stage},
     },
+    wallpaper,
 };
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
+use serde_json::Value;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
@@ -41,6 +44,7 @@ use smithay_client_toolkit::{
 use std::{
     io,
     os::fd::AsRawFd,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     ptr::NonNull,
@@ -49,7 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, EventQueue, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
@@ -60,6 +64,10 @@ const FINGER_DEADLINE: Duration = Duration::from_secs(25);
 const LEFT_BUTTON: u32 = 0x110;
 /// A gap this long between loop passes means the machine slept.
 const SLEPT: Duration = Duration::from_secs(10);
+/// The session unlocks this long after authentication whatever the drawing does.
+const UNLOCK_LIMIT: Duration = Duration::from_millis(1500);
+const EXIT_LIMIT: Duration = Duration::from_secs(2);
+const DISPLAY_WAIT: i32 = 16;
 
 // The GPU surface must drop before the lock surface that backs it.
 struct View {
@@ -68,10 +76,26 @@ struct View {
     output: wl_output::WlOutput,
     config: wgpu::SurfaceConfiguration,
     scene: InteractiveScene,
+    backdrop: InteractiveScene,
+    seal: Option<InteractiveScene>,
     logical: (u32, u32),
     scale: u32,
     configured: bool,
-    entered: bool,
+    /// The backdrop and seal no longer match the output or what was loaded.
+    stale: bool,
+    /// The compositor has not yet shown the last frame. An output that is off never does, so
+    /// animations wait for it instead of blocking on its next buffer.
+    awaiting: bool,
+    /// An animation moved since the last frame.
+    moved: bool,
+    drifted: Instant,
+    shown: Option<Frame>,
+}
+
+/// The backdrop's shader node and the images it still waits for.
+struct PendingShader {
+    node: Value,
+    images: Vec<AssetRef>,
 }
 
 struct Locker {
@@ -79,6 +103,10 @@ struct Locker {
     instance: wgpu::Instance,
     gpu: Gpu,
     renderer: Renderer,
+    stage: Stage,
+    motion: bool,
+    /// When the compositor confirmed the lock.
+    since: Option<Instant>,
     template: wgpu::SurfaceConfiguration,
     compositor: CompositorState,
     outputs: OutputState,
@@ -99,6 +127,8 @@ struct Locker {
     data: Data,
     roots: Option<Arc<AssetRoots>>,
     frame: Option<(String, AssetRef)>,
+    pending_shader: Option<PendingShader>,
+    shader: Option<Value>,
     children: Vec<Child>,
     face: Face,
     backdrop: Option<Backdrop>,
@@ -132,25 +162,39 @@ impl Locker {
             .outputs
             .info(&output)
             .map_or(1, |info| info.scale_factor.max(1) as u32);
-        let mut scene = InteractiveScene::with_assets(self.roots.clone());
-        scene.set_scale(scale);
+        let scene = || {
+            let mut scene = InteractiveScene::with_assets(self.roots.clone());
+            scene.set_scale(scale);
+            scene
+        };
+        let (content, backdrop, seal) = (scene(), scene(), scene());
         self.views.push(View {
             gpu_surface,
             lock_surface,
             output,
             config: self.template.clone(),
-            scene,
+            scene: content,
+            backdrop,
+            seal: self.motion.then_some(seal),
             logical: (0, 0),
             scale,
             configured: false,
-            entered: false,
+            stale: true,
+            awaiting: false,
+            moved: false,
+            drifted: Instant::now(),
+            shown: None,
         });
         Ok(())
     }
 
-    fn key(&mut self, key: Key) {
+    fn takes_input(&self) -> bool {
         // An unlock before the compositor confirms the lock would be ignored.
-        if !self.locked {
+        self.locked && self.model.phase != Phase::Unlocked
+    }
+
+    fn key(&mut self, key: Key) {
+        if !self.takes_input() {
             return;
         }
         if let Some(input) = self.model.key(key)
@@ -289,33 +333,208 @@ impl Locker {
         }
     }
 
-    /// Applies the current state when `apply`, and presents every output. A
-    /// frame that fails is retried or skipped: ending the process would take the
-    /// password field with it.
-    fn draw(&mut self, apply: bool) {
+    /// Makes the backdrop's shader drawable once the session is locked and its images are
+    /// decoded.
+    fn load_shader(&mut self) {
+        if !self.locked {
+            return;
+        }
+        let (Some(roots), Some(pending)) = (&self.roots, &mut self.pending_shader) else {
+            return;
+        };
+        let ignore: Waker = Arc::new(|| {});
+        let mut failed = None;
+        pending
+            .images
+            .retain(|asset| match roots.request(asset, &ignore) {
+                Ok(image) => image.is_none(),
+                Err(error) => {
+                    failed = Some(error);
+                    false
+                }
+            });
+        if let Some(error) = failed {
+            eprintln!("hearth-lock: backdrop: {error:#}");
+            self.pending_shader = None;
+        } else if pending.images.is_empty() {
+            self.shader = self.pending_shader.take().map(|pending| pending.node);
+            self.backdrop_changed();
+        }
+    }
+
+    fn backdrop_changed(&mut self) {
+        for view in &mut self.views {
+            view.stale = true;
+        }
+        self.dirty = true;
+    }
+
+    fn pose(&self, now: Instant) -> Frame {
+        if !self.motion {
+            return Frame::REST;
+        }
+        let seal = self.face.icon_font.is_some() && self.face.lock_icon.is_some();
+        self.since.map_or(Frame::START, |since| {
+            Frame::arriving(now.saturating_duration_since(since), seal)
+        })
+    }
+
+    /// Applies the current state when `apply` and presents every output, else only those
+    /// where something moved. A frame that fails is drawn again without its effects:
+    /// ending the process would take the password field with it.
+    fn draw(&mut self, qh: &QueueHandle<Self>, frame: &Frame, apply: bool) {
         self.dirty = false;
-        let mut again = false;
+        let mut failed = false;
         for view in self.views.iter_mut().filter(|v| v.configured) {
             if apply {
                 let (w, h) = (view.logical.0 as f32, view.logical.1 as f32);
-                let core = self.model.scene(w, h, &self.face, self.backdrop.as_ref());
-                let widgets = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    lock_widgets::scene(&self.widgets, &self.data, &self.theme, w, h, view.entered)
+                if view.stale {
+                    view.stale = false;
+                    lay_backdrop(
+                        &mut view.backdrop,
+                        &self.model,
+                        (w, h),
+                        self.backdrop.as_ref(),
+                        self.shader.as_ref(),
+                    );
+                    if let Some(nodes) = self.model.seal(w, h, &self.face)
+                        && let Some(Err(error)) = view.seal.as_mut().map(|seal| seal.apply(&nodes))
+                    {
+                        eprintln!("hearth-lock: seal: {error:#}");
+                        view.seal = None;
+                    }
+                }
+                let core = self.model.scene(w, h, &self.face);
+                let widgets = catch_unwind(AssertUnwindSafe(|| {
+                    lock_widgets::scene(&self.widgets, &self.data, &self.theme, w, h)
                 }))
                 .unwrap_or_default();
                 if let Err(error) = lock_widgets::apply(&mut view.scene, core, widgets) {
                     eprintln!("hearth-lock: scene: {error:#}");
                 }
-                if !view.entered {
-                    view.entered = true;
-                    again = true;
-                }
+            } else if view.awaiting || (!view.moved && view.shown == Some(*frame)) {
+                continue;
             }
-            if let Err(error) = present(&self.gpu, &mut self.renderer, view) {
+            if let Err(error) = present(
+                &self.gpu,
+                &mut self.renderer,
+                &mut self.stage,
+                view,
+                qh,
+                frame,
+            ) {
                 eprintln!("hearth-lock: draw: {error:#}");
+                failed = true;
+                // The next change draws again; until then a broken output is left alone.
+                view.moved = false;
+                view.shown = Some(*frame);
             }
         }
-        self.dirty |= again;
+        if failed && self.plain() {
+            self.backdrop_changed();
+        }
+    }
+
+    /// Gives up everything the password field does not need, with a fresh renderer; `false`
+    /// when there was nothing left to give up.
+    fn plain(&mut self) -> bool {
+        let had = self.motion || self.shader.is_some() || self.pending_shader.is_some();
+        self.motion = false;
+        self.shader = None;
+        self.pending_shader = None;
+        self.renderer = Renderer::new(&self.gpu, self.template.format);
+        self.stage = Stage::new(self.template.format, linear(self.model.palette().bg));
+        had
+    }
+
+    /// Moves the scenes on by `delta`. The backdrop's drift keeps its own slower pace.
+    fn advance(&mut self, now: Instant, delta: Seconds) -> Result<()> {
+        for view in &mut self.views {
+            if view.scene.is_active() {
+                view.moved |= view.scene.advance(delta).changed;
+            }
+            let pace = view.backdrop.idle_interval().unwrap_or_default();
+            let passed = now.saturating_duration_since(view.drifted);
+            if !view.backdrop.is_active() {
+                view.drifted = now;
+            } else if passed >= pace {
+                let step = Seconds::new(passed.as_secs_f64().min(0.1))?;
+                view.moved |= view.backdrop.advance(step).changed;
+                view.drifted = now;
+            }
+        }
+        Ok(())
+    }
+
+    /// How long the loop may sleep, in milliseconds.
+    fn rest(&self, attempts: bool, now: Instant) -> i32 {
+        if self.dirty {
+            return DISPLAY_WAIT;
+        }
+        let mut wait = if attempts || self.model.flashing() || self.pending_shader.is_some() {
+            50
+        } else {
+            250
+        };
+        let frame = self.pose(now);
+        for view in self.views.iter().filter(|v| v.configured && !v.awaiting) {
+            if view.moved || view.shown != Some(frame) || view.scene.is_active() {
+                return DISPLAY_WAIT;
+            }
+            if view.backdrop.is_active() {
+                let pace = view.backdrop.idle_interval().unwrap_or_default();
+                let passed = now.saturating_duration_since(view.drifted);
+                let left = pace.saturating_sub(passed).as_millis() as i32 + 1;
+                wait = wait.min(left);
+            }
+        }
+        wait
+    }
+
+    /// Plays the leaving animation for as long as it lasts or until something fails.
+    fn farewell(&mut self, events: &mut EventQueue<Self>, qh: &QueueHandle<Self>) {
+        let began = Instant::now();
+        let from = self.pose(began);
+        while let Some(frame) = from.leaving(began.elapsed()) {
+            for view in self
+                .views
+                .iter_mut()
+                .filter(|v| v.configured && !v.awaiting)
+            {
+                if let Err(error) = present(
+                    &self.gpu,
+                    &mut self.renderer,
+                    &mut self.stage,
+                    view,
+                    qh,
+                    &frame,
+                ) {
+                    eprintln!("hearth-lock: draw: {error:#}");
+                    return;
+                }
+            }
+            if let Err(error) = self.wait_for_display(events) {
+                eprintln!("hearth-lock: {error:#}");
+                return;
+            }
+        }
+    }
+
+    fn wait_for_display(&mut self, events: &mut EventQueue<Self>) -> Result<()> {
+        events.flush()?;
+        if let Some(guard) = events.prepare_read() {
+            let mut fd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // The prepared read owns this descriptor through poll.
+            if unsafe { libc::poll(&mut fd, 1, DISPLAY_WAIT) } > 0 {
+                guard.read()?;
+            }
+        }
+        events.dispatch_pending(self)?;
+        Ok(())
     }
 
     fn pointer_input(
@@ -336,7 +555,7 @@ impl Locker {
             return;
         }
         self.dirty = true;
-        if !self.locked {
+        if !self.takes_input() {
             return;
         }
         for event in events {
@@ -371,8 +590,80 @@ fn drive_finger(
     Ok(changed)
 }
 
-fn present(gpu: &Gpu, renderer: &mut Renderer, view: &mut View) -> Result<()> {
-    let scene = view.scene.scene()?;
+/// Fills the backdrop, dropping first the shader and then the picture if they are refused.
+fn lay_backdrop(
+    scene: &mut InteractiveScene,
+    model: &LockModel,
+    (width, height): (f32, f32),
+    picture: Option<&Backdrop>,
+    shader: Option<&Value>,
+) {
+    for (picture, shader) in [(picture, shader), (picture, None), (None, None)] {
+        let nodes = model.backdrop(width, height, picture, shader);
+        let laid = catch_unwind(AssertUnwindSafe(|| {
+            scene.apply(&nodes).and_then(|_| scene.scene().map(|_| ()))
+        }));
+        match laid {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => eprintln!("hearth-lock: backdrop refused: {error:#}"),
+            Err(_) => eprintln!("hearth-lock: backdrop panicked"),
+        }
+    }
+}
+
+/// Unlocks if the returned sender is still held after [`UNLOCK_LIMIT`], and ends the process
+/// if it is held for [`EXIT_LIMIT`] more. `None` when no thread can be started.
+fn unlock_regardless(lock: SessionLock, conn: Connection) -> Option<mpsc::Sender<()>> {
+    let (done, finished) = mpsc::channel::<()>();
+    let watch = move || {
+        let held = |limit| finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+        if !held(UNLOCK_LIMIT) {
+            return;
+        }
+        eprintln!("hearth-lock: drawing stalled; unlocking without it");
+        lock.unlock();
+        let _ = conn.flush();
+        if held(EXIT_LIMIT) {
+            // The stalled thread may hold any lock, so nothing is torn down.
+            unsafe { libc::_exit(0) };
+        }
+    };
+    thread::Builder::new().spawn(watch).ok().map(|_| done)
+}
+
+/// Presents one output, with a panic in the drawing turned into an error.
+fn present(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    stage: &mut Stage,
+    view: &mut View,
+    qh: &QueueHandle<Locker>,
+    frame: &Frame,
+) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(|| {
+        present_unguarded(gpu, renderer, stage, view, qh, frame)
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("drawing panicked")))
+}
+
+fn present_unguarded(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    stage: &mut Stage,
+    view: &mut View,
+    qh: &QueueHandle<Locker>,
+    pose: &Frame,
+) -> Result<()> {
+    let layers = Layers {
+        backdrop: Some(view.backdrop.scene()?),
+        seal: view
+            .seal
+            .as_ref()
+            .filter(|_| !pose.at_rest())
+            .map(InteractiveScene::scene)
+            .transpose()?,
+        content: view.scene.scene()?,
+    };
     let frame = match view.gpu_surface.get_current_texture() {
         Ok(frame) => frame,
         Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -380,17 +671,28 @@ fn present(gpu: &Gpu, renderer: &mut Renderer, view: &mut View) -> Result<()> {
             view.gpu_surface.get_current_texture()?
         }
         // An output that is powered off hands out no frames.
-        Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+        Err(wgpu::SurfaceError::Timeout) => {
+            view.awaiting = true;
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     };
     let target = frame.texture.create_view(&Default::default());
-    renderer.draw(
+    stage.draw(
         gpu,
+        renderer,
         &target,
-        &scene,
         [view.config.width, view.config.height],
+        layers,
+        pose,
     )?;
+    // Presenting commits the surface, and the callback with it.
+    let surface = view.lock_surface.wl_surface();
+    surface.frame(qh, surface.clone());
     frame.present();
+    view.awaiting = true;
+    view.moved = false;
+    view.shown = Some(*pose);
     Ok(())
 }
 
@@ -419,7 +721,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Sets the local time and "WEEKDAY • D MONTH" date; `true` when they changed.
-fn tell_time(face: &mut Face, twelve_hour: bool) -> bool {
+fn tell_time(face: &mut Face, clock: &lock_widgets::Clock) -> bool {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // localtime_r fills the caller-owned tm.
@@ -429,10 +731,10 @@ fn tell_time(face: &mut Face, twelve_hour: bool) -> bool {
     let tm = unsafe { tm.assume_init() };
     let day = DAYS.get(tm.tm_wday as usize).unwrap_or(&"");
     let month = MONTHS.get(tm.tm_mon as usize).unwrap_or(&"");
-    let (hour, meridiem) = clock_hour(tm.tm_hour, twelve_hour);
+    let (hour, meridiem) = clock_hour(tm.tm_hour, clock.twelve_hour);
     let hours = format!("{hour:02}");
     let minutes = format!("{:02}", tm.tm_min);
-    let meridiem = meridiem.map(str::to_owned);
+    let meridiem = meridiem.filter(|_| clock.meridiem).map(str::to_owned);
     if hours == face.hours && minutes == face.minutes && meridiem == face.meridiem {
         return false;
     }
@@ -453,6 +755,8 @@ fn clock_hour(hour: i32, twelve_hour: bool) -> (i32, Option<&'static str>) {
 impl SessionLockHandler for Locker {
     fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
         self.locked = true;
+        self.since = Some(Instant::now());
+        self.dirty = true;
     }
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
         self.finished = true;
@@ -479,6 +783,8 @@ impl SessionLockHandler for Locker {
                 .set_buffer_scale(view.scale as i32);
             view.gpu_surface.configure(device, &view.config);
             view.configured = true;
+            view.stale = true;
+            view.awaiting = false;
         }
         self.dirty = true;
     }
@@ -501,7 +807,21 @@ impl CompositorHandler for Locker {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|v| v.lock_surface.wl_surface() == surface)
+        {
+            view.awaiting = false;
+        }
+    }
     fn surface_enter(
         &mut self,
         _: &Connection,
@@ -730,18 +1050,14 @@ struct Options {
     policy: Policy,
     attempt: bool,
     wallpaper: Option<PathBuf>,
-    config: Option<PathBuf>,
+    config: Option<hearth::config::Config>,
 }
 
 /// A broken config root costs the lock its theme, never its password field.
-fn config_root(explicit: Option<&Path>) -> Option<PathBuf> {
-    match hearth::config::Config::resolve(explicit) {
-        Ok(config) => config.root().map(Path::to_owned),
-        Err(error) => {
-            eprintln!("hearth-lock: {error:#}; using default colours");
-            None
-        }
-    }
+fn resolve_config(explicit: Option<&Path>) -> Option<hearth::config::Config> {
+    hearth::config::Config::resolve(explicit)
+        .map_err(|error| eprintln!("hearth-lock: {error:#}; using default colours"))
+        .ok()
 }
 
 fn options() -> Result<Options> {
@@ -762,7 +1078,7 @@ fn options() -> Result<Options> {
             "--wallpaper" => wallpaper = Some(args.next().context("Missing wallpaper")?.into()),
             "--help" => {
                 println!(
-                    "Usage: hearth-lock --service PAM_SERVICE [--config DIR] [--config-dir PAM_DIR] [--wallpaper PNG]"
+                    "Usage: hearth-lock --service PAM_SERVICE [--config DIR] [--config-dir PAM_DIR] [--wallpaper IMAGE]"
                 );
                 std::process::exit(0);
             }
@@ -781,14 +1097,39 @@ fn options() -> Result<Options> {
         config: if attempt {
             None
         } else {
-            config_root(config.as_deref())
+            resolve_config(config.as_deref())
         },
     })
 }
 
-/// Reports once whether a finger is enrolled.
-fn probe_finger(options: &FingerprintOptions) -> mpsc::Receiver<bool> {
+/// The blurred wallpaper, decoded off the main thread so the lock never waits for it:
+/// `explicit`, or the one selected for the desktop.
+fn load_picture(
+    explicit: Option<PathBuf>,
+    config: Option<hearth::config::Config>,
+) -> mpsc::Receiver<Result<Backdrop>> {
     let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let selected = || {
+            let fallback = config
+                .and_then(|config| config.settings().ok())
+                .and_then(|settings| settings.wallpaper_fallback);
+            wallpaper::current_selection(&wallpaper::selection_file().ok()?, fallback.as_deref())
+        };
+        if let Some(path) = explicit.or_else(selected) {
+            let _ = sender.send(lock_widgets::load_wallpaper(&path));
+        }
+    });
+    receiver
+}
+
+/// Reports once whether a finger is enrolled. A policy PAM does not have would only fail, so
+/// it counts as no finger.
+fn probe_finger(options: &FingerprintOptions, policies: Option<&Path>) -> mpsc::Receiver<bool> {
+    let (sender, receiver) = mpsc::channel();
+    let policy = policies
+        .unwrap_or(Path::new("/etc/pam.d"))
+        .join(&options.service);
     let user = std::env::var("USER").unwrap_or_default();
     let argv: Vec<String> = options
         .available
@@ -796,12 +1137,71 @@ fn probe_finger(options: &FingerprintOptions) -> mpsc::Receiver<bool> {
         .map(|a| a.replace("{user}", &user))
         .collect();
     thread::spawn(move || {
-        let enrolled = argv.is_empty()
-            || lock_widgets::run_bounded(&argv, Duration::from_secs(5))
-                .is_ok_and(|output| !output.contains("no fingers enrolled"));
+        let enrolled = policy.is_file()
+            && (argv.is_empty()
+                || lock_widgets::run_bounded(&argv, Duration::from_secs(5))
+                    .is_ok_and(|output| !output.contains("no fingers enrolled")));
         let _ = sender.send(enrolled);
     });
     receiver
+}
+
+/// Loads the theme, widgets and assets of the config root. Each failure costs only its part.
+fn load_config(locker: &mut Locker, root: Option<&Path>) {
+    if let Some(root) = root {
+        let fonts = root.join("fonts");
+        if fonts.is_dir()
+            && let Err(error) = hearth::text::load_config_fonts(&fonts)
+        {
+            eprintln!("hearth-lock: fonts: {error:#}");
+        }
+    }
+    let widgets = Config::load(root);
+    let colors = lock_widgets::colors(&widgets, root);
+    let palette = LockPalette::from_colors(&colors).unwrap_or_else(|_| LockPalette::load(root));
+    locker.model.set_palette(palette);
+    locker.stage = Stage::new(locker.template.format, linear(palette.bg));
+    locker.theme = Theme::new(colors);
+    let clock = &widgets.clock;
+    let color = |spec: &Option<String>| spec.as_deref().and_then(|s| locker.theme.color(s));
+    locker.face.clock_color = color(&clock.color);
+    locker.face.date_color = color(&clock.date_color);
+    locker.face.font_family = clock.font_family.clone();
+    if (-100.0..=100.0).contains(&clock.letter_spacing) {
+        locker.face.letter_spacing = clock.letter_spacing;
+    }
+    locker.face.icon_font = widgets.icon_font.clone();
+    locker.face.lock_icon = widgets.icons.get("lock").cloned();
+    locker.motion = widgets.motion;
+    let frame = widgets.avatar.as_ref().and_then(|a| a.frame.clone());
+    let shader = widgets.backdrop.shader_node(widgets.motion);
+    let images = widgets.backdrop.images.clone();
+    locker.widgets = widgets;
+    let Some(root) = root.filter(|_| frame.is_some() || shader.is_some()) else {
+        return;
+    };
+    let roots = match AssetRoots::open(&[root.join("assets")]) {
+        Ok(roots) => Arc::new(roots),
+        Err(error) => {
+            eprintln!("hearth-lock: assets: {error:#}");
+            return;
+        }
+    };
+    if let Some(name) = frame {
+        match roots.resolve(&name) {
+            Ok(asset) => locker.frame = Some((name, asset)),
+            Err(error) => eprintln!("hearth-lock: avatar frame: {error:#}"),
+        }
+    }
+    if let Some(node) = shader {
+        let ready: Result<Vec<AssetRef>> = hearth::shader_node::install_root(&root.join("shaders"))
+            .and_then(|()| images.iter().map(|name| roots.resolve(name)).collect());
+        match ready {
+            Ok(images) => locker.pending_shader = Some(PendingShader { node, images }),
+            Err(error) => eprintln!("hearth-lock: backdrop: {error:#}"),
+        }
+    }
+    locker.roots = Some(roots);
 }
 
 fn run() -> Result<()> {
@@ -839,21 +1239,16 @@ fn run() -> Result<()> {
     drop(probe_surface);
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
-    let session = supervisor.session.clone();
-    // Decoded off the main thread so the lock never waits on a large wallpaper.
-    let backdrops = options.wallpaper.map(|path| {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(load_backdrop(&path));
-        });
-        receiver
-    });
-    let root = options.config;
+    let model = LockModel::new(supervisor.session.clone());
+    let stage = Stage::new(template.format, linear(model.palette().bg));
     let mut locker = Locker {
         conn: conn.clone(),
         instance,
         gpu,
         renderer,
+        stage,
+        motion: false,
+        since: None,
         template,
         compositor,
         outputs: OutputState::new(&globals, &qh),
@@ -865,7 +1260,7 @@ fn run() -> Result<()> {
         modifiers: Modifiers::default(),
         lock: None,
         views: Vec::new(),
-        model: LockModel::new(session).with_palette(LockPalette::load(root.as_deref())),
+        model,
         policy,
         supervisor,
         finger: None,
@@ -874,15 +1269,10 @@ fn run() -> Result<()> {
         data: Data::default(),
         roots: None,
         frame: None,
+        pending_shader: None,
+        shader: None,
         children: Vec::new(),
-        face: Face {
-            hours: String::new(),
-            minutes: String::new(),
-            meridiem: None,
-            date: String::new(),
-            font_family: None,
-            letter_spacing: 0.0,
-        },
+        face: Face::default(),
         backdrop: None,
         dirty: true,
         finished: false,
@@ -896,41 +1286,21 @@ fn run() -> Result<()> {
     );
     // Everything from the config root loads after the lock is requested, so
     // none of it can keep the session unlocked.
-    if let Some(root) = &root {
-        let fonts = root.join("fonts");
-        if fonts.is_dir()
-            && let Err(error) = hearth::text::load_config_fonts(&fonts)
-        {
-            eprintln!("hearth-lock: fonts: {error:#}");
-        }
-    }
-    locker.widgets = Config::load(root.as_deref());
-    locker.theme = Theme::new(token_colors(root.as_deref()));
-    locker.face.font_family = locker.widgets.clock.font_family.clone();
-    let spacing = locker.widgets.clock.letter_spacing;
-    if (-100.0..=100.0).contains(&spacing) {
-        locker.face.letter_spacing = spacing;
-    }
-    let frame = locker.widgets.avatar.as_ref().and_then(|a| a.frame.clone());
-    if let (Some(root), Some(name)) = (&root, frame) {
-        let assets = root.join("assets");
-        match AssetRoots::open(&[assets]).and_then(|roots| {
-            let asset = roots.resolve(&name)?;
-            Ok((roots, asset))
-        }) {
-            Ok((roots, asset)) => {
-                locker.roots = Some(Arc::new(roots));
-                locker.frame = Some((name, asset));
-            }
-            Err(error) => eprintln!("hearth-lock: avatar frame: {error:#}"),
-        }
-    }
+    conn.flush()?;
+    load_config(
+        &mut locker,
+        options.config.as_ref().and_then(|config| config.root()),
+    );
+    let pictures = (options.wallpaper.is_some() || locker.widgets.backdrop.wallpaper)
+        .then(|| load_picture(options.wallpaper, options.config));
     for output in locker.outputs.outputs().collect::<Vec<_>>() {
         locker.add_output(&qh, output)?;
     }
     let updates: mpsc::Receiver<Update> = lock_widgets::collect(&locker.widgets);
     let fingerprint = locker.widgets.fingerprint.clone();
-    let mut probe = fingerprint.as_ref().map(probe_finger);
+    let mut probe = fingerprint
+        .as_ref()
+        .map(|options| probe_finger(options, locker.policy.config_dir.as_deref()));
     let mut last = Instant::now();
     let mut wall = SystemTime::now();
     let mut announced = false;
@@ -960,11 +1330,21 @@ fn run() -> Result<()> {
         if locker.model.phase == Phase::Unlocked {
             // Releases the fingerprint reader before anything else wants it.
             locker.finger = None;
-            locker.views.clear();
+            let watchdog = locker
+                .lock
+                .clone()
+                .filter(|_| locker.motion)
+                .and_then(|lock| unlock_regardless(lock, conn.clone()));
+            if watchdog.is_some() {
+                locker.farewell(&mut events, &qh);
+            }
             if let Some(lock) = locker.lock.take() {
                 lock.unlock();
             }
+            conn.flush()?;
+            locker.views.clear();
             events.roundtrip(&mut locker)?;
+            drop(watchdog);
             let command = locker.widgets.on_unlock.clone();
             locker.spawn(&command);
             return Ok(());
@@ -972,37 +1352,30 @@ fn run() -> Result<()> {
         locker
             .children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        if tell_time(&mut locker.face, locker.widgets.clock.twelve_hour) {
+        if tell_time(&mut locker.face, &locker.widgets.clock) {
             locker.dirty = true;
         }
-        if let Some(result) = backdrops.as_ref().and_then(|r| r.try_recv().ok()) {
+        if let Some(result) = pictures.as_ref().and_then(|r| r.try_recv().ok()) {
             match result {
-                Ok(backdrop) => locker.backdrop = Some(backdrop),
+                Ok(picture) => {
+                    locker.backdrop = Some(picture);
+                    locker.backdrop_changed();
+                }
                 Err(error) => eprintln!("hearth-lock: wallpaper: {error:#}"),
             }
-            locker.dirty = true;
         }
         while let Ok(update) = updates.try_recv() {
             locker.dirty |= locker.data.apply(update);
         }
         locker.load_frame();
+        locker.load_shader();
         locker.dirty |= locker.model.expire(now);
         let delta = Seconds::new(now.duration_since(last).as_secs_f64().min(0.1))?;
         last = now;
-        let mut animating = false;
-        let mut moved = false;
-        for view in &mut locker.views {
-            if view.scene.is_active() {
-                let change = view.scene.advance(delta);
-                moved |= change.changed;
-                animating |= change.active;
-            }
-        }
-        if locker.dirty {
-            locker.draw(true);
-        } else if moved {
-            locker.draw(false);
-        }
+        locker.advance(now, delta)?;
+        let frame = locker.pose(now);
+        let apply = locker.dirty;
+        locker.draw(&qh, &frame, apply);
         events.flush()?;
         let Some(guard) = events.prepare_read() else {
             continue;
@@ -1022,13 +1395,7 @@ fn run() -> Result<()> {
             revents: 0,
         }));
         // The prepared read and the supervisors own these descriptors through poll.
-        let timeout = if animating || locker.dirty {
-            16
-        } else if fds.len() > 1 {
-            50
-        } else {
-            250
-        };
+        let timeout = locker.rest(fds.len() > 1, Instant::now());
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready < 0 {
             let error = io::Error::last_os_error();

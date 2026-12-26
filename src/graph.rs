@@ -1699,9 +1699,7 @@ impl Graph {
             TileKey::Glyph(
                 glyph.clone(),
                 style.font_family.clone().unwrap_or_default(),
-                style
-                    .glyph_color
-                    .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8),
+                srgb_bytes(style.glyph_color),
             )
         })
     }
@@ -2254,17 +2252,17 @@ pub(crate) fn premultiply(pixel: &[u8]) -> [f32; 4] {
 }
 
 pub(crate) fn encode(pixels: &[[f32; 4]]) -> Vec<u8> {
-    pixels
-        .iter()
-        .flat_map(|[r, g, b, a]| {
-            [
-                to_srgb(*r),
-                to_srgb(*g),
-                to_srgb(*b),
-                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
-            ]
-        })
-        .collect()
+    pixels.iter().flat_map(|pixel| srgb_bytes(*pixel)).collect()
+}
+
+/// A linear colour as the sRGB bytes a text label takes; alpha is linear in both.
+pub(crate) fn srgb_bytes([r, g, b, a]: Rgba) -> [u8; 4] {
+    [
+        to_srgb(r),
+        to_srgb(g),
+        to_srgb(b),
+        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
 }
 
 /// Lays `content` (a `TILE_CONTENT` square) into a tile, replicating its edge into the

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -82,6 +82,9 @@ use crate::{
     wayland::Shutdown,
 };
 
+mod guests;
+use guests::View;
+
 const MAX_REQUEST: usize = 4096;
 const MAX_ERRORS: usize = 32;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,6 +117,8 @@ pub struct StageOptions {
     pub show_with_scene: bool,
     pub exit_on_hide: bool,
     pub presentation: Presentation,
+    /// Draws every other channel as a guest panel on this surface.
+    pub host: bool,
     pub assets: Option<std::sync::Arc<crate::resources::AssetRoots>>,
 }
 
@@ -414,6 +419,7 @@ pub fn nonblank_pixels(pixels: &[u8]) -> usize {
 
 struct Request {
     command: Command,
+    guest: Option<String>,
     reply: mpsc::SyncSender<Value>,
 }
 
@@ -580,7 +586,13 @@ fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
             line.len() <= MAX_REQUEST && line.ends_with(b"\n"),
             "Request must be one JSON line of at most {MAX_REQUEST} bytes"
         );
-        let command = Command::parse(&serde_json::from_slice(&line)?)?;
+        let request: Value = serde_json::from_slice(&line)?;
+        let command = Command::parse(&request)?;
+        let guest = match request.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if (1..=128).contains(&name.len()) => Some(name.clone()),
+            Some(_) => bail!("guest must be a channel name"),
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         {
             let mut queue = queue
@@ -589,6 +601,7 @@ fn handle(mut client: UnixStream, notify: &UnixStream, queue: &Mutex<Queue>) {
             ensure!(!queue.closed, "Overlay is closing");
             queue.requests.push_back(Request {
                 command,
+                guest,
                 reply: sender,
             });
         }
@@ -901,6 +914,7 @@ struct Visible {
     logical: (u32, u32),
     output: Option<String>,
     region: Option<Vec<[i32; 4]>>,
+    keyboard: Option<KeyboardInteractivity>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1101,10 +1115,21 @@ struct Stage {
     control: ControlServer,
     channel: String,
     monitor: Option<String>,
-    channel_state: Option<Arc<ChannelSnapshot>>,
     transparent: bool,
-    interactive: InteractiveScene,
-    presented: Option<Rendered>,
+    host: bool,
+    assets: Option<Arc<AssetRoots>>,
+    /// The surface's own scene, then its guests from bottom to top.
+    views: Vec<View>,
+    /// The view the event being handled belongs to.
+    at: usize,
+    next_view: u64,
+    pointer_view: u64,
+    key_view: u64,
+    pressed: bool,
+    /// The guest last clicked, which gets keys before the others.
+    key_owner: Option<u64>,
+    /// Producers already let go, which a snapshot taken earlier may still list.
+    forgotten: BTreeSet<(String, u64)>,
     frames: u64,
     frame_pending: bool,
     /// The next slow frame while only idle animation runs.
@@ -1128,8 +1153,15 @@ struct Suspended {
     output: Option<String>,
 }
 
+fn suspension_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 struct SuspensionAck {
     token: String,
+    guest: Option<String>,
     reply: mpsc::SyncSender<Value>,
 }
 
@@ -1142,10 +1174,13 @@ impl Dispatch<wl_callback::WlCallback, SuspensionAck> for Stage {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let current = state
-            .suspended
-            .as_ref()
-            .is_some_and(|value| value.token == data.token);
+        let current = match &data.guest {
+            Some(guest) => state.guest_suspension(guest) == Some(data.token.as_str()),
+            None => state
+                .suspended
+                .as_ref()
+                .is_some_and(|value| value.token == data.token),
+        };
         let response = if current {
             json!({"ok":true,"token":data.token})
         } else {
@@ -1223,7 +1258,7 @@ impl Stage {
     }
 
     fn send_viewport(&self) {
-        if let Some(state) = &self.channel_state {
+        for state in self.views.iter().filter_map(|view| view.live_state()) {
             let (width, height) = self.logical_size();
             if !self.channel_listener.send_viewport(
                 state,
@@ -1241,7 +1276,7 @@ impl Stage {
     }
 
     fn relay(&mut self, events: Vec<InputEvent>, position: (f64, f64)) {
-        let Some(state) = self.channel_state.clone() else {
+        let Some(state) = self.views[self.at].state.clone() else {
             return;
         };
         for input in events {
@@ -1268,7 +1303,7 @@ impl Stage {
     }
 
     fn refresh_focus_epoch(&mut self) {
-        let focused = self.interactive.focused().map(str::to_owned);
+        let focused = self.views[self.at].interactive.focused().map(str::to_owned);
         if self.focus_identity != focused {
             self.focus_identity = focused;
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
@@ -1277,14 +1312,18 @@ impl Stage {
 
     fn invalidate_focus_epoch(&mut self) {
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
-        self.focus_identity = self.interactive.focused().map(str::to_owned);
+        self.focus_identity = self.views[self.at].interactive.focused().map(str::to_owned);
     }
 
     fn copy_selection(&mut self, qh: &QueueHandle<Self>, serial: u32, cut: bool) -> bool {
-        let Some(key) = self.interactive.focused() else {
+        let Some(key) = self.views[self.at].interactive.focused() else {
             return false;
         };
-        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+        let Some(state) = self.views[self.at]
+            .state
+            .as_ref()
+            .filter(|state| state.connected)
+        else {
             return false;
         };
         let Some(text) = state
@@ -1329,11 +1368,16 @@ impl Stage {
     }
 
     fn request_paste(&mut self) {
+        self.route_keys();
         self.refresh_focus_epoch();
         let Some(key) = self.focus_identity.clone() else {
             return;
         };
-        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+        let Some(state) = self.views[self.at]
+            .state
+            .as_ref()
+            .filter(|state| state.connected)
+        else {
             return;
         };
         let channel_epoch = state.epoch;
@@ -1361,6 +1405,7 @@ impl Stage {
         let Some(result) = result else {
             return;
         };
+        self.route_keys();
         self.refresh_focus_epoch();
         if result.focus_epoch != self.focus_epoch
             || self.focus_identity.as_deref() != Some(result.focused_key.as_str())
@@ -1368,7 +1413,7 @@ impl Stage {
         {
             return;
         }
-        let Some(state) = self.channel_state.clone() else {
+        let Some(state) = self.views[self.at].state.clone() else {
             return;
         };
         if !state.connected
@@ -1424,7 +1469,7 @@ impl Stage {
                 layer.set_margin(0, 0, 0, 0);
                 layer.set_exclusive_zone(-1);
                 // Decided before the first commit so a pass-through overlay never grabs the keyboard.
-                let data = self.channel_state.as_ref().and_then(|s| s.data.as_ref());
+                let data = self.views[0].data();
                 let requested = if follows_nodes(data) {
                     Some(Vec::new())
                 } else {
@@ -1474,6 +1519,7 @@ impl Stage {
             logical: self.last_logical.unwrap_or_else(|| self.nominal_size()),
             output: name.map(str::to_owned),
             region: None,
+            keyboard: None,
         });
         Ok(())
     }
@@ -1489,8 +1535,15 @@ impl Stage {
             return;
         }
         self.repeater.clear();
-        let leave = self.interactive.pointer(PointerKind::Leave, 0.0, 0.0);
-        self.relay(leave, (0.0, 0.0));
+        for at in 0..self.views.len() {
+            self.at = at;
+            let leave = self.views[at]
+                .interactive
+                .pointer(PointerKind::Leave, 0.0, 0.0);
+            self.relay(leave, (0.0, 0.0));
+        }
+        self.at = 0;
+        self.pressed = false;
         self.visible = None;
         self.invalidate_focus_epoch();
         self.frame_pending = false;
@@ -1508,12 +1561,7 @@ impl Stage {
             self.visible.is_some() && self.suspended.is_none(),
             "Overlay is not available for suspension"
         );
-        let mut bytes = [0u8; 16];
-        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let token = bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let token = suspension_token()?;
         let output = self
             .visible
             .as_ref()
@@ -1523,9 +1571,14 @@ impl Stage {
             token: token.clone(),
             output,
         });
-        self._connection
-            .display()
-            .sync(&self.qh, SuspensionAck { token, reply });
+        self._connection.display().sync(
+            &self.qh,
+            SuspensionAck {
+                token,
+                guest: None,
+                reply,
+            },
+        );
         Ok(())
     }
 
@@ -1544,7 +1597,9 @@ impl Stage {
     }
 
     fn apply_scale(&mut self) {
-        self.interactive.set_scale(self.scale);
+        for view in &mut self.views {
+            view.interactive.set_scale(self.scale);
+        }
         let limit = self.gpu.device.limits().max_texture_dimension_2d / self.scale;
         if self
             .visible
@@ -1600,10 +1655,14 @@ impl Stage {
         let Some(all) = self.channel_listener.take_latest() else {
             return Ok(());
         };
+        if self.host {
+            self.apply_guests(&all)?;
+        }
         let Some(state) = all.channels.get(&self.channel).cloned() else {
             return Ok(());
         };
-        let previous = self.channel_state.clone();
+        self.at = 0;
+        let previous = self.views[0].state.clone();
         if previous.as_ref().is_some_and(|old| {
             old.epoch == state.epoch && old.seq == state.seq && old.connected == state.connected
         }) {
@@ -1615,10 +1674,12 @@ impl Stage {
         self.advance()?;
         if !state.connected || session_changed {
             // A new or lost producer must not inherit a half-finished gesture.
-            self.interactive.pointer(PointerKind::Leave, 0.0, 0.0);
+            self.views[0]
+                .interactive
+                .pointer(PointerKind::Leave, 0.0, 0.0);
             self.repeater.clear();
         }
-        if let Err(error) = self.interactive.apply(&state.nodes) {
+        if let Err(error) = self.views[0].interactive.apply(&state.nodes) {
             self.record_error(format!("stage nodes rejected: {error}"));
             return Ok(());
         }
@@ -1626,7 +1687,7 @@ impl Stage {
         if state.nodes.is_empty() && state.data.is_some() {
             self.record_error("stage channel carries data but no keyed nodes; nothing to render");
         }
-        self.channel_state = Some(state);
+        self.views[0].state = Some(state);
         if std::mem::take(&mut self.show_with_scene) {
             self.show(None)?;
         }
@@ -1648,24 +1709,19 @@ impl Stage {
         let Surface::Overlay(layer) = &visible.role else {
             return;
         };
-        let data = self.channel_state.as_ref().and_then(|s| s.data.as_ref());
-        let rects = if follows_nodes(data) {
-            Some(
-                self.interactive
-                    .input_rects()
-                    .into_iter()
-                    .filter_map(crate::wayland::region_rect)
-                    .map(|(x, y, width, height)| [x, y, width, height])
-                    .collect(),
-            )
-        } else {
-            input_rects(data, visible.logical)
-        };
+        for view in &mut self.views {
+            view.refresh_region(visible.logical);
+        }
+        // A pass-through overlay must not hold the keyboard while the pointer works the desktop.
+        let keyboard = guests::keyboard(&self.views);
+        if visible.keyboard != Some(keyboard) {
+            layer.set_keyboard_interactivity(keyboard);
+            visible.keyboard = Some(keyboard);
+        }
+        let rects = guests::region(&self.views);
         if visible.region == rects {
             return;
         }
-        // A pass-through overlay must not hold the keyboard while the pointer works the desktop.
-        layer.set_keyboard_interactivity(keyboard_for(data, rects.as_ref()));
         let wl = visible.role.wl_surface();
         match &rects {
             None => wl.set_input_region(None),
@@ -1692,7 +1748,9 @@ impl Stage {
         let delta = self
             .last_frame
             .map_or(0.0, |old| now.duration_since(old).as_secs_f64());
-        self.interactive.advance(Seconds::new(delta)?);
+        for view in &mut self.views {
+            view.advance(Seconds::new(delta)?)?;
+        }
         self.last_frame = Some(now);
         Ok(())
     }
@@ -1709,8 +1767,17 @@ impl Stage {
     }
 
     fn flush_graph_events(&mut self) {
-        let events = self.interactive.take_graph_events();
-        let Some(state) = self.channel_state.clone().filter(|s| s.connected) else {
+        let at = self.at;
+        for index in 0..self.views.len() {
+            self.at = index;
+            self.flush_view_graph_events();
+        }
+        self.at = at;
+    }
+
+    fn flush_view_graph_events(&mut self) {
+        let events = self.views[self.at].interactive.take_graph_events();
+        let Some(state) = self.views[self.at].state.clone().filter(|s| s.connected) else {
             return;
         };
         for (key, event) in events {
@@ -1735,20 +1802,30 @@ impl Stage {
         }
     }
 
-    fn draw(&mut self) {
+    /// False when no frame reached the surface.
+    fn draw(&mut self) -> bool {
         self.flush_graph_events();
         if let Err(error) = self.draw_frame() {
             self.record_error(format!("render failed: {error:#}"));
+            return false;
         }
+        true
     }
 
     fn draw_frame(&mut self) -> Result<()> {
+        if self.drop_finished_guests() {
+            self.apply_input_region();
+        }
+        if !self.is_visible() {
+            return Ok(());
+        }
+        let logical = self.logical_size();
+        let scene = guests::compose(&mut self.views, [logical.0 as f32, logical.1 as f32])?;
         let Some(visible) = self.visible.as_mut().filter(|v| v.configured) else {
             return Ok(());
         };
         let started = Instant::now();
         let size = [visible.config.width, visible.config.height];
-        let scene = self.interactive.scene()?;
         let frame = match visible.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -1773,9 +1850,14 @@ impl Stage {
         } else {
             self.renderer.draw(&self.gpu, &view, &scene, size)?;
         }
-        let idle = self.interactive.idle_interval();
-        self.idle_deadline = idle.map(|interval| started + interval);
-        let animating = idle.is_none() && self.interactive.is_active();
+        let animating = self.views.iter().any(View::animating);
+        self.idle_deadline = self
+            .views
+            .iter()
+            .filter_map(|view| view.interactive.idle_interval())
+            .min()
+            .filter(|_| !animating)
+            .map(|interval| started + interval);
         if animating && !self.frame_pending {
             self.frame_pending = true;
             visible
@@ -1785,11 +1867,16 @@ impl Stage {
         }
         frame.present();
         self.frames += 1;
-        self.interactive.take_damage();
-        if let Some(state) = &self.channel_state {
-            self.presented = Some(Rendered::of(state));
-            self.channel_listener
-                .mark_presented_snapshot(state, started.elapsed().as_secs_f64() * 1000.0);
+        for view in &mut self.views {
+            view.interactive.take_damage();
+            if let Some(state) = view.live_state() {
+                let rendered = Rendered::of(state);
+                if view.presented.as_ref() != Some(&rendered) {
+                    self.channel_listener
+                        .mark_presented_snapshot(state, started.elapsed().as_secs_f64() * 1000.0);
+                    view.presented = Some(rendered);
+                }
+            }
         }
         let status = self.status();
         for waiter in self.show_waiters.drain(..) {
@@ -1800,7 +1887,7 @@ impl Stage {
 
     fn status(&self) -> Value {
         let (width, height) = self.logical_size();
-        let producer = self.channel_state.as_ref();
+        let producer = self.views[0].state.as_ref();
         json!({
             "ok": true,
             "protocol": "hearth-stage/1",
@@ -1812,10 +1899,11 @@ impl Stage {
             "scale": self.scale,
             "connected": producer.is_some_and(|s| s.connected),
             "pointer": self.pointer_inside,
-            "focus": self.interactive.focused(),
-            "presented": presented_claim(self.is_visible(), self.presented.as_ref()),
-            "last_presented": self.presented.as_ref().map(Rendered::json),
+            "focus": self.views[0].interactive.focused(),
+            "presented": presented_claim(self.is_visible(), self.views[0].presented.as_ref()),
+            "last_presented": self.views[0].presented.as_ref().map(Rendered::json),
             "latest": producer.map(|s| Rendered::of(s).json()),
+            "guests": self.guest_names(),
             "frames": self.frames,
             "errors": self.errors.iter().map(|(at, message)| json!({"at_ms":at,"message":message})).collect::<Vec<_>>(),
         })
@@ -1829,8 +1917,8 @@ impl Stage {
         reply: mpsc::SyncSender<Value>,
     ) -> Result<()> {
         ensure!(
-            !self
-                .channel_state
+            !self.views[0]
+                .state
                 .as_ref()
                 .is_some_and(|state| state.sensitive()),
             "Private conversation excludes stage inspection"
@@ -1839,9 +1927,12 @@ impl Stage {
             self.inspection.is_none(),
             "An inspection is already running"
         );
-        let scene = self.interactive.scene()?;
+        let scene = self.views[0].interactive.scene()?;
         let report = self.status();
-        let frame = self.channel_state.as_ref().map(|state| Rendered::of(state));
+        let frame = self.views[0]
+            .state
+            .as_ref()
+            .map(|state| Rendered::of(state));
         let gpu = Arc::clone(&self.gpu);
         let (sender, receiver) = mpsc::sync_channel(1);
         let mut wake = self.inspection_notify.try_clone()?;
@@ -1877,10 +1968,13 @@ impl Stage {
         let Some(pending) = self.inspection.take() else {
             return;
         };
-        let current = self.channel_state.as_ref().map(|state| Rendered::of(state));
+        let current = self.views[0]
+            .state
+            .as_ref()
+            .map(|state| Rendered::of(state));
         let result = if current != pending.frame
-            || self
-                .channel_state
+            || self.views[0]
+                .state
                 .as_ref()
                 .is_some_and(|state| state.sensitive())
         {
@@ -1897,8 +1991,16 @@ impl Stage {
 
     fn control(&mut self) {
         self.control.drain_notifications();
-        for Request { command, reply } in self.control.take() {
+        for Request {
+            command,
+            guest,
+            reply,
+        } in self.control.take()
+        {
             let result = match command {
+                command if guest.is_some() => {
+                    self.guest_command(guest.unwrap_or_default(), command, reply.clone())
+                }
                 Command::Show { output } => self.begin_show(output.as_deref(), reply.clone()),
                 Command::Suspend => self.suspend(reply.clone()).map(|()| None),
                 Command::Resume { token } => self.resume(&token, reply.clone()),
@@ -1950,8 +2052,11 @@ impl Stage {
         if !self.is_visible() {
             return;
         }
+        self.route_keys();
         let mods = self.modifiers;
-        if !repeat && is_paste_shortcut(event.keysym, &mods) && self.interactive.focused().is_some()
+        if !repeat
+            && is_paste_shortcut(event.keysym, &mods)
+            && self.views[self.at].interactive.focused().is_some()
         {
             self.request_paste();
             return;
@@ -1970,7 +2075,7 @@ impl Stage {
             _ => None,
         };
         if let Some(name) = captured
-            && self.interactive.captures_key(name)
+            && self.views[self.at].interactive.captures_key(name)
         {
             if !(repeat && name == "Escape") {
                 self.send_key_press(name, &mods, repeat);
@@ -1982,12 +2087,16 @@ impl Stage {
             event.utf8.as_deref(),
             &mods,
             repeat,
-            self.interactive.focused_role(),
+            self.views[self.at].interactive.focused_role(),
         ) {
             KeyAction::Ignore => {}
             KeyAction::Hide => {
-                self.escaped = true;
-                self.hide();
+                if self.at > 0 {
+                    self.close_guest(self.at);
+                } else if !self.host {
+                    self.escaped = true;
+                    self.hide();
+                }
             }
             KeyAction::Focus { reverse } => {
                 if repeat {
@@ -1997,16 +2106,16 @@ impl Stage {
                     self.record_error(format!("Focus clock failed: {error}"));
                     return;
                 }
-                let events = self.interactive.focus_cycle(reverse);
+                let events = self.views[self.at].interactive.focus_cycle(reverse);
                 self.refresh_focus_epoch();
                 self.relay(events, (0.0, 0.0));
                 self.draw();
             }
             action @ (KeyAction::Text(_) | KeyAction::Press(_)) => {
-                let Some(state) = self.channel_state.clone() else {
+                let Some(state) = self.views[self.at].state.clone() else {
                     return;
                 };
-                let Some(key) = self.interactive.focused().map(str::to_owned) else {
+                let Some(key) = self.views[self.at].interactive.focused().map(str::to_owned) else {
                     return;
                 };
                 let mut object = serde_json::Map::new();
@@ -2035,14 +2144,15 @@ impl Stage {
     }
 
     fn console_open(&self) -> bool {
-        self.channel_state
+        self.views[self.at]
+            .state
             .as_ref()
             .and_then(|s| s.data.as_ref())
             .is_some_and(|d| d.get("console") == Some(&Value::Bool(true)))
     }
 
     fn send_console_toggle(&mut self) {
-        let Some(state) = self.channel_state.clone().filter(|s| s.connected) else {
+        let Some(state) = self.views[self.at].state.clone().filter(|s| s.connected) else {
             return;
         };
         let extra = self.extra(&state, serde_json::Map::new());
@@ -2058,10 +2168,10 @@ impl Stage {
     }
 
     fn send_key_press(&mut self, name: &str, mods: &Modifiers, repeat: bool) {
-        let Some(state) = self.channel_state.clone() else {
+        let Some(state) = self.views[self.at].state.clone() else {
             return;
         };
-        let focused = self
+        let focused = self.views[self.at]
             .interactive
             .focused()
             .map_or_else(|| "console-handle".to_owned(), str::to_owned);
@@ -2094,18 +2204,29 @@ impl Stage {
     }
 
     fn pointer_event(&mut self, kind: PointerKind, position: (f64, f64)) {
-        if !self.channel_state.as_ref().is_some_and(|s| s.connected) {
+        self.route_pointer(kind, position);
+        self.deliver_pointer(kind, position);
+    }
+
+    /// Hands a pointer event to the current view.
+    fn deliver_pointer(&mut self, kind: PointerKind, position: (f64, f64)) {
+        if !self.views[self.at]
+            .state
+            .as_ref()
+            .is_some_and(|s| s.connected)
+        {
             return;
         }
         if let Err(error) = self.advance() {
             self.record_error(format!("pointer clock failed: {error}"));
             return;
         }
-        let events = self
-            .interactive
-            .pointer(kind, position.0 as f32, position.1 as f32);
+        let events =
+            self.views[self.at]
+                .interactive
+                .pointer(kind, position.0 as f32, position.1 as f32);
         self.refresh_focus_epoch();
-        let graph_cursor = self.interactive.graph_cursor();
+        let graph_cursor = self.views[self.at].interactive.graph_cursor();
         if graph_cursor != self.graph_cursor {
             self.graph_cursor = graph_cursor;
             let icon = match graph_cursor {
@@ -2140,16 +2261,22 @@ impl Stage {
             }
         }
         self.relay(events, position);
-        if self.interactive.take_damage() || self.interactive.is_active() {
+        if self.views[self.at].interactive.take_damage()
+            || self.views[self.at].interactive.is_active()
+        {
             self.draw();
         }
     }
 
     fn scroll_event(&mut self, position: (f64, f64), delta: [f64; 2], steps: [f64; 2]) {
-        let state = self.channel_state.as_ref().filter(|state| state.connected);
-        let rendered = state.map(|state| Rendered::of(state));
+        self.at = guests::view_at(&self.views, position);
+        let state = self.views[self.at]
+            .state
+            .clone()
+            .filter(|state| state.connected);
+        let rendered = state.as_deref().map(Rendered::of);
         let (key, extra) = match wheel(
-            &mut self.interactive,
+            &mut self.views[self.at].interactive,
             rendered.as_ref(),
             position,
             delta,
@@ -2158,7 +2285,11 @@ impl Stage {
             Wheel::Scrolled => {
                 // Content moved under a stationary pointer, so hover may change.
                 self.pointer_event(PointerKind::Move, position);
-                if self.interactive.take_damage() {
+                if self
+                    .views
+                    .iter_mut()
+                    .any(|view| view.interactive.take_damage())
+                {
                     self.draw();
                 }
                 return;
@@ -2171,7 +2302,7 @@ impl Stage {
         };
         if !self
             .channel_listener
-            .send_input_event(state, &key, "scroll", position, &extra)
+            .send_input_event(&state, &key, "scroll", position, &extra)
         {
             self.record_error(format!("scroll for {key} not delivered"));
         }
@@ -2481,10 +2612,15 @@ impl PointerHandler for Stage {
 
 impl Stage {
     fn context_event(&mut self, (x, y): (f64, f64)) {
-        let Some(state) = self.channel_state.as_ref().filter(|state| state.connected) else {
+        self.at = guests::view_at(&self.views, (x, y));
+        let Some(state) = self.views[self.at]
+            .state
+            .as_ref()
+            .filter(|state| state.connected)
+        else {
             return;
         };
-        if let Some(key) = self.interactive.input_at(x as f32, y as f32)
+        if let Some(key) = self.views[self.at].interactive.input_at(x as f32, y as f32)
             && !self.channel_listener.send_input(
                 &state.channel,
                 state.epoch,
@@ -2532,6 +2668,7 @@ impl KeyboardHandler for Stage {
         serial: u32,
         event: KeyEvent,
     ) {
+        self.route_keys();
         if self.is_visible()
             && self.modifiers.ctrl
             && !self.modifiers.alt
@@ -2818,8 +2955,10 @@ pub fn run(options: StageOptions) -> Result<bool> {
     drop(probe_surface);
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
-    let mut interactive = InteractiveScene::with_assets(options.assets.clone());
-    interactive.enable_focus();
+    ensure!(
+        !options.host || transparent,
+        "A host stage needs a transparent overlay"
+    );
     let (inspection_wake, inspection_notify) = UnixStream::pair()?;
     inspection_wake.set_nonblocking(true)?;
     inspection_notify.set_nonblocking(true)?;
@@ -2857,10 +2996,17 @@ pub fn run(options: StageOptions) -> Result<bool> {
         control,
         channel: options.channel,
         monitor: options.monitor,
-        channel_state: None,
         transparent,
-        interactive,
-        presented: None,
+        host: options.host,
+        views: vec![View::new(0, String::new(), options.assets.clone(), 1)],
+        assets: options.assets,
+        at: 0,
+        next_view: 1,
+        pointer_view: 0,
+        key_view: 0,
+        pressed: false,
+        key_owner: None,
+        forgotten: BTreeSet::new(),
         frames: 0,
         frame_pending: false,
         idle_deadline: None,

@@ -146,7 +146,7 @@ fn resolve_trailing_config(args: impl Iterator<Item = String>, usage: &str) -> R
     Config::resolve(config.as_deref())
 }
 
-const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom); --hover leaves the desktop beside it usable.\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]\n  Starts a renderer and a Guile controller together.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--level background|bottom|top] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide] [--stage-escape-status]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
+const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom); --hover leaves the desktop beside it usable.\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT [--host]] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]\n  Starts a renderer and a Guile controller together; --host makes an overlay draw that output's panels.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--level background|bottom|top] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide] [--stage-host] [--stage-escape-status]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
 
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
@@ -235,6 +235,7 @@ fn main() -> Result<()> {
     let mut stage_visible = false;
     let mut stage_show_with_scene = false;
     let mut stage_exit_on_hide = false;
+    let mut stage_host = false;
     let mut stage_escape_status = false;
     let mut window_title = None;
     let mut window_min_size = None;
@@ -357,6 +358,7 @@ fn main() -> Result<()> {
             "--stage-show-with-scene" => stage_show_with_scene = true,
             "--window-retain" => window_retain = true,
             "--stage-exit-on-hide" => stage_exit_on_hide = true,
+            "--stage-host" => stage_host = true,
             "--stage-escape-status" => stage_escape_status = true,
             "--stage-control" => {
                 stage_control = Some(
@@ -422,6 +424,10 @@ fn main() -> Result<()> {
     );
     if stage {
         anyhow::ensure!(
+            !stage_host || window_title.is_none(),
+            "--stage-host requires an overlay"
+        );
+        anyhow::ensure!(
             snapshot.is_none()
                 && zones.is_none()
                 && workspace_file.is_none()
@@ -452,6 +458,7 @@ fn main() -> Result<()> {
             start_visible: stage_visible,
             show_with_scene: stage_show_with_scene,
             exit_on_hide: stage_exit_on_hide && !window_retain,
+            host: stage_host,
             presentation: match window_title {
                 Some(title) => hearth::stage_overlay::Presentation::Window {
                     title,
@@ -469,6 +476,7 @@ fn main() -> Result<()> {
     }
     anyhow::ensure!(
         stage_control.is_none()
+            && !stage_host
             && !stage_visible
             && !stage_show_with_scene
             && !stage_exit_on_hide

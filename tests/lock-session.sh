@@ -18,7 +18,10 @@ printf 'auth required %s mode=permit\naccount required %s mode=permit\n' \
 mkdir "$dir/root"
 : >"$dir/root/config.scm"
 cat >"$dir/root/lock.json" <<'JSON'
-{"left":["weather","media"],"right":["resources","notifications","fetch"],
+{"motion":true,"icon_font":"Sans","icons":{"lock":"L"},
+ "palette":{"file":"/nonexistent","object":"colours","colors":{"primary":"primary"}},
+ "backdrop":{"wallpaper":true,"shader":"absent.wgsl","images":["absent.png"]},
+ "left":["weather","media"],"right":["resources","notifications","fetch"],
  "session":[{"label":"Nothing","command":["true"]}],
  "avatar":{"path":"/nonexistent","frame":"absent.png"},
  "fingerprint":{"service":"hearth-silent"}}

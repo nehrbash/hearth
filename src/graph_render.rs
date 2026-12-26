@@ -6,7 +6,7 @@ use crate::{
     gpu::Gpu,
     graph::{
         ATLAS_SIDE, GraphFrame, LabelSprite, Sprite, TILE, TILE_LEVELS, TILES_PER_LAYER, encode,
-        premultiply, sprite,
+        premultiply, sprite, srgb_bytes,
     },
     scene::{Bounds, ImageAsset},
     text::Label,
@@ -141,11 +141,6 @@ fn texture(gpu: &Gpu, size: [u32; 2], layers: u32, levels: u32) -> wgpu::Texture
     })
 }
 
-/// Straight linear colour to the straight sRGB bytes a text label takes.
-fn bytes(color: [f32; 4]) -> [u8; 4] {
-    color.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
-}
-
 /// One text line over its own `spread`-pixel outline, premultiplied.
 fn outlined(
     line: &[[f32; 4]],
@@ -267,8 +262,8 @@ impl GraphRenderer {
             family: label.family.clone(),
             size: size as u32,
             width: (label.width / scale.max(0.01)).ceil().clamp(1.0, 2048.0) as u32,
-            color: bytes(label.color),
-            outline: bytes(label.outline),
+            color: srgb_bytes(label.color),
+            outline: srgb_bytes(label.outline),
             spread: label.spread.round().clamp(1.0, 4.0) as u32,
         };
         if let Some(bitmap) = self.labels.get_mut(&key) {

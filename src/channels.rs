@@ -115,6 +115,10 @@ pub struct ChannelSnapshot {
     _pins: Vec<ImageAsset>,
 }
 impl ChannelSnapshot {
+    /// Identifies the producer connection that sent this state.
+    pub(crate) fn connection(&self) -> u64 {
+        self.connection_id
+    }
     pub fn sensitive(&self) -> bool {
         self.data
             .as_ref()
@@ -135,6 +139,7 @@ struct Mailbox {
     pending: Option<Arc<ChannelsSnapshot>>,
     error: Option<String>,
     outbound: VecDeque<Value>,
+    forgotten: Vec<(String, u64)>,
 }
 pub struct ChannelListener {
     path: PathBuf,
@@ -364,6 +369,14 @@ impl ChannelListener {
         }
         self.send(json!({"type":"viewport","channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,
             "width":size.0,"height":size.1,"scale":scale,"visible":visible,"_connection":snapshot.connection_id}))
+    }
+    /// Drops a channel and disconnects the producer that `connection` names; a newer
+    /// producer of the same channel is left alone.
+    pub(crate) fn forget(&self, channel: &str, connection: u64) {
+        if let Ok(mut mailbox) = self.mailbox.lock() {
+            mailbox.forgotten.push((channel.to_owned(), connection));
+        }
+        let _ = (&self.wake).write(&[1]);
     }
     pub fn mark_presented_snapshot(&self, snapshot: &ChannelSnapshot, frame_ms: f64) -> bool {
         if !frame_ms.is_finite() || frame_ms < 0.0 || !snapshot.connected {
@@ -803,11 +816,25 @@ fn run(
         if woken {
             let _ = drain(&wake);
         }
-        let outbound = mailbox
+        let (outbound, forgotten) = mailbox
             .lock()
-            .map(|mut m| std::mem::take(&mut m.outbound))
+            .map(|mut m| {
+                (
+                    std::mem::take(&mut m.outbound),
+                    std::mem::take(&mut m.forgotten),
+                )
+            })
             .unwrap_or_default();
         let mut dead = BTreeSet::new();
+        for (channel, connection) in forgotten {
+            if store
+                .get(&channel)
+                .is_some_and(|stored| stored.snapshot.connection_id == connection)
+            {
+                store.remove(&channel);
+                dead.insert(connection);
+            }
+        }
         for mut event in outbound {
             let channel = event
                 .get("channel")
@@ -817,7 +844,7 @@ fn run(
             let advisory = event["type"] == "input"
                 && matches!(
                     event["event"].as_str(),
-                    Some("hover_enter" | "hover_leave" | "focus" | "blur")
+                    Some("hover_enter" | "hover_leave" | "blur")
                 );
             if advisory
                 && store.get(&channel).is_some_and(|stored| {
@@ -846,9 +873,9 @@ fn run(
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
                 } else if event["type"] == "input"
-                    && matches!(event["event"].as_str(), Some("text" | "keypress"))
+                    && matches!(event["event"].as_str(), Some("text" | "keypress" | "focus"))
                 {
-                    // Typing outruns the redraw it causes; the key is still checked below.
+                    // The keyboard outruns the redraw it causes; the key is still checked below.
                     same_epoch
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event

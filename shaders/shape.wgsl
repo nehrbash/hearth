@@ -11,7 +11,7 @@ struct Shape {
     params: vec4<f32>,
     color: vec4<f32>,
     border: vec4<f32>,
-    // gradient direction, curve start and end widths
+    // rect: gradient direction, whether it is radial. curve: start and end widths in zw.
     dir: vec4<f32>,
     positions: array<vec4<f32>, 2>,
     stops: array<vec4<f32>, 8>,
@@ -85,6 +85,7 @@ fn stop_at(shape_index: u32, i: u32) -> f32 {
 // Stops blend in sRGB, as the toolkit the art was designed against does.
 fn gradient(shape_index: u32, t: f32) -> vec4<f32> {
     let count = u32(shapes[shape_index].params.w);
+    let radial = shapes[shape_index].dir.z > 0.5;
     var colour = shapes[shape_index].stops[0];
     var at = stop_at(shape_index, 0u);
     for (var i = 1u; i < count; i++) {
@@ -94,7 +95,9 @@ fn gradient(shape_index: u32, t: f32) -> vec4<f32> {
             return colour;
         }
         if t < end {
-            let k = (t - at) / max(end - at, 0.000001);
+            let linear = (t - at) / max(end - at, 0.000001);
+            // A kink at a stop reads as a ring in a glow.
+            let k = select(linear, linear * linear * (3.0 - 2.0 * linear), radial);
             let mixed = mix(encode(colour.rgb), encode(next.rgb), k);
             return vec4(decode(mixed), mix(colour.a, next.a, k));
         }
@@ -102,6 +105,17 @@ fn gradient(shape_index: u32, t: f32) -> vec4<f32> {
         at = end;
     }
     return colour;
+}
+
+// Spreads the rounding of an 8-bit sRGB target over neighbouring pixels.
+fn dither(premultiplied: vec4<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    if premultiplied.a <= 0.0 {
+        return premultiplied;
+    }
+    let noise = (fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    let alpha = clamp(premultiplied.a + noise, 0.0, 1.0);
+    let colour = decode(max(encode(premultiplied.rgb) + noise, vec3(0.0)));
+    return vec4(min(colour, vec3(1.0)), alpha);
 }
 
 @fragment
@@ -118,12 +132,19 @@ fn fragment(in: Out) -> @location(0) vec4<f32> {
     let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
     let cover = clamp(0.5 - distance, 0.0, 1.0);
     var fill = shape.color;
+    let radial = shape.params.w > 0.5 && shape.dir.z > 0.5;
     if shape.params.w > 0.5 {
         let extent = max(abs(shape.dir.x) * shape.a.z + abs(shape.dir.y) * shape.a.w, 0.000001);
-        let stop = gradient(in.instance, dot(in.local, shape.dir.xy) / extent + 0.5);
-        fill = stop * shape.color;
+        var at = dot(in.local, shape.dir.xy) / extent + 0.5;
+        if radial {
+            at = length(in.local / max(half_size, vec2(0.000001)));
+        }
+        fill = gradient(in.instance, at) * shape.color;
     }
     var colour = vec4(fill.rgb * fill.a, fill.a);
+    if radial {
+        colour = dither(colour, in.position.xy);
+    }
     let width = shape.params.z;
     if width > 0.0 {
         let inside = clamp(distance + width + 0.5, 0.0, 1.0);

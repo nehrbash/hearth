@@ -2,10 +2,11 @@ use hearth::{
     interactive::InteractiveScene,
     lock_widgets::{
         self, Click, Config, Data, Notes, Show, Theme, Update, apply, choose_player, click,
-        media_request, parse_cpu, parse_memory, parse_notifications, scene,
+        media_request, parse_cpu, parse_memory, parse_notifications, scene, weather_icon,
     },
     mpris::{Capabilities, Metadata, PlaybackStatus, Player},
-    session_lock::{Face, LockModel, core_layout},
+    session_lock::{Backdrop, Face, LockModel, core_layout},
+    weather::{Current, Today, WeatherState},
 };
 use serde_json::{Value, json};
 
@@ -22,7 +23,9 @@ fn config(text: &str) -> Config {
 fn everything() -> Config {
     config(
         r#"{"left":["weather","media","bogus"],"right":["resources","notifications","fetch","resources"],
-            "session":[{"label":"Reboot","command":["true"]},{"label":"Off","command":["true"],"danger":true}]}"#,
+            "avatar":{"seal":true},"icon_font":"Icons","icons":{"play":"p","weather-clear":"w"},
+            "style":{"frame":"primary","border":"accent","cards":{"media":{"radius":28,"frame":false}}},
+            "session":[{"label":"Reboot","icon":"r","command":["true"]},{"label":"Off","command":["true"],"danger":true}]}"#,
     )
 }
 
@@ -30,10 +33,9 @@ fn face() -> Face {
     Face {
         hours: "12".into(),
         minutes: "00".into(),
-        meridiem: None,
         date: "MONDAY".into(),
-        font_family: None,
         letter_spacing: 6.0,
+        ..Face::default()
     }
 }
 
@@ -104,14 +106,7 @@ fn a_hidden_level_draws_no_notification_text() {
         notes: Some(parse_notifications(HISTORY, Show::Count).expect("history")),
         ..Data::default()
     };
-    let nodes = scene(
-        &everything(),
-        &data,
-        &Theme::default(),
-        1920.0,
-        1080.0,
-        true,
-    );
+    let nodes = scene(&everything(), &data, &Theme::default(), 1920.0, 1080.0);
     let drawn = serde_json::to_string(&nodes).expect("json");
     assert!(drawn.contains("2 notifications") && drawn.contains("Unlock for notifications"));
     assert!(!drawn.contains("subject"));
@@ -135,25 +130,53 @@ fn a_broken_config_file_gives_no_widgets() {
 
 #[test]
 fn every_widget_scene_is_one_the_renderer_accepts() {
+    let picture = |side: u32| Backdrop {
+        width: side,
+        height: side,
+        rgba: vec![255; (side * side * 4) as usize],
+    };
+    let mut playing = player("Spotify", PlaybackStatus::Playing);
+    playing.metadata.art_url = Some("file:///art".into());
     let mut data = Data {
-        players: vec![player("Spotify", PlaybackStatus::Playing)],
+        players: vec![playing],
         notes: Some(parse_notifications(HISTORY, Show::Bodies).expect("history")),
+        weather: Some(WeatherState {
+            location: None,
+            unit: "C".into(),
+            fetched_at_ms: 0,
+            current: Current {
+                temperature: -3.4,
+                apparent: -5.0,
+                code: 0,
+                description: "Clear".into(),
+                humidity: 50,
+                wind_kmh: 4.0,
+            },
+            today: Today {
+                max: 1.0,
+                min: -6.0,
+            },
+            hours: Vec::new(),
+        }),
+        avatar: Some(picture(96)),
+        art: Some(("file:///art".into(), picture(256))),
         ..Data::default()
     };
+    assert_eq!(weather_icon(0), "weather-clear");
     for (width, height) in [(1920.0, 1080.0), (1280.0, 720.0), (800.0, 600.0)] {
         for filled in [false, true] {
             if !filled {
                 data.notes = None;
             }
-            let mut nodes = LockModel::new("s".into()).scene(width, height, &face(), None);
+            let mut nodes = LockModel::new("s".into()).scene(width, height, &face());
             nodes.extend(scene(
                 &everything(),
                 &data,
                 &Theme::default(),
                 width,
                 height,
-                filled,
             ));
+            assert_eq!(find(&nodes, "w-media-art").is_some(), width == 1920.0);
             let mut renderer = InteractiveScene::new();
             renderer.apply(&nodes).expect("valid scene");
             renderer.scene().expect("drawable");
@@ -163,7 +186,7 @@ fn every_widget_scene_is_one_the_renderer_accepts() {
 
 #[test]
 fn a_refused_widget_leaves_the_password_field() {
-    let core = LockModel::new("s".into()).scene(1920.0, 1080.0, &face(), None);
+    let core = LockModel::new("s".into()).scene(1920.0, 1080.0, &face());
     let broken = vec![json!({"key":"field","kind":"rect"})];
     let mut renderer = InteractiveScene::new();
     apply(&mut renderer, core, broken).expect("the core alone applies");
@@ -181,7 +204,7 @@ fn side_widgets_keep_clear_of_the_centre() {
         players: vec![player("Spotify", PlaybackStatus::Playing)],
         ..Data::default()
     };
-    let nodes = scene(&everything(), &data, &Theme::default(), width, height, true);
+    let nodes = scene(&everything(), &data, &Theme::default(), width, height);
     let core = core_layout(width, height);
     let mut renderer = InteractiveScene::new();
     renderer.apply(&nodes).expect("valid scene");
@@ -214,7 +237,6 @@ fn side_widgets_keep_clear_of_the_centre() {
         &Theme::default(),
         1000.0,
         800.0,
-        true,
     );
     assert!(find(&narrow, "w-left").is_none() && find(&narrow, "w-session-0").is_some());
 }
@@ -222,7 +244,7 @@ fn side_widgets_keep_clear_of_the_centre() {
 #[test]
 fn buttons_map_to_actions_on_the_shown_player() {
     assert_eq!(click("w-session-1"), Some(Click::Session(1)));
-    assert_eq!(click("w-session-1-face"), None);
+    assert_eq!(click("w-session-1-content"), None);
     assert_eq!(click("submit"), Some(Click::Submit));
     let players = [
         player("mpv", PlaybackStatus::Playing),
@@ -273,4 +295,45 @@ fn system_readings_parse_or_are_refused() {
         )
         .is_err()
     );
+}
+#[test]
+fn a_palette_file_replaces_the_tokens_or_leaves_them_all() {
+    let root = std::env::temp_dir().join(format!("hearth-lock-palette-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::write(
+        root.join("tokens.json"),
+        r##"{"colors":{"primary":"#ff0000","text":"#ffffff"}}"##,
+    )
+    .expect("tokens");
+    let file = root.join("scheme.json");
+    let config = config(
+        &json!({"palette":{"file":file,"object":"colours","colors":{"primary":"main"}}})
+            .to_string(),
+    );
+    for (text, primary) in [
+        (r#"{"colours":{"main":"00ff00"}}"#, [0.0, 1.0, 0.0, 1.0]),
+        (r#"{"colours":{"main":"green"}}"#, [1.0, 0.0, 0.0, 1.0]),
+        ("{", [1.0, 0.0, 0.0, 1.0]),
+    ] {
+        std::fs::write(&file, text).expect("scheme");
+        let colors = lock_widgets::colors(&config, Some(&root));
+        assert_eq!(colors["primary"], primary, "{text}");
+        assert_eq!(colors["text"], [1.0; 4]);
+    }
+    std::fs::remove_dir_all(&root).expect("remove");
+    assert!(lock_widgets::colors(&config, None).is_empty());
+}
+
+#[test]
+fn a_backdrop_without_motion_is_a_still_picture() {
+    let options = config(r#"{"backdrop":{"shader":"dream.wgsl","params":[0.3],"fps":900}}"#);
+    let moving = options.backdrop.shader_node(true).expect("node");
+    assert_eq!(moving["fps"], json!(60.0));
+    assert_eq!(moving["progress"]["ms"], json!(2200.0));
+    let still = options.backdrop.shader_node(false).expect("node");
+    assert_eq!(still["fps"], json!(0.0));
+    assert!(still.get("progress").is_none());
+    assert!(config("{}").backdrop.shader_node(true).is_none());
+    assert!(!config("{}").motion);
 }

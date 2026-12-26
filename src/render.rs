@@ -1,5 +1,9 @@
+mod texels;
+
 use crate::{
     gpu::Gpu,
+    graph_render::scissor,
+    path::{PathData, mask},
     scene::{Bounds, PaintOp, Quad, Scene},
 };
 use anyhow::{Context, Result};
@@ -36,6 +40,25 @@ pub struct Renderer {
     graph: Option<crate::graph_render::GraphRenderer>,
     shapes: Option<crate::shape_render::ShapeRenderer>,
     programs: Option<crate::shader_node::ShaderNodeRenderer>,
+    blobs: Option<crate::shape_render::BlobRenderer>,
+    texels: Option<texels::Texels>,
+    masks: mask::Cache<wgpu::TextureView>,
+    /// Offscreen targets of the fades being drawn, by nesting depth.
+    fades: Vec<FadeTarget>,
+}
+
+struct FadeTarget {
+    view: wgpu::TextureView,
+    size: [u32; 2],
+}
+
+/// Where a frame has got to across nested groups.
+#[derive(Default)]
+struct Progress {
+    surface: usize,
+    depth: usize,
+    /// How many nested fades the frame needed.
+    fades: usize,
 }
 
 impl Renderer {
@@ -85,6 +108,10 @@ impl Renderer {
             graph: None,
             shapes: None,
             programs: None,
+            blobs: None,
+            texels: None,
+            masks: Default::default(),
+            fades: Vec::new(),
         }
     }
 
@@ -106,9 +133,29 @@ impl Renderer {
     }
 
     pub(crate) fn prepare(&mut self, gpu: &Gpu, scene: &Scene, size: [u32; 2]) -> Result<()> {
+        let operations = scene.paint_ops(Bounds::new(0.0, 0.0, size[0] as f32, size[1] as f32));
+        self.prepare_all(gpu, &operations)
+    }
+
+    fn prepare_all(&mut self, gpu: &Gpu, operations: &[PaintOp]) -> Result<()> {
         let mut index = 0;
-        for operation in scene.paint_ops(Bounds::new(0.0, 0.0, size[0] as f32, size[1] as f32)) {
-            let textures: Vec<&crate::scene::ImageAsset> = match &operation {
+        self.prepare_operations(gpu, operations, &mut index)?;
+        self.surfaces.truncate(index);
+        Ok(())
+    }
+
+    fn prepare_operations(
+        &mut self,
+        gpu: &Gpu,
+        operations: &[PaintOp],
+        index: &mut usize,
+    ) -> Result<()> {
+        for operation in operations {
+            if let PaintOp::Fade { operations, .. } = operation {
+                self.prepare_operations(gpu, operations, index)?;
+                continue;
+            }
+            let textures: Vec<&crate::scene::ImageAsset> = match operation {
                 PaintOp::Image { image, .. } => vec![image],
                 PaintOp::Graph { frame, .. } => frame
                     .glow
@@ -130,13 +177,13 @@ impl Renderer {
             }
             if let PaintOp::Surface { bounds, node, .. } = operation {
                 let dimensions = [bounds.width.ceil() as u32, bounds.height.ceil() as u32];
-                let key = match &node {
+                let key = match node {
                     crate::scene::Node::Shader { kind, .. } => Some(kind.clone()),
                     _ => None,
                 };
                 if self
                     .surfaces
-                    .get(index)
+                    .get(*index)
                     .is_none_or(|surface| surface.source.size != dimensions || surface.key != key)
                 {
                     let surface = crate::effects::NodeSurface::new(
@@ -147,17 +194,16 @@ impl Renderer {
                         self.moon_art.clone(),
                         self.images.clone(),
                     )?;
-                    if index == self.surfaces.len() {
+                    if *index == self.surfaces.len() {
                         self.surfaces.push(surface);
                     } else {
-                        self.surfaces[index] = surface;
+                        self.surfaces[*index] = surface;
                     }
                 }
-                self.surfaces[index].prepare(gpu, &node)?;
-                index += 1;
+                self.surfaces[*index].prepare(gpu, node)?;
+                *index += 1;
             }
         }
-        self.surfaces.truncate(index);
         Ok(())
     }
 
@@ -173,14 +219,121 @@ impl Renderer {
             size[0] > 0 && size[1] > 0,
             "Render dimensions must be positive"
         );
-        self.prepare(gpu, scene, size)?;
-        let mut surface_index = 0;
         let operations = scene.paint_ops(Bounds::new(0.0, 0.0, size[0] as f32, size[1] as f32));
+        self.prepare_all(gpu, &operations)?;
+        self.masks.begin(&scene.path_ids());
+        let mut progress = Progress::default();
+        self.draw_operations(gpu, view, &operations, size, clear, &mut progress)?;
+        self.fades.truncate(progress.fades);
+        Ok(())
+    }
+
+    /// Draws a group into its own target, then blends that over `view` once.
+    fn draw_fade(
+        &mut self,
+        gpu: &Gpu,
+        view: &wgpu::TextureView,
+        fade: &PaintOp,
+        size: [u32; 2],
+        progress: &mut Progress,
+    ) -> Result<()> {
+        let PaintOp::Fade {
+            clip,
+            opacity,
+            operations,
+        } = fade
+        else {
+            anyhow::bail!("Expected a fade operation");
+        };
+        let depth = progress.depth;
+        if self.fades.get(depth).is_none_or(|fade| fade.size != size) {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Fade"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let made = FadeTarget {
+                view: texture.create_view(&Default::default()),
+                size,
+            };
+            self.fades.truncate(depth);
+            self.fades.push(made);
+        }
+        let target = self.fades[depth].view.clone();
+        progress.fades = progress.fades.max(depth + 1);
+        progress.depth += 1;
+        self.draw_operations(
+            gpu,
+            &target,
+            operations,
+            size,
+            wgpu::Color::TRANSPARENT,
+            progress,
+        )?;
+        progress.depth -= 1;
+        let Some([x, y, width, height]) = scissor(*clip, size) else {
+            return Ok(());
+        };
+        let format = self.format;
+        self.texels
+            .get_or_insert_with(|| texels::Texels::new(gpu, format))
+            .draw(
+                gpu,
+                view,
+                size,
+                texels::Source::Layer,
+                &[texels::Quad {
+                    view: target,
+                    area: [x, y, x + width, y + height].map(|v| v as i32),
+                    origin: [0, 0],
+                    tint: [1.0, 1.0, 1.0, *opacity],
+                }],
+            );
+        Ok(())
+    }
+
+    fn draw_operations(
+        &mut self,
+        gpu: &Gpu,
+        view: &wgpu::TextureView,
+        operations: &[PaintOp],
+        size: [u32; 2],
+        clear: wgpu::Color,
+        progress: &mut Progress,
+    ) -> Result<()> {
         self.draw_quads(gpu, view, &[], size, wgpu::LoadOp::Clear(clear));
-        let mut remaining = operations.as_slice();
+        let mut remaining = operations;
         while let Some(first) = remaining.first() {
-            if let PaintOp::Path { path, offset, clip } = first {
-                self.draw_path(gpu, view, path, *offset, *clip, size);
+            if matches!(first, PaintOp::Path { .. }) {
+                let count = remaining
+                    .iter()
+                    .take_while(|op| matches!(op, PaintOp::Path { .. }))
+                    .count();
+                let (run, rest) = remaining.split_at(count);
+                self.draw_paths(gpu, view, run, size);
+                remaining = rest;
+                continue;
+            }
+            if matches!(first, PaintOp::Fade { .. }) {
+                self.draw_fade(gpu, view, first, size, progress)?;
+                remaining = &remaining[1..];
+                continue;
+            }
+            if let PaintOp::Blob { blob, offset, clip } = first {
+                let format = self.format;
+                self.blobs
+                    .get_or_insert_with(|| crate::shape_render::BlobRenderer::new(gpu, format))
+                    .draw(gpu, view, size, *clip, *offset, blob);
                 remaining = &remaining[1..];
                 continue;
             }
@@ -193,8 +346,8 @@ impl Renderer {
                 continue;
             }
             if let PaintOp::Surface { bounds, clip, node } = first {
-                self.surfaces[surface_index].draw(gpu, view, size, *bounds, *clip, node)?;
-                surface_index += 1;
+                self.surfaces[progress.surface].draw(gpu, view, size, *bounds, *clip, node)?;
+                progress.surface += 1;
                 remaining = &remaining[1..];
                 continue;
             }
@@ -250,6 +403,8 @@ impl Renderer {
                             | PaintOp::Graph { .. }
                             | PaintOp::Program { .. }
                             | PaintOp::Shapes { .. }
+                            | PaintOp::Blob { .. }
+                            | PaintOp::Fade { .. }
                     ) && matches!(op, PaintOp::Text(_)) == text_run
                 })
                 .count();
@@ -302,27 +457,108 @@ impl Renderer {
         Ok(())
     }
 
-    fn draw_path(
+    /// The quads that paint `path` within `area`, or `None` when it has no masks.
+    fn mask_quads(
+        &mut self,
+        gpu: &Gpu,
+        path: &PathData,
+        offset: [f32; 2],
+        area: [i32; 4],
+    ) -> Option<Vec<texels::Quad>> {
+        let (pixel, phase) = mask::split(offset);
+        let extent = mask::Extent::of(path.bounds(), phase)?;
+        let origin = [0, 1].map(|axis| pixel[axis].saturating_add(extent.origin[axis]));
+        let end = [0, 1].map(|axis| origin[axis].saturating_add(extent.size[axis] as i32));
+        let area = [
+            area[0].max(origin[0]),
+            area[1].max(origin[1]),
+            area[2].min(end[0]),
+            area[3].min(end[1]),
+        ];
+        if area[2] <= area[0] || area[3] <= area[1] {
+            return Some(Vec::new());
+        }
+        path.layers()
+            .into_iter()
+            .map(|(part, tint)| {
+                let key = mask::Key {
+                    id: path.id(),
+                    part,
+                    phase,
+                };
+                let view = self.masks.get(key, extent.bytes(), || {
+                    let coverage = path.mask(part, phase, extent)?;
+                    Some(texels::Texels::upload(gpu, extent.size, &coverage))
+                })?;
+                Some(texels::Quad {
+                    view: view.clone(),
+                    area,
+                    origin,
+                    tint,
+                })
+            })
+            .collect()
+    }
+
+    /// Paints a run of paths from their masks, and from their meshes where a mask is too large.
+    fn draw_paths(&mut self, gpu: &Gpu, view: &wgpu::TextureView, run: &[PaintOp], size: [u32; 2]) {
+        let mut quads = Vec::new();
+        for operation in run {
+            let PaintOp::Path { path, offset, clip } = operation else {
+                continue;
+            };
+            let Some(visible) = scissor(*clip, size) else {
+                continue;
+            };
+            if path.indices().is_empty() {
+                continue;
+            }
+            let [x, y, width, height] = visible;
+            let area = [x, y, x + width, y + height].map(|v| v as i32);
+            match self.mask_quads(gpu, path, *offset, area) {
+                Some(found) => quads.extend(found),
+                None => {
+                    self.draw_masks(gpu, view, &quads, size);
+                    quads.clear();
+                    self.draw_mesh(gpu, view, path, *offset, visible, size);
+                }
+            }
+        }
+        self.draw_masks(gpu, view, &quads, size);
+    }
+
+    fn draw_masks(
+        &mut self,
+        gpu: &Gpu,
+        view: &wgpu::TextureView,
+        quads: &[texels::Quad],
+        size: [u32; 2],
+    ) {
+        let format = self.format;
+        self.texels
+            .get_or_insert_with(|| texels::Texels::new(gpu, format))
+            .draw(gpu, view, size, texels::Source::Mask, quads);
+    }
+
+    fn draw_mesh(
         &self,
         gpu: &Gpu,
         view: &wgpu::TextureView,
-        path: &crate::path::PathData,
+        path: &PathData,
         offset: [f32; 2],
-        clip: Bounds,
+        [x, y, width, height]: [u32; 4],
         size: [u32; 2],
     ) {
-        if path.indices().is_empty() {
-            return;
-        }
         let vertices: Vec<_> = path
             .vertices()
             .iter()
-            .map(|vertex| Vertex {
+            .enumerate()
+            .map(|(index, position)| Vertex {
                 position: [
-                    (vertex.position[0] + offset[0]) / size[0] as f32 * 2.0 - 1.0,
-                    1.0 - (vertex.position[1] + offset[1]) / size[1] as f32 * 2.0,
+                    (position[0] + offset[0]) / size[0] as f32 * 2.0 - 1.0,
+                    1.0 - (position[1] + offset[1]) / size[1] as f32 * 2.0,
                 ],
-                color: vertex.color,
+                color: path.vertex_color(index),
             })
             .collect();
         let vertices = gpu
@@ -339,13 +575,6 @@ impl Renderer {
                 contents: bytemuck::cast_slice(path.indices()),
                 usage: wgpu::BufferUsages::INDEX,
             });
-        let x = clip.x.max(0.0).ceil() as u32;
-        let y = clip.y.max(0.0).ceil() as u32;
-        let right = (clip.x + clip.width).min(size[0] as f32).floor() as u32;
-        let bottom = (clip.y + clip.height).min(size[1] as f32).floor() as u32;
-        if right <= x || bottom <= y {
-            return;
-        }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -365,7 +594,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_scissor_rect(x, y, right - x, bottom - y);
+            pass.set_scissor_rect(x, y, width, height);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..path.indices().len() as u32, 0, 0..1);

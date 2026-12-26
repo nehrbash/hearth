@@ -79,6 +79,7 @@ pub mod notification_fullscreen;
 pub mod notification_images;
 pub mod pam;
 pub mod session_lock;
+pub mod shell;
 pub mod stage_overlay;
 pub mod tray;
 pub(crate) mod window_host;

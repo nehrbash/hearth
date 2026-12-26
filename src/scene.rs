@@ -183,7 +183,14 @@ pub enum Node {
     Text(Label),
     Graph(Arc<crate::graph::GraphFrame>),
     Shapes(Arc<[crate::shape_render::Shape]>),
+    Blob(Arc<crate::shape_render::Blob>),
     Program(Arc<crate::shader_node::ShaderFrame>),
+    /// Children painted together and then blended once at `opacity`. It costs an offscreen
+    /// target, so clip it to the area it covers.
+    Fade {
+        opacity: f32,
+        children: Vec<Node>,
+    },
     Rect {
         bounds: Bounds,
         color: [f32; 4],
@@ -238,7 +245,21 @@ pub enum PaintOp {
         offset: [f32; 2],
         clip: Bounds,
     },
+    Blob {
+        blob: Arc<crate::shape_render::Blob>,
+        offset: [f32; 2],
+        clip: Bounds,
+    },
+    /// `operations` are in the coordinates of the target, like every other operation.
+    Fade {
+        clip: Bounds,
+        opacity: f32,
+        operations: Vec<PaintOp>,
+    },
 }
+
+/// Whole scenes one surface may stack.
+const MAX_STACK: usize = 64;
 
 #[derive(Default)]
 pub struct Scene {
@@ -252,6 +273,19 @@ impl Scene {
         scene.replace(roots)?;
         scene.dirty = true;
         Ok(scene)
+    }
+
+    /// Paints whole scenes in order, the first at the bottom. Every layer keeps the budgets it
+    /// was validated against, so scenes that fit alone also fit together.
+    pub fn stack(layers: Vec<Scene>) -> anyhow::Result<Scene> {
+        anyhow::ensure!(
+            layers.len() <= MAX_STACK,
+            "A stack takes at most {MAX_STACK} scenes"
+        );
+        Ok(Self {
+            roots: layers.into_iter().flat_map(|scene| scene.roots).collect(),
+            dirty: true,
+        })
     }
 
     pub fn replace(&mut self, roots: Vec<Node>) -> anyhow::Result<bool> {
@@ -360,6 +394,19 @@ impl Scene {
                     Node::Shapes(shapes) => {
                         anyhow::ensure!(shapes.iter().all(|s| s.valid()), "Invalid shape");
                     }
+                    Node::Blob(blob) => {
+                        anyhow::ensure!(
+                            blob.bounds.valid() && blob.bounds.translated(offset).valid(),
+                            "Invalid blob bounds"
+                        );
+                    }
+                    Node::Fade { opacity, children } => {
+                        anyhow::ensure!(
+                            opacity.is_finite() && (0.0..=1.0).contains(opacity),
+                            "Invalid group opacity"
+                        );
+                        validate(children, depth + 1, count, offset, pixels)?;
+                    }
                     Node::Program(frame) => {
                         anyhow::ensure!(
                             frame.bounds.translated(offset).valid(),
@@ -402,6 +449,7 @@ impl Scene {
                     }
                     Node::Group { children, .. }
                     | Node::Clip { children, .. }
+                    | Node::Fade { children, .. }
                     | Node::Layer { children, .. } => path_budget(children, totals)?,
                     _ => {}
                 }
@@ -436,6 +484,7 @@ impl Scene {
                     }
                     Node::Group { children, .. }
                     | Node::Clip { children, .. }
+                    | Node::Fade { children, .. }
                     | Node::Layer { children, .. } => images(children, seen),
                     _ => {}
                 }
@@ -469,7 +518,28 @@ impl Scene {
                     Node::Program(frame) => ids.extend(frame.images.iter().map(ImageAsset::id)),
                     Node::Group { children, .. }
                     | Node::Clip { children, .. }
+                    | Node::Fade { children, .. }
                     | Node::Layer { children, .. } => visit(children, ids),
+                    _ => {}
+                }
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        visit(&self.roots, &mut ids);
+        ids
+    }
+
+    /// The geometry of every path this scene's own renderer paints; a layer has another one.
+    pub(crate) fn path_ids(&self) -> std::collections::BTreeSet<u64> {
+        fn visit(nodes: &[Node], ids: &mut std::collections::BTreeSet<u64>) {
+            for node in nodes {
+                match node {
+                    Node::Path(path) => {
+                        ids.insert(path.id());
+                    }
+                    Node::Group { children, .. }
+                    | Node::Clip { children, .. }
+                    | Node::Fade { children, .. } => visit(children, ids),
                     _ => {}
                 }
             }
@@ -569,6 +639,30 @@ impl Scene {
                         offset,
                         clip,
                     }),
+                    Node::Blob(blob) => {
+                        if let Some(clip) = blob.bounds.translated(offset).intersection(clip) {
+                            out.push(PaintOp::Blob {
+                                blob: blob.clone(),
+                                offset,
+                                clip,
+                            });
+                        }
+                    }
+                    Node::Fade { opacity, children } => {
+                        if *opacity >= 1.0 {
+                            visit(children, offset, clip, out);
+                        } else if *opacity > 0.0 {
+                            let mut operations = Vec::new();
+                            visit(children, offset, clip, &mut operations);
+                            if !operations.is_empty() {
+                                out.push(PaintOp::Fade {
+                                    clip,
+                                    opacity: *opacity,
+                                    operations,
+                                });
+                            }
+                        }
+                    }
                     Node::Program(frame) => {
                         if let Some(clip) = frame.bounds.translated(offset).intersection(clip) {
                             out.push(PaintOp::Program {
@@ -780,6 +874,61 @@ mod tests {
                 .paint_ops(Bounds::new(80.0, 80.0, 10.0, 10.0))
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_scenes_paint_in_order_without_sharing_their_budgets() -> anyhow::Result<()> {
+        let shade = |v: f32| rect(0.0, 0.0, 4.0, 4.0, [v, v, v, 1.0]);
+        let mut stack = Scene::stack(vec![
+            Scene::new(vec![shade(0.1), shade(0.2)])?,
+            Scene::default(),
+            Scene::new(vec![shade(0.3)])?,
+        ])?;
+        assert!(stack.take_damage());
+        let shades: Vec<f32> = stack
+            .quads(Bounds::new(0.0, 0.0, 10.0, 10.0))
+            .iter()
+            .map(|quad| quad.color[0])
+            .collect();
+        assert_eq!(shades, [0.1, 0.2, 0.3]);
+        let full = || Scene::new(vec![shade(0.5); MAX_SCENE_NODES]);
+        Scene::stack(vec![full()?, full()?])?;
+        assert!(Scene::stack((0..=MAX_STACK).map(|_| Scene::default()).collect()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fade_groups_its_children_only_while_translucent() -> anyhow::Result<()> {
+        let faded = |opacity| {
+            Scene::new(vec![Node::Clip {
+                bounds: Bounds::new(2.0, 2.0, 10.0, 10.0),
+                children: vec![Node::Fade {
+                    opacity,
+                    children: vec![
+                        rect(0.0, 0.0, 6.0, 6.0, [1.0; 4]),
+                        rect(4.0, 4.0, 6.0, 6.0, [1.0; 4]),
+                    ],
+                }],
+            }])
+        };
+        let view = Bounds::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(faded(1.0)?.quads(view).len(), 2);
+        assert!(faded(0.0)?.paint_ops(view).is_empty());
+        assert!(faded(1.5).is_err() && faded(f32::NAN).is_err());
+        let operations = faded(0.5)?.paint_ops(view);
+        let [
+            PaintOp::Fade {
+                clip,
+                opacity,
+                operations,
+            },
+        ] = operations.as_slice()
+        else {
+            panic!("the children are one operation")
+        };
+        assert_eq!((*clip, *opacity), (Bounds::new(2.0, 2.0, 10.0, 10.0), 0.5));
+        assert_eq!(operations.len(), 2);
         Ok(())
     }
 

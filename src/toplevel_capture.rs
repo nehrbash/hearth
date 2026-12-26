@@ -1,16 +1,20 @@
 //! Still previews of toplevels and outputs through `ext-image-copy-capture-v1`,
 //! and the small raster operations screenshots share with them.
 
+use crate::capture::frame_root;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::FileExt,
+        unix::fs::{FileExt, OpenOptionsExt},
     },
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -304,6 +308,9 @@ pub struct PreviewRequest {
     width: u32,
     height: u32,
     max_bytes: usize,
+    /// Answer with files under the frame root instead of inline PNG.
+    #[serde(default)]
+    assets: bool,
 }
 
 impl PreviewRequest {
@@ -587,8 +594,118 @@ impl Client {
     }
 }
 
+struct Published {
+    hash: u64,
+    /// Which of the source's two files was written last.
+    second: bool,
+}
+
+/// Preview files named to the renderer. Each source alternates between two
+/// names, so the renderer's cache holds two entries per source.
+struct Files {
+    directory: PathBuf,
+    published: HashMap<(String, String), Published>,
+}
+
+/// Removes the preview files whose writer's process ID satisfies `stale`.
+fn remove_previews(directory: &Path, stale: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let writer: Option<u32> = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("preview-"))
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(pid, _)| pid.parse().ok());
+        if writer.is_some_and(&stale) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn preview_name(kind: &str, id: &str, second: bool) -> String {
+    let id: String = id
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let turn = if second { 'b' } else { 'a' };
+    format!("preview-{}-{kind}-{id}-{turn}.png", std::process::id())
+}
+
+impl Files {
+    /// `None` when the source looks as it did last time, else the new file's
+    /// asset name.
+    fn publish(&mut self, kind: &str, id: &str, image: &Raster) -> Result<Option<String>> {
+        let mut hasher = DefaultHasher::new();
+        (image.width, image.height, &image.rgba).hash(&mut hasher);
+        let hash = hasher.finish();
+        let key = (kind.to_owned(), id.to_owned());
+        let previous = self.published.get(&key);
+        if previous.is_some_and(|previous| previous.hash == hash) {
+            return Ok(None);
+        }
+        let second = previous.is_some_and(|previous| !previous.second);
+        let name = preview_name(kind, id, second);
+        let temporary = self.directory.join(format!("{name}.tmp"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?
+            .write_all(&image.encode_png()?)?;
+        std::fs::rename(&temporary, self.directory.join(&name))?;
+        self.published.insert(key, Published { hash, second });
+        Ok(Some(format!("hearth-frames:{name}")))
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let own = std::process::id();
+        remove_previews(&self.directory, |pid| pid == own);
+    }
+}
+
+/// The preview directory, swept of what dead workers left. The panel host ends
+/// its workers with SIGTERM, which would otherwise leave window contents behind.
+fn preview_files() -> Result<Option<Files>> {
+    let Some(directory) = frame_root() else {
+        return Ok(None);
+    };
+    remove_previews(&directory, |pid| {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
+    let own_directory = directory.clone();
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let own = std::process::id();
+            remove_previews(&own_directory, |pid| pid == own);
+            std::process::exit(0);
+        }
+    });
+    Ok(Some(Files {
+        directory,
+        published: HashMap::new(),
+    }))
+}
+
 fn preview(
     client: &mut Client,
+    files: Option<&mut Files>,
     request: &PreviewRequest,
     kind: &str,
     id: &str,
@@ -599,18 +716,30 @@ fn preview(
     } else {
         client.output(id)
     };
-    let encoded =
-        raster.and_then(|r| r.png_within(request.width, request.height, request.max_bytes));
-    emit(match encoded {
-        Ok((width, height, bytes)) => json!({
-            "type": "preview", "request_id": request.request_id, "kind": kind, "id": id,
-            "width": width, "height": height, "png": base64(&bytes),
-        }),
-        Err(error) => json!({
-            "type": "preview", "request_id": request.request_id, "kind": kind, "id": id,
-            "error": error.to_string(),
-        }),
-    })
+    let body = raster.and_then(|raster| {
+        match files.filter(|_| request.assets) {
+        Some(files) => {
+            let image = raster.fitted(request.width, request.height)?;
+            Ok(match files.publish(kind, id, &image)? {
+                Some(asset) => {
+                    json!({"width": image.width, "height": image.height, "asset": asset})
+                }
+                None => json!({"unchanged": true}),
+            })
+        }
+        None => raster
+            .png_within(request.width, request.height, request.max_bytes)
+            .map(|(width, height, bytes)| {
+                json!({"width": width, "height": height, "png": base64(&bytes)})
+            }),
+    }
+    });
+    let mut reply = body.unwrap_or_else(|error| json!({"error": error.to_string()}));
+    reply["type"] = "preview".into();
+    reply["request_id"] = request.request_id.as_str().into();
+    reply["kind"] = kind.into();
+    reply["id"] = id.into();
+    emit(reply)
 }
 
 enum Input {
@@ -661,6 +790,7 @@ pub fn run_previews() -> Result<()> {
         Ok(())
     };
     let mut client = Client::connect()?;
+    let mut files = preview_files()?;
     let mut pending = Vec::new();
     loop {
         let Input::Line(line) = next_line(&mut pending)? else {
@@ -669,10 +799,24 @@ pub fn run_previews() -> Result<()> {
         let request = PreviewRequest::parse(&line)?;
         client.refresh()?;
         for name in &request.outputs {
-            preview(&mut client, &request, "output", name, &mut emit)?;
+            preview(
+                &mut client,
+                files.as_mut(),
+                &request,
+                "output",
+                name,
+                &mut emit,
+            )?;
         }
         for identifier in &request.windows {
-            preview(&mut client, &request, "window", identifier, &mut emit)?;
+            preview(
+                &mut client,
+                files.as_mut(),
+                &request,
+                "window",
+                identifier,
+                &mut emit,
+            )?;
         }
         emit(json!({"type": "done", "request_id": request.request_id}))?;
     }
@@ -900,6 +1044,28 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn publishing_alternates_names_and_skips_unchanged_images() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("hearth-previews-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let mut files = Files {
+            directory: directory.clone(),
+            published: HashMap::new(),
+        };
+        let (dark, light) = (solid(2, 2, [0, 0, 0, 255]), solid(2, 2, [9, 9, 9, 255]));
+        let first = files.publish("window", "a/b", &dark)?.context("first")?;
+        assert!(first.starts_with("hearth-frames:preview-") && first.ends_with("-a_b-a.png"));
+        assert_eq!(files.publish("window", "a/b", &dark)?, None);
+        let second = files.publish("window", "a/b", &light)?.context("second")?;
+        assert!(second.ends_with("-b.png"));
+        assert_eq!(files.publish("window", "a/b", &dark)?, Some(first));
+        drop(files);
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 0);
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
     }
 
     #[test]

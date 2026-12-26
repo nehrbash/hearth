@@ -5,6 +5,7 @@
   #:export (define-panel panel? panel-name panel-module panel-workers-declared
             panel-ref registered-panels panel-registry-reset!
             panel-hook panel-hook-ref
+            panel-after-release! panel-release-begin! panel-release-actions
             panel-manifest-load! panel-manifest-names panel-manifest-reset!
             panel-manifest-unregistered panel-manifest-surface))
 
@@ -26,6 +27,20 @@
 
 (define registry (make-hash-table))
 (define manifest #f)
+(define release-actions #f)
+
+;; Runs THUNK once the panel has let go of the keyboard on its way out: a compositor
+;; refuses to focus a window while an exclusive surface holds it. Outside a running
+;; panel THUNK runs at once.
+(define (panel-after-release! thunk)
+  (if release-actions
+      (set! release-actions (append release-actions (list thunk)))
+      (thunk)))
+(define (panel-release-begin!) (set! release-actions '()))
+(define (panel-release-actions)
+  (let ((actions (or release-actions '())))
+    (set! release-actions #f)
+    actions))
 
 (define (key name)
   (cond ((symbol? name) (symbol->string name))

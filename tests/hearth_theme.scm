@@ -54,6 +54,13 @@
 (check (= 10 (theme-spacing 'medium)) "json spacing")
 (check (= 16 (theme-font-size 'normal)) "json font size")
 (check (vector? (theme-color 'surface)) "json load dropped a core token")
+(theme-load-json! good #:colors '((primary . #(0 0 1.0 1))))
+(check (close? 1.0 (vector-ref (theme-color 'primary) 2)) "override did not win over the file")
+(check (vector? (theme-color 'glow)) "override dropped a file colour")
+(check (not (theme-poll! 0)) "poll without a watch")
+(theme-watch-set! (lambda (now) (= now 5)))
+(check (theme-poll! 5) "watch hook not called")
+(theme-watch-set! #f)
 (for-each (lambda (text)
             (check (fails? (lambda () (theme-load-json! (temp-file text)))) (string-append "accepted: " text)))
           '("{\"colors\":{\"primary\":\"orange\"}}" "{\"colors\":{\"primary\":\"#12345\"}}"

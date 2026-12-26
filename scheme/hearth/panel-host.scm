@@ -13,6 +13,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:export (run-panel parse-anchor anchor? anchor-edge anchor->placement fit-panel-nodes
+            panel-reveal
             workers-from-config worker-with-config manifest-placement
             start-worker close-worker! read-worker! worker-send! worker? worker-alive?
             worker-name worker-input worker-pid worker-kind worker-failure-reported?
@@ -230,8 +231,10 @@
 ;; panel stays beside it; 'center centres NOMINAL, the panel's (WIDTH . HEIGHT),
 ;; on the control along the bar. The renderer clamps the result inside WITHIN.
 ;; A centred popout is centred on its nominal size and keeps that top edge, so
-;; controls do not move under the pointer when its height changes.
-(define* (anchor->placement anchor width height #:optional (gap 8) (align 'top) (nominal #f))
+;; controls do not move under the pointer when its height changes. GAP is kept to the
+;; output's edges, OFFSET to the bar.
+(define* (anchor->placement anchor width height #:optional (gap 8) (align 'top) (nominal #f)
+                            (offset gap))
   (let* ((x (anchor-x anchor)) (y (anchor-y anchor))
          (w (anchor-width anchor)) (h (anchor-height anchor))
          (lower? (> (+ y (/ h 2)) (/ height 2)))
@@ -247,10 +250,10 @@
          (flip-x (if (and right? (not center?)) 1 0))
          (point+align
            (case (anchor-edge anchor)
-             ((right) (list (vector (- x gap) along-y) (vector 1 flip-y)))
-             ((left) (list (vector (+ x w gap) along-y) (vector 0 flip-y)))
-             ((top) (list (vector along-x (+ y h gap)) (vector flip-x 0)))
-             (else (list (vector along-x (- y gap)) (vector flip-x 1))))))
+             ((right) (list (vector (- x offset) along-y) (vector 1 flip-y)))
+             ((left) (list (vector (+ x w offset) along-y) (vector 0 flip-y)))
+             ((top) (list (vector along-x (+ y h offset)) (vector flip-x 0)))
+             (else (list (vector along-x (- y offset)) (vector flip-x 1))))))
     `((point . ,(car point+align)) (align . ,(cadr point+align))
       (within . ,(vector gap gap (max 0 (- width (* 2 gap))) (max 0 (- height (* 2 gap))))))))
 
@@ -278,20 +281,37 @@
                (let ((parent (field node "parent"))) (or (not parent) (eq? parent 'null)))))
         (vector->list nodes)))
 
+;; How a host stage brings the panel in: out of the bar's edge, sharing the blob MERGE
+;; names, or by fading without an anchor.
+(define (panel-reveal anchor merge)
+  (if (not anchor)
+      '((key . "panel-body"))
+      `((key . "panel-body") (edge . ,(symbol->string (anchor-edge anchor)))
+        (at . ,(case (anchor-edge anchor)
+                 ((left) (+ (anchor-x anchor) (anchor-width anchor)))
+                 ((top) (+ (anchor-y anchor) (anchor-height anchor)))
+                 ((right) (anchor-x anchor))
+                 (else (anchor-y anchor))))
+        ,@(if merge `((blob . ,(car merge)) (radius . ,(cdr merge))) '()))))
+
 ;; A laid-out panel keeps its own size; the renderer places it from the anchor.
-;; The frame hook supplies nodes drawn behind the panel's content.
-(define* (fit-panel-nodes nodes width height #:optional anchor (align 'top) (nominal #f) (hover? #f))
+;; The frame hook supplies nodes drawn behind the panel's content; a MERGED? panel
+;; touches the bar and has its background drawn by the host.
+(define* (fit-panel-nodes nodes width height #:optional anchor (align 'top) (nominal #f) (hover? #f)
+                          (merged? #f))
   (let ((root (layout-root nodes)))
     (if (not root)
         (list->vector (append (backdrop width height anchor hover?) (vector->list nodes)))
         (let* ((gap (if anchor 8 12))
-               (placement (if anchor (anchor->placement anchor width height gap align nominal)
+               (placement (if anchor
+                              (anchor->placement anchor width height gap align nominal
+                                                 (if merged? 0 gap))
                               (centered-placement width height gap)))
                (key (field root "key"))
                (style (node-set (node-set (field root "layout") "anchor" placement)
                                 "max_height" (max 0 (- height (* 2 gap)))))
                (frame (map (lambda (node) (if (field node "parent") node (acons 'parent key node)))
-                           (theme-frame key width height))))
+                           (if merged? '() (theme-frame key width height)))))
           (list->vector
             (append
               (backdrop width height anchor hover?)
@@ -413,7 +433,14 @@
       specs)
     workers))
 
-(define (run-loop name panel model socket channel config-dir bin-dir anchor hover? stopped?)
+(define host-wait-ms 5000)
+(define release-wait-ms 400)
+
+;; Hooks know their panel's channel as "desktop" wherever it is drawn.
+(define (local-message message)
+  (acons "channel" "desktop" (alist-delete "channel" message)))
+
+(define (run-loop name panel model socket channel config-dir bin-dir anchor hover? hosted? stopped? size)
   (define (hook symbol . default) (apply panel-hook panel symbol default))
   (define-values (align nominal) (manifest-placement config-dir name))
   (let* ((noop (lambda args #f))
@@ -421,7 +448,8 @@
                         (or (let ((specs (hook 'panel-worker-specs #f))) (and specs (specs model)))
                             (workers-from-config config-dir (panel-workers-declared panel)))))
          (workers #f) (connection #f) (connected? #f)
-         (width 720) (height 760) (dirty? #t) (button-keys '()) (dismissed? #f))
+         (width (if size (car size) 720)) (height (if size (cdr size) 760))
+         (started (now-ms)) (dirty? #t) (button-keys '()) (dismissed? #f))
     (define (safe-callback thunk)
       (catch #t thunk
         (lambda (key . arguments)
@@ -431,11 +459,16 @@
       ((hook 'panel-message! noop) model worker-name message send!))
     (define (nodes) ((hook 'panel-nodes) model))
     (define (data)
-      (let ((data ((hook 'panel-data (lambda (model) '())) model)))
-        (if hover? (acons 'input_region "nodes" data) data)))
+      (let* ((data ((hook 'panel-data (lambda (model) '())) model))
+             (data (if hover? (acons 'input_region "nodes" data) data)))
+        (if (and hosted? (not (assq 'reveal data)))
+            (acons 'reveal (panel-reveal (and (not overlay?) anchor) merge) data)
+            data)))
     (define overlay? (equal? (panel-manifest-surface name) "overlay"))
+    (define merge (and hosted? anchor (not overlay?) (theme-merge)))
     (define (rendered-nodes)
-      (if overlay? (nodes) (fit-panel-nodes (nodes) width height anchor align nominal hover?)))
+      (if overlay? (nodes)
+          (fit-panel-nodes (nodes) width height anchor align nominal hover? (and merge #t))))
     (define (remember-buttons! scene)
       (set! button-keys
         (filter-map (lambda (node)
@@ -455,11 +488,32 @@
                       `((type . "unavailable") (status . "unavailable")
                         (error . ,(format #f "~a worker stopped" worker-name))) send!)))
         (set! dirty? #t)))
+    ;; Returns once a frame without the keyboard is on screen, or after a short wait.
+    (define (release-keyboard!)
+      (ui-sync! connection (ui-nodes connection)
+                #:data (acons 'keyboard "none" (alist-delete 'keyboard (data))) #:pipeline? #t)
+      (let ((sequence (ui-seq connection)) (deadline (+ (now-ms) release-wait-ms)))
+        (let wait ()
+          (let* ((left (- deadline (now-ms)))
+                 (message (and (positive? left) (ui-receive connection #:timeout (/ left 1000.0)))))
+            (when (and (positive? left)
+                       (not (and message (equal? (field message "type") "presented")
+                                 (equal? (field message "epoch") (ui-epoch connection))
+                                 (>= (field message "seq") sequence))))
+              (wait))))))
+    (define (leave!)
+      (let ((actions (panel-release-actions)))
+        (when (pair? actions)
+          (when (and connection connected?) (safe-callback release-keyboard!))
+          (for-each safe-callback actions))))
+    (panel-release-begin!)
     (set! workers (start-service-workers declared (lambda (n m) (message! n m send!))))
     (dynamic-wind
       (lambda () #t)
       (lambda ()
         (safe-callback (lambda () ((hook 'panel-start! noop) model send!)))
+        (when size
+          (safe-callback (lambda () ((hook 'panel-viewport! noop) model width height))))
         (let loop ()
           (when (stopped?) (throw 'quit 0))
           (for-each
@@ -490,7 +544,9 @@
                           items))))
           (when (safe-callback (lambda () ((hook 'panel-tick! noop) model (now-ms))))
             (set! dirty? #t))
+          (when (safe-callback (lambda () (theme-poll! (now-ms)))) (set! dirty? #t))
           (when (or dismissed? (safe-callback (lambda () ((hook 'panel-closed? noop) model))))
+            (leave!)
             (throw 'panel-closed 0))
           (catch #t
             (lambda ()
@@ -499,9 +555,9 @@
                   (remember-buttons! scene)
                   (set! connection (make-ui-client socket channel scene (data)))
                   (ui-connect! connection) (set! connected? #t)
-(safe-callback
-(lambda () ((hook 'panel-capabilities! noop) model (ui-capabilities connection))))
-(set! dirty? #t)))
+                  (safe-callback
+                    (lambda () ((hook 'panel-capabilities! noop) model (ui-capabilities connection))))
+                  (set! dirty? #t)))
               (let drain ()
                 (let ((message (ui-receive connection #:timeout 0)))
                   (when message
@@ -534,7 +590,7 @@
                                             (member (field message "key") button-keys)))
                                    ((hook 'panel-activate! noop) model (field message "key") send!))
                                   (else
-                                   ((hook 'panel-input! noop) model message channel
+                                   ((hook 'panel-input! noop) model (local-message message) "desktop"
                                     (ui-epoch connection) (ui-applied-seq connection)
                                     (ui-seq connection) send!)))))
                          (set! dirty? #t))))
@@ -547,6 +603,8 @@
             (lambda (key . arguments)
               (when (memq key '(quit interrupt panel-closed)) (apply throw key arguments))
               (when connected? (throw 'panel-closed 0))
+              (when (and hosted? (> (- (now-ms) started) host-wait-ms))
+                (error "The host stage did not answer" socket))
               (format (current-error-port) "panel renderer disconnected: ~a ~s\n" key arguments)
               (when connection (ui-close! connection)) (set! connection #f) (set! dirty? #t)))
           (select (append (filter-map (lambda (entry)
@@ -575,9 +633,11 @@
 ;; already be filled. ANCHOR is the list of --anchor fields, or #f for a
 ;; centred panel. BIN-DIR is where Hearth's worker binaries live; panel modules
 ;; that name a worker by role find it through HEARTH_BIN. HOVER? opens an anchored
-;; popout that takes input only over its card.
+;; popout that takes input only over its card. HOSTED? is for a renderer that draws other
+;; scenes too and moves the panel in and out.
+;; SIZE is the (WIDTH . HEIGHT) of a surface known before the renderer reports it.
 (define* (run-panel name #:key socket config-dir bin-dir anchor (hover? #f) (channel "desktop")
-                    (stopped? #f) (install-signals? #t))
+                    (hosted? #f) (stopped? #f) (install-signals? #t) (size #f))
   (require (string? socket) "run-panel needs a renderer socket")
   (let* ((flag #f)
          (stopped? (or stopped? (lambda () flag)))
@@ -595,7 +655,7 @@
           (unless panel (error "Unknown panel" name))
           (let ((model ((panel-hook panel 'make-panel) (symbol->string* name))))
             (run-loop (symbol->string* name) panel model socket channel config-dir bin-dir anchor
-                      (and anchor hover?) stopped?))))
+                      (and anchor hover?) hosted? stopped? size))))
       (lambda (key . arguments)
         (if (memq key '(quit interrupt panel-closed))
             0

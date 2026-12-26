@@ -149,8 +149,11 @@ fn props(value: &Value) -> Result<Props> {
                 let Value::ValueArray(ValueArray::Float(v)) = &field.value else {
                     anyhow::bail!("Invalid channel volumes")
                 };
-                audio::validate_volumes(v)?;
-                p.volumes = Some(v.clone());
+                // A node without a negotiated format has no channels yet.
+                if !v.is_empty() {
+                    audio::validate_volumes(v)?;
+                    p.volumes = Some(v.clone());
+                }
             }
             spa::sys::SPA_PROP_mute => {
                 let Value::Bool(v) = field.value else {

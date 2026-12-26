@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     fs::OpenOptions,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     config::Config,
+    shell::{Host, Relay},
     stage_overlay,
     wayland::{Edge, Shutdown},
     window_host,
@@ -65,6 +66,8 @@ impl Manifest {
                             max_height,
                             min_width: (name == "cheatsheet").then_some(840),
                             min_height: (name == "cheatsheet").then_some(600),
+                            hosted: false,
+                            exclusive: true,
                         },
                     )
                 })
@@ -237,6 +240,13 @@ pub fn run(
     window_host::private_directory(&directory)?;
     let directory = directory.join("panel");
     window_host::private_directory(&directory)?;
+    let directory = if entry.exclusive {
+        directory
+    } else {
+        let own = directory.join(name);
+        window_host::private_directory(&own)?;
+        own
+    };
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -266,6 +276,30 @@ pub fn run(
         .context("Cannot locate Hearth binaries")?;
     let socket = directory.join("ui.sock");
     let shutdown = Shutdown::new()?;
+    if entry.hosted
+        && entry.surface != Surface::Window
+        && config.panels_file().is_some()
+        && let Some(host) = Host::find(anchor.map(|anchor| anchor.output.as_str()))
+    {
+        let channel = format!("panel-{name}");
+        let _relay = Relay::bind(&control, host.control, channel.clone())?;
+        let mut command = panel_controller(&modules, &config, &host.socket, name, bin)?;
+        command.args(["--channel", &channel, "--hosted"]);
+        if let Some((width, height)) = host.size {
+            command.arg("--size").arg(format!("{width}x{height}"));
+        }
+        if let Some(anchor) = anchor {
+            add_anchor(&mut command, anchor, hover);
+        }
+        let controller = window_host::Process::spawn(
+            command
+                .env("HEARTH_PANEL_CONTROL", &control)
+                .stdin(Stdio::null()),
+            Duration::from_secs(18),
+            "Cannot start panel controller",
+        )?;
+        return window_host::supervise(vec![controller], &shutdown, "Panel");
+    }
     let popout = popout_output(&entry, anchor);
     let mut renderer_command = Command::new(bin.join("hearth"));
     match (entry.surface, &popout) {
@@ -311,26 +345,15 @@ pub fn run(
         Duration::from_secs(18),
         "Cannot start panel renderer",
     )?;
-    let mut controller_command = window_host::guile_command(&modules, &config)?;
     let popout_anchor = anchor.filter(|_| popout.is_some());
+    let mut controller_command;
     if config.panels_file().is_some() {
-        controller_command
-            .arg(modules.join("hearth/panel-main.scm"))
-            .arg(&socket)
-            .arg(name)
-            .arg("--bin")
-            .arg(bin)
-            .args(config.child_args())
-            .env_remove("HEARTH_PANEL_ANCHOR");
+        controller_command = panel_controller(&modules, &config, &socket, name, bin)?;
         if let Some(anchor) = popout_anchor {
-            controller_command
-                .arg("--anchor")
-                .args(anchor.fields().map(OsString::from));
-            if hover {
-                controller_command.arg("--hover");
-            }
+            add_anchor(&mut controller_command, anchor, hover);
         }
     } else {
+        controller_command = window_host::guile_command(&modules, &config)?;
         match popout_anchor.and_then(Anchor::legacy_field) {
             Some(legacy) => controller_command.env("HEARTH_PANEL_ANCHOR", legacy),
             None => controller_command.env_remove("HEARTH_PANEL_ANCHOR"),
@@ -349,6 +372,34 @@ pub fn run(
         "Cannot start panel controller",
     )?;
     window_host::supervise(vec![renderer, controller], &shutdown, "Panel")
+}
+
+fn panel_controller(
+    modules: &Path,
+    config: &Config,
+    socket: &Path,
+    name: &str,
+    bin: &Path,
+) -> Result<Command> {
+    let mut command = window_host::guile_command(modules, config)?;
+    command
+        .arg(modules.join("hearth/panel-main.scm"))
+        .arg(socket)
+        .arg(name)
+        .arg("--bin")
+        .arg(bin)
+        .args(config.child_args())
+        .env_remove("HEARTH_PANEL_ANCHOR");
+    Ok(command)
+}
+
+fn add_anchor(command: &mut Command, anchor: &Anchor, hover: bool) {
+    command
+        .arg("--anchor")
+        .args(anchor.fields().map(OsString::from));
+    if hover {
+        command.arg("--hover");
+    }
 }
 
 #[cfg(test)]

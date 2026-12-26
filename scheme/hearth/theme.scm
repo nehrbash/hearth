@@ -5,7 +5,8 @@
   #:export (core-color-tokens theme-install! theme-installed? theme-reset! theme-load-json!
             theme-color theme-linear-color theme-spacing theme-font-size
             theme-spacings theme-font-sizes
-            theme-frame-set! theme-frame))
+            theme-frame-set! theme-frame theme-merge-set! theme-merge
+            theme-watch-set! theme-poll!))
 
 (define core-color-tokens
   '(background surface surface-raised primary primary-soft on-primary accent
@@ -44,6 +45,8 @@
 (define font-sizes default-font-size)
 (define installed? #f)
 (define frame-proc #f)
+(define merge #f)
+(define watch-proc #f)
 
 ;; Entries in OVERRIDES replace same-named entries in BASE; new names are appended.
 (define (overlay base overrides)
@@ -89,6 +92,8 @@
   (set! spacings default-spacing)
   (set! font-sizes default-font-size)
   (set! frame-proc #f)
+  (set! merge #f)
+  (set! watch-proc #f)
   (set! installed? #f))
 
 (define (parse-hex name text)
@@ -106,17 +111,22 @@
           ((list? value) value)
           (else (error "Theme section must be an object" key)))))
 
-(define (theme-load-json! file)
+(define* (theme-load-json! file #:key (colors '()))
+  "Install the theme in FILE, with COLORS (sRGB vectors by token name) laid over
+its own."
   (let ((document (call-with-input-file file json->scm)))
     (unless (list? document) (error "Theme file must hold a JSON object" file))
-    (let ((colors (section document "colors")))
+    (let ((entries (section document "colors")))
       (for-each (lambda (entry)
                   (unless (string? (cdr entry))
                     (error "Theme colour must be a string" (car entry))))
-                colors)
+                entries)
       (theme-install!
-        #:colors (map (lambda (entry) (cons (car entry) (parse-hex (car entry) (cdr entry))))
-                      (map (lambda (entry) (cons (token-name (car entry)) (cdr entry))) colors))
+        #:colors (overlay
+                  (map (lambda (entry)
+                         (cons (token-name (car entry)) (parse-hex (car entry) (cdr entry))))
+                       entries)
+                  (normalize colors check-color))
         #:spacing (section document "spacing")
         #:font-size (section document "font_size")))))
 
@@ -148,3 +158,21 @@
 
 (define (theme-frame key width height)
   ((or frame-proc default-frame) key width height))
+
+;; The host stage's blob node that draws the background of panels attached to a
+;; screen edge, and their corner radius. The frame hook is not called for them.
+(define (theme-merge-set! blob radius)
+  (unless (and (string? blob) (real? radius) (>= radius 0))
+    (error "Merge needs a blob key and a radius" blob radius))
+  (set! merge (cons blob radius)))
+
+(define (theme-merge) merge)
+
+;; PROC takes the monotonic time in ms and returns #t after installing new
+;; colours.
+(define (theme-watch-set! proc)
+  (unless (or (not proc) (procedure? proc)) (error "Watch hook must be a procedure or #f" proc))
+  (set! watch-proc proc))
+
+(define (theme-poll! now-ms)
+  (and watch-proc (watch-proc now-ms)))

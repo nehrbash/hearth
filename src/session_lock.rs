@@ -13,6 +13,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod stage;
+
 const ENTRY_LIMIT: usize = 4096;
 /// Backdrop width in pixels. Bilinear upscaling alone shows a grid from much
 /// smaller images, so the backdrop is also box-blurred on the CPU.
@@ -24,9 +26,17 @@ const IMAGE_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const FINGER_ERRORS: u32 = 5;
 const FINGER_RETRY: Duration = Duration::from_millis(800);
 const FINGER_MESSAGE: Duration = Duration::from_secs(4);
-const AVATAR_SIDE: f32 = 96.0;
+/// How long a failed password is explained.
+const FAILURE_MESSAGE: Duration = Duration::from_secs(4);
+/// One step of a notice: it appears, then blinks twice.
+const FLASH_STEP: Duration = Duration::from_millis(200);
+const FLASH_STEPS: u8 = 4;
+const AVATAR_SIDE: f32 = 63.0;
+const DOT: f32 = 14.0;
+const DOT_GAP: f32 = 4.0;
 
 /// The clock and date as drawn, with the clock's font.
+#[derive(Clone, Debug, Default)]
 pub struct Face {
     pub hours: String,
     pub minutes: String,
@@ -35,6 +45,12 @@ pub struct Face {
     pub date: String,
     pub font_family: Option<String>,
     pub letter_spacing: f32,
+    /// Linear; the palette's when absent.
+    pub clock_color: Option<[f32; 4]>,
+    pub date_color: Option<[f32; 4]>,
+    pub icon_font: Option<String>,
+    /// A glyph of `icon_font`.
+    pub lock_icon: Option<String>,
 }
 
 pub struct Backdrop {
@@ -47,6 +63,8 @@ pub struct Backdrop {
 /// their places from this so they cannot cover the password field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CoreLayout {
+    /// The centred area everything sits in.
+    pub frame: [f32; 4],
     pub avatar: [f32; 4],
     pub field: [f32; 4],
     pub message: [f32; 4],
@@ -62,13 +80,24 @@ impl CoreLayout {
 }
 
 pub fn core_layout(width: f32, height: f32) -> CoreLayout {
-    let w = (width * 0.45)
+    let frame_h = (height * 0.7 - 32.0).max(420.0).min(height - 32.0).max(1.0);
+    let frame_w = (height * 0.7 * 16.0 / 9.0 - 32.0)
+        .max(480.0)
+        .min(width - 40.0)
+        .max(80.0);
+    let frame = [
+        (width - frame_w) / 2.0,
+        (height - frame_h) / 2.0,
+        frame_w,
+        frame_h,
+    ];
+    let w = (frame_w * 0.45)
         .clamp(320.0, 430.0)
         .min(width - 40.0)
         .max(80.0);
     let x = (width - w) / 2.0;
-    let session = [x, height - 72.0, w, 40.0];
-    let message = [x, session[1] - 52.0, w, 44.0];
+    let session = [x, frame[1] + frame_h - 40.0, w, 40.0];
+    let message = [x, session[1] - 32.0, w, 24.0];
     let field = [x, message[1] - 56.0, w, 48.0];
     let avatar = [
         (width - AVATAR_SIDE) / 2.0,
@@ -77,6 +106,7 @@ pub fn core_layout(width: f32, height: f32) -> CoreLayout {
         AVATAR_SIDE,
     ];
     CoreLayout {
+        frame,
         avatar,
         field,
         message,
@@ -86,10 +116,17 @@ pub fn core_layout(width: f32, height: f32) -> CoreLayout {
 
 /// sRGB to the linear values scene nodes take.
 pub fn linear(c: [f32; 4]) -> [f32; 4] {
-    [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]]
+    let channel = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [channel(c[0]), channel(c[1]), channel(c[2]), c[3]]
 }
 
-/// A filled rounded rectangle, as a path node.
+/// A filled rounded rectangle.
 pub fn rounded(
     key: &str,
     parent: Option<&str>,
@@ -99,11 +136,8 @@ pub fn rounded(
     color: [f32; 4],
 ) -> Value {
     let r = radius.clamp(0.0, (w.min(h) / 2.0).max(0.0));
-    json!({"key":key,"kind":"path","parent":parent,"order":order,"bounds":[x, y, w, h],"color":color,
-        "path":{"fill":true,"commands":[
-            ["M", r, 0], ["L", w - r, 0], ["Q", w, 0, w, r], ["L", w, h - r],
-            ["Q", w, h, w - r, h], ["L", r, h], ["Q", 0, h, 0, h - r], ["L", 0, r],
-            ["Q", 0, 0, r, 0], ["Z"]]}})
+    json!({"key":key,"kind":"rect","parent":parent,"order":order,"bounds":[x, y, w, h],
+        "color":color,"radius":r})
 }
 
 /// One line of text centred in a box, as the two nodes that do it.
@@ -295,20 +329,24 @@ struct Fingerprint {
     in_flight: bool,
     /// Whether the module has sent a message in this attempt.
     spoke: bool,
+    /// Whether it has in any attempt, which takes a reader that works.
+    heard: bool,
     retry_at: Instant,
 }
 
-/// The five colours the lock draws with, as sRGB `[r, g, b, a]`.
+/// The colours the lock draws with, as sRGB `[r, g, b, a]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LockPalette {
     pub bg: [f32; 4],
     pub field: [f32; 4],
+    pub raised: [f32; 4],
     pub primary: [f32; 4],
+    pub on_primary: [f32; 4],
     pub ink: [f32; 4],
     pub muted: [f32; 4],
+    pub danger: [f32; 4],
 }
 
-const FIELD_ALPHA: f32 = 0.88;
 const MAX_TOKENS_FILE: u64 = 64 * 1024;
 
 /// Reads at most `limit` bytes from a regular file, `None` when absent. The
@@ -337,10 +375,13 @@ impl Default for LockPalette {
     fn default() -> Self {
         Self {
             bg: [0.047, 0.055, 0.075, 1.0],
-            field: [0.145, 0.161, 0.2, FIELD_ALPHA],
+            field: [0.106, 0.118, 0.149, 1.0],
+            raised: [0.145, 0.161, 0.2, 1.0],
             primary: [0.78, 0.682, 0.482, 1.0],
+            on_primary: [0.145, 0.118, 0.063, 1.0],
             ink: [0.93, 0.89, 0.80, 1.0],
             muted: [0.78, 0.765, 0.725, 1.0],
+            danger: [1.0, 0.706, 0.671, 1.0],
         }
     }
 }
@@ -350,7 +391,7 @@ struct TokenFile {
     colors: std::collections::HashMap<String, String>,
 }
 
-fn parse_hex(text: &str) -> Option<[f32; 4]> {
+pub(crate) fn parse_hex(text: &str) -> Option<[f32; 4]> {
     let digits = text.strip_prefix('#')?;
     if !matches!(digits.len(), 6 | 8) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -373,14 +414,43 @@ pub fn token_colors(config: Option<&Path>) -> BTreeMap<String, [f32; 4]> {
                 .ok()
                 .flatten()
         })
-        .and_then(|text| serde_json::from_str::<TokenFile>(&text).ok())
-        .map(|file| {
-            file.colors
-                .into_iter()
-                .filter_map(|(name, value)| Some((name, parse_hex(&value)?)))
-                .collect()
-        })
+        .and_then(|text| parse_tokens(&text).ok())
         .unwrap_or_default()
+}
+
+fn parse_tokens(text: &str) -> Result<BTreeMap<String, [f32; 4]>> {
+    let file: TokenFile = serde_json::from_str(text).context("tokens.json is malformed")?;
+    Ok(file
+        .colors
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, parse_hex(&value)?)))
+        .collect())
+}
+
+/// Colours of another JSON file by role: `roles` maps each role to a member of the file's
+/// `object`, whose values are `rrggbb[aa]` with or without a `#`. One missing or malformed
+/// colour fails them all, so the lock never mixes two themes.
+pub fn role_colors(
+    file: &Path,
+    object: &str,
+    roles: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, [f32; 4]>> {
+    let text = read_bounded(file, MAX_TOKENS_FILE)?.context("no such file")?;
+    let value: Value = serde_json::from_str(&text).context("malformed JSON")?;
+    let colors = value
+        .get(object)
+        .with_context(|| format!("{object:?} is missing"))?;
+    roles
+        .iter()
+        .map(|(role, name)| {
+            let color = colors
+                .get(name)
+                .and_then(Value::as_str)
+                .and_then(|text| parse_hex(&format!("#{}", text.trim_start_matches('#'))))
+                .with_context(|| format!("colour {name:?} is missing or malformed"))?;
+            Ok((role.clone(), color))
+        })
+        .collect()
 }
 
 impl LockPalette {
@@ -388,26 +458,30 @@ impl LockPalette {
     /// or malformed token fails the whole palette so the colours never mix two
     /// themes.
     pub fn from_tokens(text: &str) -> Result<Self> {
-        let file: TokenFile = serde_json::from_str(text).context("tokens.json is malformed")?;
+        Self::from_colors(&parse_tokens(text)?)
+    }
+
+    /// The palette of sRGB `colors` by token name.
+    pub fn from_colors(colors: &BTreeMap<String, [f32; 4]>) -> Result<Self> {
         let token = |name: &str| -> Result<[f32; 4]> {
-            let value = file
-                .colors
+            colors
                 .get(name)
-                .with_context(|| format!("token {name:?} is missing"))?;
-            parse_hex(value).with_context(|| format!("token {name:?} is not #rrggbb[aa]"))
+                .copied()
+                .with_context(|| format!("token {name:?} is missing or not #rrggbb[aa]"))
         };
-        let mut field = token("surface-raised")?;
-        field[3] = FIELD_ALPHA;
         // Without a wallpaper a translucent background would show whatever the
         // compositor draws beneath the lock surface.
         let mut bg = token("background")?;
         bg[3] = 1.0;
         Ok(Self {
             bg,
-            field,
+            field: token("surface")?,
+            raised: token("surface-raised")?,
             primary: token("primary")?,
+            on_primary: token("on-primary")?,
             ink: token("text")?,
             muted: token("text-muted")?,
+            danger: token("danger")?,
         })
     }
 
@@ -453,6 +527,11 @@ pub struct LockModel {
     account_lock: String,
     caps_lock: bool,
     num_lock: bool,
+    /// When the notice on show began blinking.
+    flash: Option<Instant>,
+    flash_step: u8,
+    /// When the message about a failed password goes.
+    failure_until: Option<Instant>,
     pub phase: Phase,
     pub message: String,
 }
@@ -472,14 +551,35 @@ impl LockModel {
             account_lock: String::new(),
             caps_lock: false,
             num_lock: false,
+            flash: None,
+            flash_step: FLASH_STEPS,
+            failure_until: None,
             phase: Phase::Entry,
             message: String::new(),
         }
     }
 
     pub fn with_palette(mut self, palette: LockPalette) -> Self {
-        self.palette = palette;
+        self.set_palette(palette);
         self
+    }
+
+    pub fn set_palette(&mut self, palette: LockPalette) {
+        self.palette = palette;
+    }
+
+    pub fn palette(&self) -> &LockPalette {
+        &self.palette
+    }
+
+    fn start_flash(&mut self, now: Instant) {
+        self.flash = Some(now);
+        self.flash_step = 0;
+    }
+
+    /// Whether a notice is blinking and wants [`Self::expire`] called often.
+    pub fn flashing(&self) -> bool {
+        self.flash.is_some()
     }
 
     /// Characters entered, for the masked display only.
@@ -536,7 +636,8 @@ impl LockModel {
                 self.requests += 1;
                 self.pending = Some(self.take_entry());
                 self.phase = Phase::Authenticating;
-                self.message = "Checking…".into();
+                self.message.clear();
+                self.failure_until = None;
                 self.account_lock.clear();
                 Some(Input::Authenticate {
                     session: self.session.clone(),
@@ -593,6 +694,9 @@ impl LockModel {
                     self.unlock();
                 } else {
                     self.phase = Phase::Entry;
+                    let now = Instant::now();
+                    self.failure_until = Some(now + FAILURE_MESSAGE);
+                    self.start_flash(now);
                     self.message = match field("status") {
                         Some("denied") => "Wrong password".into(),
                         Some("account_denied") => "Account not permitted".into(),
@@ -619,6 +723,8 @@ impl LockModel {
         self.entry = empty_entry();
         self.pending = None;
         self.message.clear();
+        self.failure_until = None;
+        self.flash = None;
     }
 
     /// Abandons the password attempt of a failed supervisor for a new one.
@@ -632,6 +738,9 @@ impl LockModel {
         self.pending = None;
         self.phase = Phase::Entry;
         self.message = "Authentication failed".into();
+        let now = Instant::now();
+        self.failure_until = Some(now + FAILURE_MESSAGE);
+        self.start_flash(now);
     }
 
     pub fn arm_fingerprint(&mut self, session: String, max_tries: u32, now: Instant) {
@@ -644,6 +753,7 @@ impl LockModel {
             attempt: None,
             in_flight: false,
             spoke: false,
+            heard: false,
             retry_at: now,
         });
     }
@@ -660,6 +770,12 @@ impl LockModel {
             Some(f) if f.in_flight => Finger::Scanning,
             Some(_) => Finger::Waiting,
         }
+    }
+
+    /// Whether to offer the reader: it has answered, and still takes fingers.
+    fn reader_ready(&self) -> bool {
+        self.finger.as_ref().is_some_and(|f| f.heard)
+            && matches!(self.fingerprint(), Finger::Waiting | Finger::Scanning)
     }
 
     /// The next fingerprint attempt, when one is due.
@@ -711,6 +827,7 @@ impl LockModel {
             Some("prompt") if current => {
                 if event.get("response_required") == Some(&Value::Bool(false)) {
                     finger.spoke = true;
+                    finger.heard = true;
                     return None;
                 }
                 Some(Input::Cancel {
@@ -747,13 +864,15 @@ impl LockModel {
                     }
                     _ => {
                         finger.errors += 1;
-                        if finger.errors < FINGER_ERRORS {
+                        // A reader that never answered is not worth a notice.
+                        if finger.errors < FINGER_ERRORS || !finger.heard {
                             return None;
                         }
                         "Fingerprint unavailable".into()
                     }
                 };
                 self.finger_message = Some((now + FINGER_MESSAGE, message));
+                self.start_flash(now);
                 None
             }
             _ => None,
@@ -788,7 +907,22 @@ impl LockModel {
         if expired {
             self.finger_message = None;
         }
-        expired
+        let mut changed = expired;
+        if let Some(began) = self.flash {
+            let steps = now.saturating_duration_since(began).as_millis() / FLASH_STEP.as_millis();
+            let step = steps.min(u128::from(FLASH_STEPS)) as u8;
+            changed |= step != self.flash_step;
+            self.flash_step = step;
+            if step >= FLASH_STEPS {
+                self.flash = None;
+            }
+        }
+        if self.failure_until.is_some_and(|at| now >= at) {
+            self.failure_until = None;
+            self.message.clear();
+            changed = true;
+        }
+        changed
     }
 
     /// The line under the field: the most pressing thing to know.
@@ -800,9 +934,7 @@ impl LockModel {
             return self.account_lock.clone();
         }
         if !self.message.is_empty() {
-            return if self.message == "Wrong password"
-                && matches!(self.fingerprint(), Finger::Waiting | Finger::Scanning)
-            {
+            return if self.message == "Wrong password" && self.reader_ready() {
                 "Wrong password; try again or use fingerprint".into()
             } else {
                 self.message.clone()
@@ -827,50 +959,80 @@ impl LockModel {
         attempt.is_some() && self.attempt.as_deref() == attempt
     }
 
-    /// Core nodes for one output of logical `width` x `height`. Their orders sit
-    /// above the widgets'.
-    pub fn scene(
+    /// Whether the line under the field reports a failure.
+    fn failing(&self) -> bool {
+        self.finger_message.is_some()
+            || !self.account_lock.is_empty()
+            || self.failure_until.is_some()
+    }
+
+    /// What lies under everything on one output. `shader` is the `shader` member of a
+    /// shader node drawn over the picture.
+    pub fn backdrop(
         &self,
         width: f32,
         height: f32,
-        face: &Face,
-        backdrop: Option<&Backdrop>,
+        picture: Option<&Backdrop>,
+        shader: Option<&Value>,
     ) -> Vec<Value> {
         let bg = linear(self.palette.bg);
-        let field = linear(self.palette.field);
-        let primary = linear(self.palette.primary);
-        let ink = linear(self.palette.ink);
-        let muted = linear(self.palette.muted);
-        let core = core_layout(width, height);
-        let [fx, fy, fw, fh] = core.field;
-        let dots: String = "•".repeat(self.entered().min(32));
-        let shown = match self.phase {
-            Phase::Authenticating if self.prompt.is_none() => "Checking…".to_owned(),
-            _ if !dots.is_empty() => dots,
-            _ if matches!(self.fingerprint(), Finger::Waiting | Finger::Scanning) => {
-                "Type your password or touch the sensor".to_owned()
-            }
-            _ => "Type your password".to_owned(),
-        };
-        let accent = if self.entered() > 0 { primary } else { muted };
         let mut nodes = vec![
             json!({"key":"bg","kind":"rect","order":0,"bounds":[0, 0, width, height],"color":bg}),
         ];
-        if let Some(b) = backdrop {
+        if let Some(b) = picture {
             // Cover the output, centred, keeping the wallpaper's aspect.
             let scale = (width / b.width as f32).max(height / b.height as f32);
             let (w, h) = (b.width as f32 * scale, b.height as f32 * scale);
             nodes.push(json!({"key":"backdrop","kind":"image","order":1,
                 "bounds":[(width - w) / 2.0, (height - h) / 2.0, w, h],
                 "image":{"width":b.width,"height":b.height,"rgba":b.rgba}}));
-            nodes.push(json!({"key":"scrim","kind":"rect","order":2,"bounds":[0, 0, width, height],"color":[0, 0, 0, 0.55]}));
+            if shader.is_none() {
+                nodes.push(json!({"key":"scrim","kind":"rect","order":2,"bounds":[0, 0, width, height],"color":[0, 0, 0, 0.55]}));
+            }
         }
-        let size = (height * 0.13).clamp(32.0, 96.0);
+        if let Some(shader) = shader {
+            nodes.push(json!({"key":"backdrop-shader","kind":"shader","order":3,
+                "bounds":[0, 0, width, height],"shader":shader}));
+        }
+        nodes
+    }
+
+    /// The padlock shown while the lock arrives and leaves, when there is a glyph for it.
+    pub fn seal(&self, width: f32, height: f32, face: &Face) -> Option<Vec<Value>> {
+        let (font, glyph) = face.icon_font.as_ref().zip(face.lock_icon.as_ref())?;
+        let size = 144.0;
+        let mut nodes = centered(
+            "seal",
+            None,
+            0,
+            [0.0, (height - size * 1.4) / 2.0, width, size * 1.4],
+            glyph,
+            size,
+            linear(self.palette.ink),
+        );
+        nodes[1]["font_family"] = json!(font);
+        Some(nodes.into())
+    }
+
+    /// Core nodes for one output of logical `width` x `height`. Their orders sit
+    /// above the widgets'.
+    pub fn scene(&self, width: f32, height: f32, face: &Face) -> Vec<Value> {
+        let field = linear(self.palette.field);
+        let raised = linear(self.palette.raised);
+        let primary = linear(self.palette.primary);
+        let ink = linear(self.palette.ink);
+        let muted = linear(self.palette.muted);
+        let core = core_layout(width, height);
+        let [fx, fy, fw, fh] = core.field;
+        let checking = self.phase == Phase::Authenticating && self.prompt.is_none();
+        let mut nodes = Vec::new();
+        let top = core.frame[1];
+        let size = (core.frame[3] * 0.13).clamp(32.0, 96.0);
         nodes.push(json!({"key":"clock-box","kind":"group","order":20,
-            "bounds":[0.0, 32.0, width, size * 1.4],
-            "layout":{"direction":"row","justify":"center","align":"start","gap":12}}));
-        let digits = |key: &str, parent: &str, text: &str, size: f32, color: [f32; 4]| {
-            let mut node = json!({"key":key,"kind":"text","parent":parent,"text":text,
+            "bounds":[0.0, top, width, size * 1.4],
+            "layout":{"direction":"row","justify":"center","align":"end","gap":12}}));
+        let digits = |key: &str, text: &str, size: f32, color: [f32; 4]| {
+            let mut node = json!({"key":key,"kind":"text","parent":"clock-box","text":text,
                 "font_size":size,"color":color,"letter_spacing":face.letter_spacing,"layout":{}});
             if let Some(family) = &face.font_family {
                 node["font_family"] = json!(family);
@@ -878,75 +1040,119 @@ impl LockModel {
             node
         };
         nodes.push(digits(
-            "clock-hours",
-            "clock-box",
-            &face.hours,
+            "clock",
+            &format!("{}:{}", face.hours, face.minutes),
             size,
-            primary,
+            face.clock_color.unwrap_or(ink),
         ));
         if let Some(meridiem) = &face.meridiem {
-            // The smaller minutes leave room for the marker under them.
-            nodes.push(
-                json!({"key":"clock-side","kind":"group","parent":"clock-box",
-                "layout":{"direction":"column","align":"center"}}),
-            );
-            nodes.push(digits(
-                "clock-minutes",
-                "clock-side",
-                &face.minutes,
-                size * 0.55,
-                ink,
-            ));
-            nodes.push(digits(
-                "clock-meridiem",
-                "clock-side",
-                meridiem,
-                size * 0.28,
-                muted,
-            ));
-        } else {
-            nodes.push(digits(
-                "clock-minutes",
-                "clock-box",
-                &face.minutes,
-                size,
-                ink,
-            ));
+            nodes.push(digits("clock-meridiem", meridiem, size * 0.28, muted));
         }
-        nodes.extend(centered(
+        let mut date = centered(
             "date",
             None,
             20,
-            [0.0, 32.0 + size * 1.4 + 4.0, width, 24.0],
+            [0.0, top + size * 1.4 + 4.0, width, 24.0],
             &face.date,
-            14.0,
-            muted,
-        ));
-        nodes.push(rounded("field", None, 20, core.field, 10.0, field));
-        nodes.push(json!({"key":"underline","kind":"rect","order":21,"bounds":[fx + 10.0, fy + fh - 2.0, fw - 20.0, 2],"color":accent}));
+            13.0,
+            face.date_color.unwrap_or(muted),
+        );
+        date[1]["letter_spacing"] = json!(face.letter_spacing / 2.0);
+        nodes.extend(date);
+        let mut frame = rounded("field", None, 20, core.field, 10.0, field);
+        frame["border"] = json!([1, primary]);
+        nodes.push(frame);
+        if let Some((font, glyph)) = face.icon_font.as_ref().zip(face.lock_icon.as_ref()) {
+            let mut icon = centered(
+                "field-icon",
+                None,
+                21,
+                [fx + 8.0, fy + (fh - 24.0) / 2.0, 32.0, 24.0],
+                glyph,
+                18.0,
+                if checking { primary } else { muted },
+            );
+            icon[1]["font_family"] = json!(font);
+            nodes.extend(icon);
+        }
+        // What does not fit stays out, so a long password shows as a full field.
+        let fits = ((fw - 96.0 + DOT_GAP) / (DOT + DOT_GAP)).max(1.0) as usize;
+        let dots = self.entered().min(fits);
+        if checking || dots == 0 {
+            let shown = if checking {
+                "Checking…"
+            } else if self.reader_ready() {
+                "Type your password or touch the sensor"
+            } else {
+                "Type your password"
+            };
+            nodes.extend(centered(
+                "entry",
+                None,
+                21,
+                [fx + 44.0, fy + 13.0, fw - 88.0, 24.0],
+                shown,
+                14.0,
+                if checking { primary } else { muted },
+            ));
+        } else {
+            let row = dots as f32 * (DOT + DOT_GAP) - DOT_GAP;
+            for index in 0..dots {
+                let x = fx + (fw - row) / 2.0 + index as f32 * (DOT + DOT_GAP);
+                nodes.push(rounded(
+                    &format!("dot-{index}"),
+                    None,
+                    21,
+                    [x, fy + (fh - DOT) / 2.0, DOT, DOT],
+                    DOT / 2.0,
+                    ink,
+                ));
+            }
+        }
+        let (face_color, arrow) = if self.entered() > 0 {
+            (primary, linear(self.palette.on_primary))
+        } else {
+            (raised, muted)
+        };
+        let submit = core.submit_area();
+        let mut button = rounded("submit", None, 22, submit, submit[3] / 2.0, face_color);
+        button["input"] = json!(true);
+        let lit = |amount: f32| {
+            let mut color = face_color;
+            for (slot, to) in color.iter_mut().zip(ink) {
+                *slot += (to - *slot) * amount;
+            }
+            color
+        };
+        button["states"] = json!({"hover":{"color":lit(0.12)},"pressed":{"color":lit(0.24)}});
+        nodes.push(button);
         nodes.extend(centered(
-            "entry",
+            "submit-arrow",
             None,
-            21,
-            [fx + 40.0, fy + 12.0, fw - 80.0, 28.0],
-            &shown,
-            16.0,
-            ink,
+            23,
+            [submit[0], submit[1] + 3.0, submit[2], 26.0],
+            "→",
+            18.0,
+            arrow,
         ));
-        nodes.push(json!({"key":"submit","kind":"rect","order":22,"input":true,
-            "bounds":core.submit_area(),"color":[0, 0, 0, 0],
-            "states":{"hover":{"color":[primary[0], primary[1], primary[2], 0.35]}}}));
-        nodes.push(json!({"key":"submit-arrow","kind":"text","order":23,
-            "bounds":[fx + fw - 32.0, fy + 12.0, 24, 26],"text":"→","font_size":18,"color":accent}));
-        nodes.extend(centered(
-            "message",
-            None,
-            20,
-            core.message,
-            &self.status(),
-            14.0,
-            muted,
-        ));
+        let status = self.status();
+        let tone = if self.failing() {
+            linear(self.palette.danger)
+        } else {
+            muted
+        };
+        let faint = |alpha: f32| [tone[0], tone[1], tone[2], tone[3] * alpha];
+        let mut message = centered("message", None, 20, core.message, &status, 13.0, tone);
+        message[1]["state"] = json!(if status.is_empty() {
+            "gone"
+        } else if self.flash_step % 2 == 1 {
+            "dim"
+        } else {
+            ""
+        });
+        message[1]["states"] = json!({"gone":{"color":faint(0.0)},"dim":{"color":faint(0.3)}});
+        message[1]["transition_ms"] = json!(FLASH_STEP.as_millis() as u64);
+        nodes.extend(message);
         nodes
     }
 }
@@ -1145,6 +1351,17 @@ mod tests {
         model.event(&json!({"type":"result","session":"s","attempt":"a1","status":"denied"}));
         assert_eq!(model.phase, Phase::Entry);
         assert_eq!(model.message, "Wrong password");
+        let nodes = model.scene(1920.0, 1080.0, &Face::default());
+        assert_eq!(
+            node(&nodes, "message").map(|n| n["text"].clone()),
+            Some(json!("Wrong password"))
+        );
+        let failed = Instant::now();
+        assert!(model.flashing());
+        model.expire(failed + FLASH_STEP * u32::from(FLASH_STEPS));
+        assert!(!model.flashing() && !model.message.is_empty());
+        assert!(model.expire(failed + FAILURE_MESSAGE));
+        assert!(model.status().is_empty(), "the notice goes by itself");
         assert!(
             model.key(Key::Submit).is_none(),
             "an empty field submits nothing"
@@ -1164,23 +1381,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_that_never_answers_is_never_offered() {
+        let mut now = Instant::now();
+        let mut model = armed(now);
+        let offered = |model: &LockModel| {
+            serde_json::to_string(&model.scene(1920.0, 1080.0, &Face::default()))
+                .unwrap_or_default()
+                .contains("sensor")
+        };
+        assert!(!offered(&model), "no attempt has been answered yet");
+        for index in 0..FINGER_ERRORS {
+            scan(&mut model, now, &format!("e{index}"), false, "denied");
+            now += FINGER_RETRY;
+        }
+        assert_eq!(model.fingerprint(), Finger::Off);
+        assert!(model.status().is_empty() && !offered(&model));
+        model.fingerprint_resume(now);
+        scan(&mut model, now, "a", true, "timeout");
+        assert!(offered(&model));
+    }
+
+    #[test]
     fn the_scene_never_contains_the_secret() {
         let mut model = LockModel::new("s".into());
         typed(&mut model, "s3cret");
-        let text =
-            serde_json::to_string(&model.scene(1920.0, 1080.0, &face(), None)).unwrap_or_default();
+        let nodes = model.scene(1920.0, 1080.0, &face());
+        let text = serde_json::to_string(&nodes).unwrap_or_default();
         assert!(!text.contains("s3cret"));
-        assert!(text.contains("••••••"));
+        assert!(node(&nodes, "dot-5").is_some() && node(&nodes, "dot-6").is_none());
+        typed(&mut model, &"x".repeat(500));
+        let [x, _, w, _] = core_layout(1920.0, 1080.0).field;
+        for dot in model
+            .scene(1920.0, 1080.0, &face())
+            .iter()
+            .filter(|n| n["key"].as_str().is_some_and(|k| k.starts_with("dot-")))
+        {
+            let at = dot["bounds"][0].as_f64().unwrap_or_default() as f32;
+            assert!(at > x + 40.0 && at + DOT < x + w - 40.0);
+        }
     }
 
     fn face() -> Face {
         Face {
             hours: "12".into(),
             minutes: "00".into(),
-            meridiem: None,
             date: "MONDAY • 15 DECEMBER".into(),
-            font_family: None,
-            letter_spacing: 0.0,
+            ..Face::default()
         }
     }
 
@@ -1188,6 +1434,8 @@ mod tests {
     fn the_core_stacks_without_overlap_above_the_bottom_edge() {
         for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (3840.0, 2160.0)] {
             let core = core_layout(w, h);
+            let clock = (core.frame[3] * 0.13).clamp(32.0, 96.0) * 1.4 + 28.0;
+            assert!(core.frame[1] + clock <= core.avatar[1]);
             assert!(core.avatar[1] + core.avatar[3] <= core.field[1]);
             assert!(core.field[1] + core.field[3] <= core.message[1]);
             assert!(core.message[1] + core.message[3] <= core.session[1]);
@@ -1224,23 +1472,30 @@ mod tests {
             &[200, 200, 200, 255]
         );
 
-        let nodes = LockModel::new("s".into()).scene(1920.0, 1080.0, &face(), Some(&backdrop));
+        let model = LockModel::new("s".into());
+        let nodes = model.backdrop(1920.0, 1080.0, Some(&backdrop), None);
         let bounds = node(&nodes, "backdrop").map(|n| n["bounds"].clone());
         assert_eq!(
             bounds.and_then(|b| b[3].as_f64()).map(|h| h >= 1080.0),
             Some(true),
             "the backdrop covers the output height"
         );
+        assert!(node(&nodes, "scrim").is_some());
+        let shader = json!({"name":"dream.wgsl"});
+        let nodes = model.backdrop(1920.0, 1080.0, None, Some(&shader));
+        assert_eq!(
+            node(&nodes, "backdrop-shader").map(|n| n["shader"].clone()),
+            Some(shader)
+        );
     }
 
-    const TOKENS: &str = r##"{"colors":{"background":"#102030","surface-raised":"#405060","primary":"#ff0000","text":"#00ff00","text-muted":"#0000ff80","extra":"#ffffff"}}"##;
+    const TOKENS: &str = r##"{"colors":{"background":"#102030","surface":"#405060","surface-raised":"#506070","primary":"#ff0000","on-primary":"#000000","text":"#00ff00","text-muted":"#0000ff80","danger":"#ff00ff","extra":"#ffffff"}}"##;
 
     #[test]
-    fn tokens_map_onto_the_five_roles_keeping_the_field_alpha() {
+    fn tokens_map_onto_the_roles() {
         let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
         assert_eq!(palette.primary, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(palette.ink, [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(palette.field[3], 0.88);
         assert!((palette.field[0] - 64.0 / 255.0).abs() < 1e-6);
         assert!((palette.bg[2] - 48.0 / 255.0).abs() < 1e-6);
         assert!((palette.muted[3] - 128.0 / 255.0).abs() < 1e-6);
@@ -1254,8 +1509,8 @@ mod tests {
         for text in [
             "not json",
             r#"{"colors":{}}"#,
-            r##"{"colors":{"background":"#102030","surface-raised":"#405060","primary":"red","text":"#00ff00","text-muted":"#0000ff"}}"##,
-            r##"{"colors":{"background":"#10203","surface-raised":"#405060","primary":"#ff0000","text":"#00ff00","text-muted":"#0000ff"}}"##,
+            &TOKENS.replace("#ff0000", "red"),
+            &TOKENS.replace("#102030", "#10203"),
         ] {
             assert!(LockPalette::from_tokens(text).is_err(), "{text}");
         }
@@ -1298,13 +1553,39 @@ mod tests {
     }
 
     #[test]
+    fn role_colours_come_whole_or_not_at_all() {
+        let file = std::env::temp_dir().join(format!("hearth-lock-roles-{}", std::process::id()));
+        let roles = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(role, name)| ((*role).to_owned(), (*name).to_owned()))
+                .collect()
+        };
+        std::fs::write(
+            &file,
+            r##"{"colours":{"a":"ff0000","b":"#00ff00","c":"nope"}}"##,
+        )
+        .expect("write");
+        let both = roles(&[("primary", "a"), ("text", "b")]);
+        let colors = role_colors(&file, "colours", &both).expect("colours");
+        assert_eq!(colors["primary"], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(colors["text"], [0.0, 1.0, 0.0, 1.0]);
+        assert!(role_colors(&file, "absent", &both).is_err());
+        for bad in ["c", "missing"] {
+            let mixed = roles(&[("primary", "a"), ("text", bad)]);
+            assert!(role_colors(&file, "colours", &mixed).is_err(), "{bad}");
+        }
+        std::fs::remove_file(&file).expect("remove");
+        assert!(role_colors(&file, "colours", &both).is_err());
+    }
+
+    #[test]
     fn the_scene_uses_the_palette() {
         let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
-        let nodes =
-            LockModel::new("s".into())
-                .with_palette(palette)
-                .scene(800.0, 600.0, &face(), None);
-        let expected = (16.0f32 / 255.0).powf(2.2) as f64;
+        let nodes = LockModel::new("s".into())
+            .with_palette(palette)
+            .backdrop(800.0, 600.0, None, None);
+        let expected = f64::from(linear([16.0 / 255.0, 0.0, 0.0, 1.0])[0]);
         assert_eq!(
             node(&nodes, "bg")
                 .and_then(|n| n["color"][0].as_f64())

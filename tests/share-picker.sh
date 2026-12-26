@@ -1,6 +1,6 @@
 #!/bin/sh
-# Cancel hearth-share-picker with Escape, then pick the first screen with Tab
-# and Return.
+# Cancel hearth-share-picker with Escape, pick the focused screen with Return, and
+# the window after it with Tab and Return.
 # Usage: tests/nested-hyprland.sh tests/share-picker.sh TARGET_DIR
 set -eu
 bin=$1
@@ -37,7 +37,10 @@ pick Escape
 [ ! -s "$out" ] || { echo "FAIL: cancel printed $(cat "$out")"; exit 1; }
 
 screen=$(hyprctl -j monitors | grep -o '"name": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+pick Return
+reply=$(cat "$out")
+[ "$reply" = "[SELECTION]r/screen:$screen" ] || { echo "FAIL: Return printed '$reply', not screen:$screen"; exit 1; }
 pick Tab Return
 reply=$(cat "$out")
-[ "$reply" = "[SELECTION]r/screen:$screen" ] || { echo "FAIL: Tab Return printed '$reply', not screen:$screen"; exit 1; }
+[ "$reply" = "[SELECTION]r/window:7" ] || { echo "FAIL: Tab Return printed '$reply', not window:7"; exit 1; }
 echo PASS

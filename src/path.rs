@@ -7,8 +7,15 @@ use lyon_tessellation::{
     VertexId,
 };
 pub use lyon_tessellation::{FillRule, LineCap, LineJoin};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
+pub(crate) mod mask;
+use mask::{Extent, Part};
+
+static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 const MAX_VERTICES: usize = 65536;
 const MAX_INDICES: usize = 393216;
 /// Logical coordinates reach 1e6 and are multiplied by the largest buffer scale (8).
@@ -35,18 +42,46 @@ pub struct Stroke {
     pub join: LineJoin,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Vertex {
-    pub position: [f32; 2],
-    pub color: [f32; 4],
+struct Pen {
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
 }
-#[derive(Debug, PartialEq)]
+/// Geometry without colour, so recolouring a path keeps its tessellation and masks.
+#[derive(Debug)]
 struct Mesh {
-    vertices: Vec<Vertex>,
+    id: u64,
+    commands: Vec<Command>,
+    fill: Option<FillRule>,
+    stroke: Option<Pen>,
+    /// The fill's vertices, then the stroke's from `stroke_start` on.
+    vertices: Vec<[f32; 2]>,
+    stroke_start: usize,
     indices: Vec<u32>,
     bounds: Bounds,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct PathData(Arc<Mesh>);
+#[derive(Clone, Debug)]
+pub struct PathData {
+    mesh: Arc<Mesh>,
+    fill: [f32; 4],
+    stroke: [f32; 4],
+}
+impl PartialEq for PathData {
+    fn eq(&self, other: &Self) -> bool {
+        // The remaining mesh fields follow from these.
+        let shape = |mesh: &Mesh| (mesh.fill, mesh.stroke);
+        self.fill == other.fill
+            && self.stroke == other.stroke
+            && (Arc::ptr_eq(&self.mesh, &other.mesh)
+                || (shape(&self.mesh) == shape(&other.mesh)
+                    && self.mesh.commands == other.mesh.commands))
+    }
+}
+fn valid_color(color: &[f32; 4]) -> bool {
+    color
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
 
 impl PathData {
     pub fn new(commands: &[Command], fill: Option<Fill>, stroke: Option<Stroke>) -> Result<Self> {
@@ -63,12 +98,7 @@ impl PathData {
             .map(|f| f.color)
             .chain(stroke.iter().map(|s| s.color))
         {
-            ensure!(
-                color
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
-                "Invalid path color"
-            );
+            ensure!(valid_color(&color), "Invalid path color");
         }
         if let Some(stroke) = stroke {
             ensure!(
@@ -133,11 +163,9 @@ impl PathData {
         let mut output = Output {
             vertices: Vec::new(),
             indices: Vec::new(),
-            color: [0.0; 4],
             overflow: false,
         };
         if let Some(fill) = fill {
-            output.color = fill.color;
             FillTessellator::new()
                 .tessellate_path(
                     &path,
@@ -148,8 +176,8 @@ impl PathData {
                 )
                 .map_err(|e| anyhow::anyhow!("Path fill failed: {e:?}"))?;
         }
+        let stroke_start = output.vertices.len();
         if let Some(stroke) = stroke {
-            output.color = stroke.color;
             let options = StrokeOptions::default()
                 .with_tolerance(0.25)
                 .with_line_width(stroke.width)
@@ -163,10 +191,10 @@ impl PathData {
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
         for vertex in &output.vertices {
-            validate_point(vertex.position)?;
+            validate_point(*vertex)?;
             for axis in 0..2 {
-                min[axis] = min[axis].min(vertex.position[axis]);
-                max[axis] = max[axis].max(vertex.position[axis]);
+                min[axis] = min[axis].min(vertex[axis]);
+                max[axis] = max[axis].max(vertex[axis]);
             }
         }
         let bounds = if output.vertices.is_empty() {
@@ -174,24 +202,76 @@ impl PathData {
         } else {
             Bounds::new(min[0], min[1], max[0] - min[0], max[1] - min[1])
         };
-        Ok(Self(Arc::new(Mesh {
-            vertices: output.vertices,
-            indices: output.indices,
-            bounds,
-        })))
+        Ok(Self {
+            mesh: Arc::new(Mesh {
+                id: NEXT_MESH.fetch_add(1, Ordering::Relaxed),
+                commands: commands.to_vec(),
+                fill: fill.map(|fill| fill.rule),
+                stroke: stroke.map(|stroke| Pen {
+                    width: stroke.width,
+                    cap: stroke.cap,
+                    join: stroke.join,
+                }),
+                vertices: output.vertices,
+                stroke_start,
+                indices: output.indices,
+                bounds,
+            }),
+            fill: fill.map_or([0.0; 4], |fill| fill.color),
+            stroke: stroke.map_or([0.0; 4], |stroke| stroke.color),
+        })
     }
     pub fn bounds(&self) -> Bounds {
-        self.0.bounds
+        self.mesh.bounds
+    }
+    /// The same geometry in other colours; a part the path does not have ignores its colour.
+    pub fn with_colors(&self, fill: [f32; 4], stroke: [f32; 4]) -> Result<Self> {
+        ensure!(
+            valid_color(&fill) && valid_color(&stroke),
+            "Invalid path color"
+        );
+        let kept = |has: bool, color| if has { color } else { [0.0; 4] };
+        Ok(Self {
+            fill: kept(self.mesh.fill.is_some(), fill),
+            stroke: kept(self.mesh.stroke.is_some(), stroke),
+            mesh: self.mesh.clone(),
+        })
+    }
+    /// Identifies the geometry: shared by recoloured copies, never reused.
+    pub(crate) fn id(&self) -> u64 {
+        self.mesh.id
+    }
+    /// The masks that paint this path, bottom first.
+    pub(crate) fn layers(&self) -> Vec<(Part, [f32; 4])> {
+        match (self.mesh.fill, self.mesh.stroke) {
+            (Some(_), Some(_)) if self.fill == self.stroke => vec![(Part::Both, self.fill)],
+            (fill, stroke) => fill
+                .map(|_| (Part::Fill, self.fill))
+                .into_iter()
+                .chain(stroke.map(|_| (Part::Stroke, self.stroke)))
+                .collect(),
+        }
+    }
+    pub(crate) fn mask(&self, part: Part, phase: [u8; 2], extent: Extent) -> Option<Vec<u8>> {
+        mask::rasterise(&self.mesh, part, phase, extent)
     }
     #[cfg(test)]
     pub(crate) fn same_mesh(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.mesh, &other.mesh)
     }
-    pub(crate) fn vertices(&self) -> &[Vertex] {
-        &self.0.vertices
+    pub(crate) fn vertices(&self) -> &[[f32; 2]] {
+        &self.mesh.vertices
+    }
+    /// The colour of the vertex at `index`.
+    pub(crate) fn vertex_color(&self, index: usize) -> [f32; 4] {
+        if index < self.mesh.stroke_start {
+            self.fill
+        } else {
+            self.stroke
+        }
     }
     pub(crate) fn indices(&self) -> &[u32] {
-        &self.0.indices
+        &self.mesh.indices
     }
 }
 fn validate_point(p: [f32; 2]) -> Result<()> {
@@ -202,9 +282,8 @@ fn validate_point(p: [f32; 2]) -> Result<()> {
     Ok(())
 }
 struct Output {
-    vertices: Vec<Vertex>,
+    vertices: Vec<[f32; 2]>,
     indices: Vec<u32>,
-    color: [f32; 4],
     overflow: bool,
 }
 impl Output {
@@ -213,10 +292,7 @@ impl Output {
             return Err(GeometryBuilderError::TooManyVertices);
         }
         let id = VertexId(self.vertices.len() as u32);
-        self.vertices.push(Vertex {
-            position: p,
-            color: self.color,
-        });
+        self.vertices.push(p);
         Ok(id)
     }
 }
@@ -299,7 +375,6 @@ mod tests {
         let mut output = Output {
             vertices: vec![],
             indices: vec![],
-            color: [1.0; 4],
             overflow: false,
         };
         for _ in 0..MAX_VERTICES {
