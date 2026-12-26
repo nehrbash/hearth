@@ -1,7 +1,8 @@
 """Drive the pointer at a point of the compositor's layout through zwlr_virtual_pointer_v1.
 
-Usage: vptr.py X Y [click|right|move|up|down]
-up and down turn the wheel one step.
+Usage: vptr.py X Y [click|right|move|up|down|sweep]
+up and down turn the wheel one step. sweep crosses the 400 pixels above Y at 1 kHz for
+two seconds, ends at Y and prints the monotonic time in ns of the last motion.
 """
 
 import json
@@ -10,6 +11,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 x, y = (int(value) for value in sys.argv[1:3])
 action = sys.argv[3] if len(sys.argv) > 3 else "click"
@@ -113,6 +115,14 @@ if action in ("up", "down"):
     send(6, 5, struct.pack("<I", 0))
     send(6, 7, struct.pack("<IIii", 1, 0, sign * 15 * 256, sign))
     send(6, 4)
+elif action == "sweep":
+    begin = time.monotonic()
+    for step in range(2000):
+        away = abs((step * 7) % 800 - 400) if step < 1999 else 0
+        send(6, 1, struct.pack("<IIIII", step, x - left, y - top - away, width, height))
+        send(6, 4)
+        time.sleep(max(0, begin + step / 1000 - time.monotonic()))
+    print(time.monotonic_ns())
 elif action != "move":
     for time_ms, state in ((1, 1), (2, 0)):
         send(6, 2, struct.pack("<III", time_ms, button, state))

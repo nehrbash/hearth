@@ -690,6 +690,8 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         animation,
         last_frame: None,
         frame_pending: false,
+        redraw_wanted: false,
+        motion: None,
         renderer,
         panel_renderer,
         panel: None,
@@ -920,6 +922,10 @@ struct App {
     animation: Option<Demo>,
     last_frame: Option<Instant>,
     frame_pending: bool,
+    /// Something changed since the frame in flight.
+    redraw_wanted: bool,
+    /// The newest pointer position, held until the frame in flight is shown.
+    motion: Option<(f64, f64)>,
     registry: RegistryState,
     outputs: OutputState,
     frames: u32,
@@ -1004,7 +1010,7 @@ impl App {
         self.apply_reserved();
         self.update_layer_input_region()?;
         if self.configured {
-            self.draw(qh);
+            self.redraw(qh);
         }
         Ok(())
     }
@@ -1188,7 +1194,7 @@ impl App {
             }
         }
         if (interactive.take_damage() || interactive.is_active()) && self.configured {
-            self.draw(qh);
+            self.redraw(qh);
         }
         Ok(())
     }
@@ -1246,7 +1252,7 @@ impl App {
                 self.update_layer_input_region()?;
                 if state.is_none() {
                     if damaged && self.configured {
-                        self.draw(qh);
+                        self.redraw(qh);
                     }
                     return Ok(());
                 }
@@ -1609,6 +1615,36 @@ impl App {
         Ok(())
     }
 
+    /// Draws now, or once the frame in flight is shown, so that a fast pointer or producer
+    /// never waits for the display once per event.
+    fn redraw(&mut self, qh: &QueueHandle<Self>) {
+        if self.frame_pending {
+            self.redraw_wanted = true;
+            // The reserved zone and input region must not wait for the frame.
+            self.layer.wl_surface().commit();
+        } else {
+            self.draw(qh);
+        }
+    }
+
+    fn flush_motion(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(position) = self.motion.take()
+            && let Err(error) =
+                self.interactive_pointer(crate::interactive::PointerKind::Move, position, qh)
+        {
+            eprintln!("interactive input failed: {error}");
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.limit.is_some()
+            || self.animation.as_ref().is_some_and(Demo::active)
+            || self
+                .interactive
+                .as_ref()
+                .is_some_and(crate::interactive::InteractiveScene::is_active)
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         if let Err(error) = self.draw_frame(qh) {
             self.error = Some(error);
@@ -1679,27 +1715,20 @@ impl App {
             );
         }
         self.frames += 1;
-        eprintln!(
-            "presented_frame={} interval_ms={:.3} animation_active={} x={:.3}",
-            self.frames,
-            delta * 1000.0,
-            self.animation.as_ref().is_some_and(Demo::active)
-                || self
-                    .interactive
-                    .as_ref()
-                    .is_some_and(crate::interactive::InteractiveScene::is_active),
-            self.animation.as_ref().map_or(0.0, Demo::position)
-        );
+        // A service's log would otherwise gain a line for every frame.
+        if self.channel_listener.is_none() {
+            eprintln!(
+                "presented_frame={} interval_ms={:.3} animation_active={} x={:.3}",
+                self.frames,
+                delta * 1000.0,
+                self.animating(),
+                self.animation.as_ref().map_or(0.0, Demo::position)
+            );
+        }
+        self.redraw_wanted = false;
         if self.limit.is_some_and(|limit| self.frames >= limit) {
             self.exit = true;
-        } else if (self.limit.is_some()
-            || self.animation.as_ref().is_some_and(Demo::active)
-            || self
-                .interactive
-                .as_ref()
-                .is_some_and(crate::interactive::InteractiveScene::is_active))
-            && !self.frame_pending
-        {
+        } else if !self.frame_pending {
             self.frame_pending = true;
             self.layer
                 .wl_surface()
@@ -1749,8 +1778,11 @@ impl CompositorHandler for App {
     ) {
     }
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.flush_motion(qh);
         self.frame_pending = false;
-        self.draw(qh);
+        if self.redraw_wanted || self.animating() {
+            self.draw(qh);
+        }
     }
     fn surface_enter(
         &mut self,
@@ -1994,6 +2026,11 @@ impl PointerHandler for App {
                 }
             }
             if self.interactive.is_some() {
+                if matches!(event.kind, PointerEventKind::Motion { .. }) && self.frame_pending {
+                    self.motion = Some(event.position);
+                    continue;
+                }
+                self.flush_motion(qh);
                 if let PointerEventKind::Axis {
                     horizontal,
                     vertical,
@@ -2350,6 +2387,8 @@ impl App {
         self.panel = None;
         self.configured = false;
         self.frame_pending = false;
+        self.redraw_wanted = false;
+        self.motion = None;
         drop(old_surface);
         drop(old_layer);
         Ok(())

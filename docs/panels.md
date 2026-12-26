@@ -49,8 +49,8 @@ name and a request.
 | `panel-viewport! MODEL WIDTH HEIGHT` | For every valid viewport message |
 | `panel-input-stale? MODEL MESSAGE` | For an input of the current epoch whose positive `seq` is not ahead of the latest scene but that scene is not the one both sent and applied |
 
-A stale input is dropped unless `panel-input-stale?` returns true, in which case
-it is handled like a current one. A panel that accepts typing uses it to keep
+A stale input other than a hover change or a wheel step is dropped unless
+`panel-input-stale?` returns true, in which case it is handled like a current one. A panel that accepts typing uses it to keep
 keys pressed while a scene is in flight.
 
 `tests/nested-hyprland.sh tests/popout-panel.sh target/release` opens the

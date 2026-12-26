@@ -887,27 +887,6 @@ fn run(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let advisory = event["type"] == "input"
-                && matches!(
-                    event["event"].as_str(),
-                    Some("hover_enter" | "hover_leave" | "blur")
-                );
-            if advisory
-                && store.get(&channel).is_some_and(|stored| {
-                    stored.owner.is_some()
-                        && event.get("epoch").and_then(Value::as_u64) == Some(stored.snapshot.epoch)
-                        && event
-                            .get("seq")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|seq| seq < stored.snapshot.seq)
-                        && event
-                            .get("_connection")
-                            .and_then(Value::as_u64)
-                            .is_none_or(|connection| Some(connection) == stored.owner)
-                })
-            {
-                continue;
-            }
             let target = store.get(&channel).filter(|stored| {
                 let same_epoch =
                     event.get("epoch").and_then(Value::as_u64) == Some(stored.snapshot.epoch);
@@ -919,9 +898,21 @@ fn run(
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
                 } else if event["type"] == "input"
-                    && matches!(event["event"].as_str(), Some("text" | "keypress" | "focus"))
+                    && matches!(
+                        event["event"].as_str(),
+                        Some(
+                            "text"
+                                | "keypress"
+                                | "focus"
+                                | "blur"
+                                | "hover_enter"
+                                | "hover_leave"
+                                | "scroll"
+                        )
+                    )
                 {
-                    // The keyboard outruns the redraw it causes; the key is still checked below.
+                    // Each is reported once and outruns the redraw it causes; the key is still
+                    // checked below.
                     same_epoch
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event
@@ -959,7 +950,10 @@ fn run(
                         .iter()
                         .any(|node| node.get("key") == event.get("key"))
                 {
-                    error(mailbox, &notify, "Input key no longer exists".into());
+                    // The pointer and the focus often leave a node because it went away.
+                    if !matches!(event["event"].as_str(), Some("hover_leave" | "blur")) {
+                        error(mailbox, &notify, "Input key no longer exists".into());
+                    }
                     continue;
                 }
                 if event["type"] == "presented" && event.get("_connection").is_none() {

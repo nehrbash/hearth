@@ -213,7 +213,8 @@ released over an input node (capability `context`). Coordinates are surface
 coordinates; `within` gives them as fractions of the node's width and height,
 outside 0 to 1 once a drag leaves it (capability `within`). Input must match the
 channel's current epoch and sequence, with two
-exceptions. Keys and focus changes may lag. With `late_gestures: true` in the
+exceptions. Keys, focus changes, hover changes and wheel steps may lag as long as
+their node exists. With `late_gestures: true` in the
 channel data so may a pointer gesture whose target shows the same text, or
 without text the same image, as when it was made; it is delivered with the
 current sequence. Leave it out where a click approves something shown elsewhere

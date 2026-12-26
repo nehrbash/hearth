@@ -296,7 +296,7 @@ fn click(listener: &ChannelListener, state: &ChannelSnapshot) -> bool {
 }
 
 #[test]
-fn typing_against_an_older_scene_is_delivered() -> Result<()> {
+fn typing_and_hover_against_an_older_scene_are_delivered() -> Result<()> {
     let directory = Directory::new()?;
     let path = directory.0.join("socket");
     let listener = ChannelListener::bind(&path)?;
@@ -308,6 +308,10 @@ fn typing_against_an_older_scene_is_delivered() -> Result<()> {
     latest(&listener, |state| state.channels["desktop"].seq == 2)?;
     assert!(listener.send_input_event(&old, "button", "text", (0.0, 0.0), &json!({"text":"x"})));
     assert_eq!(client.read()?["text"], "x");
+    for event in ["hover_enter", "hover_leave", "scroll"] {
+        assert!(listener.send_input_event(&old, "button", event, (0.0, 0.0), &json!({})));
+        assert_eq!(client.read()?["event"], event);
+    }
     Ok(())
 }
 

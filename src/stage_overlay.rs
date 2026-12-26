@@ -1133,6 +1133,10 @@ struct Stage {
     forgotten: BTreeSet<(String, u64)>,
     frames: u64,
     frame_pending: bool,
+    /// Something changed since the frame in flight.
+    redraw_wanted: bool,
+    /// The newest pointer position, held until the frame in flight is shown.
+    motion: Option<(f64, f64)>,
     /// The next slow frame while only idle animation runs.
     idle_deadline: Option<Instant>,
     graph_cursor: Option<crate::graph::Cursor>,
@@ -1572,6 +1576,8 @@ impl Stage {
         self.visible = None;
         self.invalidate_focus_epoch();
         self.frame_pending = false;
+        self.redraw_wanted = false;
+        self.motion = None;
         self.idle_deadline = None;
         self.pointer_inside = false;
         self.send_viewport();
@@ -1721,7 +1727,7 @@ impl Stage {
         }
         self.apply_input_region();
         self.apply_reservation();
-        self.draw();
+        self.redraw();
         Ok(())
     }
 
@@ -1828,6 +1834,22 @@ impl Stage {
         }
     }
 
+    /// Draws now, or once the frame in flight is shown. Drawing on every event instead would
+    /// wait for the display each time and leave the pointer ever further behind.
+    fn redraw(&mut self) {
+        if !self.frame_pending {
+            self.draw();
+            return;
+        }
+        self.redraw_wanted = true;
+        // A later report would name a scene the producer has replaced.
+        self.flush_graph_events();
+        // The input region and keyboard mode must not wait for the frame.
+        if let Some(visible) = self.visible.as_ref().filter(|v| v.configured) {
+            visible.role.wl_surface().commit();
+        }
+    }
+
     /// False when no frame reached the surface.
     fn draw(&mut self) -> bool {
         self.flush_graph_events();
@@ -1884,7 +1906,8 @@ impl Stage {
             .min()
             .filter(|_| !animating)
             .map(|interval| started + interval);
-        if animating && !self.frame_pending {
+        self.redraw_wanted = false;
+        if !self.frame_pending {
             self.frame_pending = true;
             visible
                 .role
@@ -2234,6 +2257,12 @@ impl Stage {
         self.deliver_pointer(kind, position);
     }
 
+    fn flush_motion(&mut self) {
+        if let Some(position) = self.motion.take() {
+            self.pointer_event(PointerKind::Move, position);
+        }
+    }
+
     /// Hands a pointer event to the current view.
     fn deliver_pointer(&mut self, kind: PointerKind, position: (f64, f64)) {
         if !self.views[self.at]
@@ -2287,10 +2316,8 @@ impl Stage {
             }
         }
         self.relay(events, position);
-        if self.views[self.at].interactive.take_damage()
-            || self.views[self.at].interactive.is_active()
-        {
-            self.draw();
+        if self.views[self.at].interactive.take_damage() || self.views[self.at].animating() {
+            self.redraw();
         }
     }
 
@@ -2316,7 +2343,7 @@ impl Stage {
                     .iter_mut()
                     .any(|view| view.interactive.take_damage())
                 {
-                    self.draw();
+                    self.redraw();
                 }
                 return;
             }
@@ -2366,7 +2393,11 @@ impl CompositorHandler for Stage {
     ) {
     }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.flush_motion();
         self.frame_pending = false;
+        if !self.redraw_wanted && !self.views.iter().any(View::animating) {
+            return;
+        }
         if let Err(error) = self.advance() {
             self.record_error(format!("frame clock failed: {error}"));
         }
@@ -2588,6 +2619,11 @@ impl PointerHandler for Stage {
             {
                 continue;
             }
+            if matches!(event.kind, PointerEventKind::Motion { .. }) && self.frame_pending {
+                self.motion = Some(event.position);
+                continue;
+            }
+            self.flush_motion();
             if let PointerEventKind::Axis {
                 horizontal,
                 vertical,
@@ -3041,6 +3077,8 @@ pub fn run(options: StageOptions) -> Result<bool> {
         forgotten: BTreeSet::new(),
         frames: 0,
         frame_pending: false,
+        redraw_wanted: false,
+        motion: None,
         idle_deadline: None,
         graph_cursor: None,
         last_frame: None,

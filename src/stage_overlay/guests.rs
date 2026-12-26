@@ -350,7 +350,7 @@ impl Stage {
         }
         if changed {
             self.apply_input_region();
-            self.draw();
+            self.redraw();
         }
         Ok(())
     }

@@ -433,6 +433,8 @@
       specs)
     workers))
 
+;; Reported once and naming only a key, so one from an older scene still counts.
+(define lasting-events '("hover_enter" "hover_leave" "scroll"))
 (define gestures '("press" "release" "activate" "cancel" "drag" "context"))
 (define host-wait-ms 5000)
 (define release-wait-ms 400)
@@ -580,8 +582,9 @@
                                                 (ui-target-unchanged? connection
                                                                       (field message "key")))))
                                   (and (exact-integer? seq) (positive? seq) (<= seq (ui-seq connection))
-                                       (safe-callback
-                                         (lambda () ((hook 'panel-input-stale? noop) model message)))))))
+                                       (or (member (field message "event") lasting-events)
+                                           (safe-callback
+                                             (lambda () ((hook 'panel-input-stale? noop) model message))))))))
                        (when (safe-callback
                               (lambda ()
                                 (cond

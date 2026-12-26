@@ -2698,6 +2698,8 @@ impl InteractiveScene {
         if let Some(events) = self.graph_pointer(kind, [x, y], hit.as_deref()) {
             return events;
         }
+        let held = self.pressed.clone();
+        let over = self.hover.clone();
         let mut events = Vec::new();
         let mut focus_target: Option<Option<String>> = None;
         let mut emit = |key: String, event: &str| {
@@ -2749,8 +2751,10 @@ impl InteractiveScene {
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
         }
-        let result = self.retarget_states();
-        debug_assert!(result.is_ok());
+        if self.hover != over || self.pressed != held {
+            let result = self.retarget_states();
+            debug_assert!(result.is_ok());
+        }
         events
     }
 
