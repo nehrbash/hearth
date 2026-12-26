@@ -1184,13 +1184,11 @@ impl App {
         }
         if let (Some(listener), Some(state)) = (&self.channel_listener, &self.channel_state) {
             for input in inputs {
-                if !listener.send_input_event(
-                    state,
-                    &input.key,
-                    &input.event,
-                    position,
-                    &serde_json::json!({}),
-                ) {
+                let extra = interactive.within(&input.key, position).map_or_else(
+                    || serde_json::json!({}),
+                    |within| serde_json::json!({ "within": within }),
+                );
+                if !listener.send_input_event(state, &input.key, &input.event, position, &extra) {
                     eprintln!("input delivery unavailable for {}", input.key);
                 }
             }

@@ -546,7 +546,7 @@ fn selector_cancel_and_malformed_geometry_never_run_grim_or_clipboard() {
 fn saving_never_replaces_an_existing_file_and_stale_ids_are_rejected() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls, b"", b"", false);
+    let mut agent = agent(&directory, calls.clone(), b"", b"", false);
     let captured = agent
         .execute("capture_full", None, -1)
         .expect("capture")
@@ -568,6 +568,16 @@ fn saving_never_replaces_an_existing_file_and_stale_ids_are_rejected() {
         .expect("save")
         .expect("result");
     assert_eq!(saved.status, "saved");
+    let (program, args) = calls
+        .lock()
+        .expect("calls")
+        .args
+        .last()
+        .cloned()
+        .expect("call");
+    assert_eq!(program, "notify-send");
+    assert_eq!(args[4], "Saved");
+    assert!(args[5].starts_with("Kept in "));
     let saved_item = saved.item.expect("saved item");
     assert!(saved_item.saved);
     assert!(saved_item.name.ends_with("-1.png"));

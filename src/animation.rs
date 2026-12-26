@@ -128,6 +128,9 @@ pub enum Easing {
     EaseIn,
     EaseOut,
     EaseInOut,
+    InCubic,
+    OutCubic,
+    InOutCubic,
 }
 
 impl Easing {
@@ -138,6 +141,10 @@ impl Easing {
             Self::EaseIn => time * time,
             Self::EaseOut => time * (2.0 - time),
             Self::EaseInOut => time * time * (3.0 - 2.0 * time),
+            Self::InCubic => time.powi(3),
+            Self::OutCubic => 1.0 - (1.0 - time).powi(3),
+            Self::InOutCubic if time < 0.5 => 4.0 * time.powi(3),
+            Self::InOutCubic => 1.0 - (2.0 - 2.0 * time).powi(3) / 2.0,
         }
     }
 }

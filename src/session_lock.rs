@@ -13,6 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod entry;
 pub mod stage;
 
 const ENTRY_LIMIT: usize = 4096;
@@ -32,8 +33,8 @@ const FAILURE_MESSAGE: Duration = Duration::from_secs(4);
 const FLASH_STEP: Duration = Duration::from_millis(200);
 const FLASH_STEPS: u8 = 4;
 const AVATAR_SIDE: f32 = 63.0;
-const DOT: f32 = 14.0;
-const DOT_GAP: f32 = 4.0;
+/// Characters of a keyboard layout's name that are shown.
+const LAYOUT_NAME: usize = 40;
 
 /// The clock and date as drawn, with the clock's font.
 #[derive(Clone, Debug, Default)]
@@ -334,6 +335,48 @@ struct Fingerprint {
     retry_at: Instant,
 }
 
+/// The layout names of an XKB keymap in its text form, by group.
+pub fn layout_names(keymap: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in keymap.lines() {
+        // `name[1]="English (US)";`, older libxkbcommon writes `name[group1]`.
+        let Some((group, rest)) = line
+            .trim_start()
+            .strip_prefix("name[")
+            .and_then(|rest| rest.split_once(']'))
+        else {
+            continue;
+        };
+        let group: String = group.chars().filter(char::is_ascii_digit).collect();
+        let (Ok(group @ 1..=32), Some(name)) = (group.parse::<usize>(), rest.split('"').nth(1))
+        else {
+            continue;
+        };
+        if names.len() < group {
+            names.resize(group, String::new());
+        }
+        names[group - 1] = name.chars().take(LAYOUT_NAME).collect();
+    }
+    names
+}
+
+/// The notice about the keyboard's state. `layout` names the active layout when it is not
+/// the first one.
+pub fn keyboard_notice(caps: bool, num: bool, layout: Option<&str>) -> String {
+    let locks = match (caps, num) {
+        (true, true) => "Caps lock and Num lock are ON.",
+        (true, false) => "Caps lock is ON.",
+        (false, true) => "Num lock is ON.",
+        (false, false) => "",
+    };
+    match layout {
+        None => locks.into(),
+        Some(layout) if locks.is_empty() => format!("Keyboard layout: {layout}"),
+        Some(layout) if caps && num => format!("{locks} Keyboard layout: {layout}"),
+        Some(layout) => format!("{locks} Kb layout: {layout}"),
+    }
+}
+
 /// The colours the lock draws with, as sRGB `[r, g, b, a]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LockPalette {
@@ -527,6 +570,8 @@ pub struct LockModel {
     account_lock: String,
     caps_lock: bool,
     num_lock: bool,
+    layout: Option<String>,
+    typed: entry::Motion,
     /// When the notice on show began blinking.
     flash: Option<Instant>,
     flash_step: u8,
@@ -540,6 +585,8 @@ impl LockModel {
     pub fn new(session: String) -> Self {
         Self {
             palette: LockPalette::default(),
+            typed: entry::Motion::new(&session),
+            layout: None,
             session,
             entry: empty_entry(),
             pending: None,
@@ -590,6 +637,36 @@ impl LockModel {
     pub fn set_locks(&mut self, caps: bool, num: bool) {
         self.caps_lock = caps;
         self.num_lock = num;
+    }
+
+    /// The name of the active keyboard layout when it is not the first one.
+    pub fn set_layout(&mut self, layout: Option<String>) {
+        self.layout = layout;
+    }
+
+    /// Whether PAM is checking and waits for nothing from the user.
+    fn checking(&self) -> bool {
+        self.phase == Phase::Authenticating && self.prompt.is_none()
+    }
+
+    /// Moves the password field's animations to `now`, reporting whether
+    /// [`Self::entry_nodes`] changed. Without `motion` nothing moves by itself.
+    pub fn animate(&mut self, now: Instant, motion: bool) -> bool {
+        let count = self.entered();
+        let checking = self.checking();
+        self.typed.advance(count, checking, motion, now)
+    }
+
+    /// The shapes standing for the typed characters, and the spinner. They change with
+    /// [`Self::animate`] and are drawn over [`Self::scene`].
+    pub fn entry_nodes(&self, width: f32, height: f32, now: Instant, motion: bool) -> Vec<Value> {
+        self.typed.nodes(
+            core_layout(width, height).field,
+            linear(self.palette.ink),
+            linear(self.palette.primary),
+            motion,
+            now,
+        )
     }
 
     pub fn key(&mut self, key: Key) -> Option<Input> {
@@ -943,12 +1020,7 @@ impl LockModel {
         if self.fingerprint() == Finger::Exhausted {
             return "Maximum fingerprint attempts reached; use password".into();
         }
-        match (self.caps_lock, self.num_lock) {
-            (true, true) => "Caps lock and Num lock are ON".into(),
-            (true, false) => "Caps lock is ON".into(),
-            (false, true) => "Num lock is ON".into(),
-            (false, false) => String::new(),
-        }
+        keyboard_notice(self.caps_lock, self.num_lock, self.layout.as_deref())
     }
 
     fn take_entry(&mut self) -> Zeroizing<String> {
@@ -1024,7 +1096,7 @@ impl LockModel {
         let muted = linear(self.palette.muted);
         let core = core_layout(width, height);
         let [fx, fy, fw, fh] = core.field;
-        let checking = self.phase == Phase::Authenticating && self.prompt.is_none();
+        let checking = self.checking();
         let mut nodes = Vec::new();
         let top = core.frame[1];
         let size = (core.frame[3] * 0.13).clamp(32.0, 96.0);
@@ -1062,7 +1134,13 @@ impl LockModel {
         let mut frame = rounded("field", None, 20, core.field, 10.0, field);
         frame["border"] = json!([1, primary]);
         nodes.push(frame);
-        if let Some((font, glyph)) = face.icon_font.as_ref().zip(face.lock_icon.as_ref()) {
+        // The spinner takes the icon's place.
+        if let Some((font, glyph)) = face
+            .icon_font
+            .as_ref()
+            .zip(face.lock_icon.as_ref())
+            .filter(|_| !checking)
+        {
             let mut icon = centered(
                 "field-icon",
                 None,
@@ -1070,17 +1148,14 @@ impl LockModel {
                 [fx + 8.0, fy + (fh - 24.0) / 2.0, 32.0, 24.0],
                 glyph,
                 18.0,
-                if checking { primary } else { muted },
+                muted,
             );
             icon[1]["font_family"] = json!(font);
             nodes.extend(icon);
         }
-        // What does not fit stays out, so a long password shows as a full field.
-        let fits = ((fw - 96.0 + DOT_GAP) / (DOT + DOT_GAP)).max(1.0) as usize;
-        let dots = self.entered().min(fits);
-        if checking || dots == 0 {
+        if checking || self.entry.is_empty() {
             let shown = if checking {
-                "Checking…"
+                "Loading…"
             } else if self.reader_ready() {
                 "Type your password or touch the sensor"
             } else {
@@ -1095,19 +1170,6 @@ impl LockModel {
                 14.0,
                 if checking { primary } else { muted },
             ));
-        } else {
-            let row = dots as f32 * (DOT + DOT_GAP) - DOT_GAP;
-            for index in 0..dots {
-                let x = fx + (fw - row) / 2.0 + index as f32 * (DOT + DOT_GAP);
-                nodes.push(rounded(
-                    &format!("dot-{index}"),
-                    None,
-                    21,
-                    [x, fy + (fh - DOT) / 2.0, DOT, DOT],
-                    DOT / 2.0,
-                    ink,
-                ));
-            }
         }
         let (face_color, arrow) = if self.entered() > 0 {
             (primary, linear(self.palette.on_primary))
@@ -1405,20 +1467,76 @@ mod tests {
     fn the_scene_never_contains_the_secret() {
         let mut model = LockModel::new("s".into());
         typed(&mut model, "s3cret");
-        let nodes = model.scene(1920.0, 1080.0, &face());
-        let text = serde_json::to_string(&nodes).unwrap_or_default();
-        assert!(!text.contains("s3cret"));
+        let now = Instant::now();
+        model.animate(now, true);
+        let settled = now + Duration::from_secs(2);
+        for at in [now + Duration::from_millis(100), settled] {
+            let mut nodes = model.scene(1920.0, 1080.0, &face());
+            nodes.extend(model.entry_nodes(1920.0, 1080.0, at, true));
+            let text = serde_json::to_string(&nodes).unwrap_or_default();
+            assert!(!text.contains("s3cret"));
+        }
+        let nodes = model.entry_nodes(1920.0, 1080.0, settled, true);
         assert!(node(&nodes, "dot-5").is_some() && node(&nodes, "dot-6").is_none());
         typed(&mut model, &"x".repeat(500));
+        model.animate(now, false);
         let [x, _, w, _] = core_layout(1920.0, 1080.0).field;
-        for dot in model
-            .scene(1920.0, 1080.0, &face())
-            .iter()
-            .filter(|n| n["key"].as_str().is_some_and(|k| k.starts_with("dot-")))
-        {
+        let nodes = model.entry_nodes(1920.0, 1080.0, now, false);
+        assert!(node(&nodes, "dot-505").is_some(), "the newest are shown");
+        for dot in &nodes {
             let at = dot["bounds"][0].as_f64().unwrap_or_default() as f32;
-            assert!(at > x + 40.0 && at + DOT < x + w - 40.0);
+            assert!(at > x + 40.0 && at + entry::DOT < x + w - 40.0);
         }
+    }
+
+    #[test]
+    fn the_spinner_runs_only_while_pam_checks() {
+        let now = Instant::now();
+        let spinning = |model: &LockModel| {
+            node(&model.entry_nodes(1920.0, 1080.0, now, true), "spinner").is_some()
+        };
+        let mut model = LockModel::new("s".into());
+        typed(&mut model, "pw");
+        model.animate(now, true);
+        assert!(!spinning(&model));
+        model.key(Key::Submit);
+        assert!(model.animate(now, true) && spinning(&model));
+        started(&mut model);
+        model.event(&json!({"type":"result","session":"s","attempt":"a1","status":"denied"}));
+        assert!(model.animate(now, true) && !spinning(&model));
+    }
+
+    #[test]
+    fn the_keyboard_notice_names_locks_and_a_second_layout() {
+        assert_eq!(keyboard_notice(false, false, None), "");
+        assert_eq!(keyboard_notice(true, false, None), "Caps lock is ON.");
+        assert_eq!(
+            keyboard_notice(true, true, None),
+            "Caps lock and Num lock are ON."
+        );
+        assert_eq!(
+            keyboard_notice(false, false, Some("German")),
+            "Keyboard layout: German"
+        );
+        assert_eq!(
+            keyboard_notice(false, true, Some("German")),
+            "Num lock is ON. Kb layout: German"
+        );
+        assert_eq!(
+            keyboard_notice(true, true, Some("German")),
+            "Caps lock and Num lock are ON. Keyboard layout: German"
+        );
+        let mut model = LockModel::new("s".into());
+        model.set_layout(Some("German".into()));
+        assert_eq!(model.status(), "Keyboard layout: German");
+    }
+
+    #[test]
+    fn layout_names_come_from_the_keymap_by_group() {
+        let keymap = "xkb_types {\n level_name[1]= \"Base\";\n};\nxkb_symbols {\n \
+            name[1]=\"English (US)\";\n\tname[group2]=\"German\";\n key <AE01> { };\n};";
+        assert_eq!(layout_names(keymap), ["English (US)", "German"]);
+        assert!(layout_names("name[99999]=\"x\";\nname[0]=\"y\";").is_empty());
     }
 
     fn face() -> Face {

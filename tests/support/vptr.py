@@ -1,16 +1,18 @@
 """Drive the pointer at a point of the compositor's layout through zwlr_virtual_pointer_v1.
 
-Usage: vptr.py X Y WIDTH HEIGHT [click|right|move|up|down]
-WIDTH and HEIGHT are the layout extent; up and down turn the wheel one step.
+Usage: vptr.py X Y [click|right|move|up|down]
+up and down turn the wheel one step.
 """
 
+import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 
-x, y, width, height = (int(value) for value in sys.argv[1:5])
-action = sys.argv[5] if len(sys.argv) > 5 else "click"
+x, y = (int(value) for value in sys.argv[1:3])
+action = sys.argv[3] if len(sys.argv) > 3 else "click"
 button = 0x111 if action == "right" else 0x110
 path = os.environ["WAYLAND_DISPLAY"]
 if not path.startswith("/"):
@@ -86,8 +88,24 @@ def bind(interface, new_id):
 
 bind("wl_seat", 4)
 bind("zwlr_virtual_pointer_manager_v1", 5)
+
+
+def extent():
+    """The layout's origin and size: absolute motion is a fraction of it, and
+    the nested output changes size whenever its host window does."""
+    boxes = []
+    for monitor in json.loads(subprocess.check_output(["hyprctl", "-j", "monitors"])):
+        size = [round(monitor[side] / monitor["scale"]) for side in ("width", "height")]
+        if monitor["transform"] % 2:
+            size.reverse()
+        boxes.append((monitor["x"], monitor["y"], monitor["x"] + size[0], monitor["y"] + size[1]))
+    left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    return left, top, max(b[2] for b in boxes) - left, max(b[3] for b in boxes) - top
+
+
 send(5, 0, struct.pack("<II", 4, 6))
-send(6, 1, struct.pack("<IIIII", 0, x, y, width, height))
+left, top, width, height = extent()
+send(6, 1, struct.pack("<IIIII", 0, x - left, y - top, width, height))
 send(6, 4)
 roundtrip(7)
 if action in ("up", "down"):

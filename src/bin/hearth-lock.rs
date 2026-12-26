@@ -11,8 +11,9 @@ use hearth::{
     pam::{self, Policy, Supervisor},
     render::Renderer,
     resources::{AssetRef, AssetRoots, Waker},
+    scene::Scene,
     session_lock::{
-        Backdrop, Face, Key, LockModel, LockPalette, Phase, linear,
+        Backdrop, Face, Key, LockModel, LockPalette, Phase, layout_names, linear,
         stage::{Frame, Layers, Stage},
     },
     wallpaper,
@@ -30,7 +31,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers},
         pointer::{
             CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
         },
@@ -77,6 +78,10 @@ struct View {
     config: wgpu::SurfaceConfiguration,
     scene: InteractiveScene,
     backdrop: InteractiveScene,
+    /// The password field's moving shapes, apart so a frame of them rebuilds nothing else.
+    live: InteractiveScene,
+    /// `live` no longer matches the model.
+    behind: bool,
     seal: Option<InteractiveScene>,
     logical: (u32, u32),
     scale: u32,
@@ -116,6 +121,11 @@ struct Locker {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer>,
     modifiers: Modifiers,
+    /// The keymap's layout names and the active one.
+    layouts: Vec<String>,
+    layout: usize,
+    /// Whether the surfaces can be made to show what lies beneath them.
+    see_through: bool,
     lock: Option<SessionLock>,
     views: Vec<View>,
     model: LockModel,
@@ -168,6 +178,7 @@ impl Locker {
             scene
         };
         let (content, backdrop, seal) = (scene(), scene(), scene());
+        let live = scene();
         self.views.push(View {
             gpu_surface,
             lock_surface,
@@ -175,6 +186,8 @@ impl Locker {
             config: self.template.clone(),
             scene: content,
             backdrop,
+            live,
+            behind: true,
             seal: self.motion.then_some(seal),
             logical: (0, 0),
             scale,
@@ -202,6 +215,16 @@ impl Locker {
         {
             self.restart_password();
         }
+        self.dirty = true;
+    }
+
+    fn tell_layout(&mut self) {
+        // The first layout is the usual one and needs no notice.
+        let name = (self.layout > 0)
+            .then(|| self.layouts.get(self.layout).filter(|n| !n.is_empty()))
+            .flatten()
+            .cloned();
+        self.model.set_layout(name);
         self.dirty = true;
     }
 
@@ -384,10 +407,12 @@ impl Locker {
     /// ending the process would take the password field with it.
     fn draw(&mut self, qh: &QueueHandle<Self>, frame: &Frame, apply: bool) {
         self.dirty = false;
+        let now = Instant::now();
         let mut failed = false;
         for view in self.views.iter_mut().filter(|v| v.configured) {
+            let (w, h) = (view.logical.0 as f32, view.logical.1 as f32);
+            let moving = apply || (view.behind && !view.awaiting);
             if apply {
-                let (w, h) = (view.logical.0 as f32, view.logical.1 as f32);
                 if view.stale {
                     view.stale = false;
                     lay_backdrop(
@@ -411,6 +436,13 @@ impl Locker {
                 .unwrap_or_default();
                 if let Err(error) = lock_widgets::apply(&mut view.scene, core, widgets) {
                     eprintln!("hearth-lock: scene: {error:#}");
+                }
+            }
+            if moving {
+                view.behind = false;
+                let nodes = self.model.entry_nodes(w, h, now, self.motion);
+                if let Err(error) = view.live.apply(&nodes) {
+                    eprintln!("hearth-lock: password field: {error:#}");
                 }
             } else if view.awaiting || (!view.moved && view.shown == Some(*frame)) {
                 continue;
@@ -478,7 +510,7 @@ impl Locker {
         };
         let frame = self.pose(now);
         for view in self.views.iter().filter(|v| v.configured && !v.awaiting) {
-            if view.moved || view.shown != Some(frame) || view.scene.is_active() {
+            if view.moved || view.behind || view.shown != Some(frame) || view.scene.is_active() {
                 return DISPLAY_WAIT;
             }
             if view.backdrop.is_active() {
@@ -491,8 +523,26 @@ impl Locker {
         wait
     }
 
+    /// Lets the surfaces turn transparent for the leaving. They stay opaque until
+    /// authentication, so nothing beneath can show while the session is locked.
+    fn uncover(&mut self) {
+        if !self.see_through || self.model.phase != Phase::Unlocked {
+            return;
+        }
+        let configured = catch_unwind(AssertUnwindSafe(|| {
+            for view in self.views.iter_mut().filter(|v| v.configured) {
+                view.config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+                view.gpu_surface.configure(&self.gpu.device, &view.config);
+            }
+        }));
+        if configured.is_ok() {
+            self.stage.reveal();
+        }
+    }
+
     /// Plays the leaving animation for as long as it lasts or until something fails.
     fn farewell(&mut self, events: &mut EventQueue<Self>, qh: &QueueHandle<Self>) {
+        self.uncover();
         let began = Instant::now();
         let from = self.pose(began);
         while let Some(frame) = from.leaving(began.elapsed()) {
@@ -662,7 +712,7 @@ fn present_unguarded(
             .filter(|_| !pose.at_rest())
             .map(InteractiveScene::scene)
             .transpose()?,
-        content: view.scene.scene()?,
+        content: Scene::stack(vec![view.scene.scene()?, view.live.scene()?])?,
     };
     let frame = match view.gpu_surface.get_current_texture() {
         Ok(frame) => frame,
@@ -1013,6 +1063,16 @@ impl KeyboardHandler for Locker {
         _: KeyEvent,
     ) {
     }
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        keymap: Keymap<'_>,
+    ) {
+        self.layouts = layout_names(&keymap.as_string());
+        self.tell_layout();
+    }
     fn update_modifiers(
         &mut self,
         _: &Connection,
@@ -1021,11 +1081,13 @@ impl KeyboardHandler for Locker {
         _: u32,
         modifiers: Modifiers,
         _: RawModifiers,
-        _: u32,
+        layout: u32,
     ) {
         self.modifiers = modifiers;
         self.model
             .set_locks(modifiers.caps_lock, modifiers.num_lock);
+        self.layout = layout as usize;
+        self.tell_layout();
         self.dirty = true;
     }
 }
@@ -1233,9 +1295,15 @@ fn run() -> Result<()> {
         })?
     };
     let gpu = pollster::block_on(Gpu::request(&instance, Some(&probe_surface)))?;
-    let template = probe_surface
+    let mut template = probe_surface
         .get_default_config(&gpu.adapter, 1, 1)
         .context("No supported surface configuration")?;
+    let modes = probe_surface.get_capabilities(&gpu.adapter).alpha_modes;
+    let see_through = modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+    // The compositor may draw the desktop beneath a lock surface, so it must be opaque.
+    if modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        template.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+    }
     drop(probe_surface);
     probe.destroy();
     let renderer = Renderer::new(&gpu, template.format);
@@ -1258,6 +1326,9 @@ fn run() -> Result<()> {
         keyboard: None,
         pointer: None,
         modifiers: Modifiers::default(),
+        layouts: Vec::new(),
+        layout: 0,
+        see_through,
         lock: None,
         views: Vec::new(),
         model,
@@ -1370,6 +1441,11 @@ fn run() -> Result<()> {
         locker.load_frame();
         locker.load_shader();
         locker.dirty |= locker.model.expire(now);
+        if locker.model.animate(now, locker.motion) {
+            for view in &mut locker.views {
+                view.behind = true;
+            }
+        }
         let delta = Seconds::new(now.duration_since(last).as_secs_f64().min(0.1))?;
         last = now;
         locker.advance(now, delta)?;

@@ -8,7 +8,9 @@ Every attempt runs in a separate child process. The supervisor enforces bounded
 input, prompt identity, cancellation and deadlines independently of PAM modules.
 Success requires both authentication and account authorization. Missing policy,
 expired or denied accounts, child crashes, EOF and timeouts fail closed. There
-is no automatic retry and no fallback to another policy.
+is no automatic retry and no fallback to another policy. After both succeed the
+worker calls `pam_setcred(PAM_REINITIALIZE_CRED)`, which `pam_gnupg` needs to
+preset its passphrase, and ignores its result.
 
 The dedicated Scheme UI handles prompts and sends responses through the private
 worker pipe. All entered responses are masked, including echo-on prompts, and

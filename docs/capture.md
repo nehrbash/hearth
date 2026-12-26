@@ -37,6 +37,8 @@ named to the renderer as `hearth-frames:FILE`.  The renderer must list that
 directory among its asset roots.
 A frame is cut into tiles of at most 1920 px a side, and thumbnails and views
 are removed with their screenshot.
+`save` moves a cached screenshot into the saved directory, under a numbered name
+if its own is taken, and reports the outcome with `notify-send`.
 
 With `HEARTH_PANEL_CONTROL` set, the panel is suspended around actions that
 would otherwise capture it.

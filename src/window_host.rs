@@ -1,8 +1,14 @@
 use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    fs, io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -16,23 +22,72 @@ static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Process {
     child: Child,
+    exit: OwnedFd,
     shutdown_grace: Duration,
 }
 
 impl Process {
+    /// Spawn from a thread that outlives the child: the kernel ends the child with it.
     pub(crate) fn spawn(
         command: &mut Command,
         shutdown_grace: Duration,
         context: &str,
     ) -> Result<Self> {
+        // A killed parent must not leave surfaces its replacement would double.
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let mut child = command.spawn().with_context(|| context.to_owned())?;
+        // The child is not reaped yet, so its pid cannot name another process.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("Cannot watch a child process");
+        }
         Ok(Self {
-            child: command.spawn().with_context(|| context.to_owned())?,
+            child,
+            exit: unsafe { OwnedFd::from_raw_fd(fd as RawFd) },
             shutdown_grace,
         })
     }
 
-    fn child(&mut self) -> &mut Child {
-        &mut self.child
+    pub(crate) fn finished(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Readable once the process has ended.
+    pub(crate) fn exit_fd(&self) -> RawFd {
+        self.exit.as_raw_fd()
+    }
+
+    /// Asks the process to end; dropping it waits for that.
+    pub(crate) fn terminate(&self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_exit(&self) {
+        let mut fd = readable(self.exit_fd());
+        unsafe { libc::poll(&mut fd, 1, 5000) };
+    }
+}
+
+fn readable(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     }
 }
 
@@ -41,9 +96,7 @@ impl Drop for Process {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
+        self.terminate();
         let deadline = Instant::now() + self.shutdown_grace;
         while Instant::now() < deadline {
             if self.child.try_wait().ok().flatten().is_some() {
@@ -176,22 +229,21 @@ pub(crate) fn supervise(
 ) -> Result<()> {
     loop {
         for child in &mut children {
-            if let Some(status) = child.child().try_wait()? {
+            if let Some(status) = child.finished()? {
                 ensure!(status.success(), "{label} process exited with {status}");
                 return Ok(());
             }
         }
-        let mut fd = libc::pollfd {
-            fd: shutdown.read_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut fd, 1, 25) };
-        if result > 0 {
+        let mut fds: Vec<_> = std::iter::once(shutdown.read_fd())
+            .chain(children.iter().map(Process::exit_fd))
+            .map(readable)
+            .collect();
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+        if result > 0 && fds[0].revents != 0 {
             return Ok(());
         }
-        if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return Err(std::io::Error::last_os_error().into());
+        if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error().into());
         }
     }
 }

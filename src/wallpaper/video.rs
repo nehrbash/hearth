@@ -123,6 +123,62 @@ impl Source {
         }
         self.last.as_ref()
     }
+
+    /// [`Source::poll`] without the `connected` outputs whose own
+    /// `monitors/NAME/shell.json`, beside the settings file, has `enabled` false.
+    pub fn poll_for(&mut self, connected: &[String]) -> Option<Video> {
+        let file = self.file.clone();
+        let pointer = self.pointer.clone();
+        restrict(self.poll()?, connected, |output| {
+            opted_out(&file, &pointer, output)
+        })
+    }
+}
+
+fn opted_out(settings: &Path, pointer: &str, output: &str) -> bool {
+    // The name becomes a path component.
+    if matches!(output, "" | "." | "..") || output.contains('/') {
+        return false;
+    }
+    let Some(directory) = settings.parent() else {
+        return false;
+    };
+    let mut text = Vec::new();
+    let read = fs::File::open(directory.join("monitors").join(output).join("shell.json"))
+        .and_then(|file| file.take(MAX_SETTINGS).read_to_end(&mut text));
+    read.is_ok()
+        && serde_json::from_slice::<Value>(&text).is_ok_and(|document| {
+            document
+                .pointer(pointer)
+                .and_then(|video| video.get("enabled"))
+                == Some(&Value::Bool(false))
+        })
+}
+
+/// Names the remaining outputs only when one opts out, so that the player
+/// otherwise keeps following every output.
+fn restrict(
+    video: &Video,
+    connected: &[String],
+    opted_out: impl Fn(&str) -> bool,
+) -> Option<Video> {
+    let covered: Vec<&String> = connected
+        .iter()
+        .filter(|name| video.covers(Some(name.as_str())))
+        .collect();
+    let mut kept: Vec<String> = covered
+        .iter()
+        .filter(|name| !opted_out(name))
+        .map(|name| (*name).clone())
+        .collect();
+    if kept.len() == covered.len() {
+        return Some(video.clone());
+    }
+    kept.sort();
+    (!kept.is_empty()).then(|| Video {
+        outputs: kept,
+        ..video.clone()
+    })
 }
 
 /// `-p -a FULL` pauses only under a real fullscreen window; `MAX` would stop
@@ -376,6 +432,39 @@ mod tests {
         ] {
             assert_eq!(parsed(none.clone()), None, "{none}");
         }
+    }
+
+    #[test]
+    fn leaves_out_the_outputs_that_opt_out() {
+        let video = Video {
+            path: "/v.mp4".into(),
+            outputs: Vec::new(),
+            speed: 1.0,
+        };
+        let connected: Vec<String> = ["DP-2", "DP-1"].map(String::from).into();
+        assert_eq!(restrict(&video, &connected, |_| false), Some(video.clone()));
+        assert_eq!(
+            restrict(&video, &connected, |name| name == "DP-2").map(|v| v.outputs),
+            Some(vec!["DP-1".to_owned()])
+        );
+        assert_eq!(restrict(&video, &connected, |_| true), None);
+    }
+
+    #[test]
+    fn reads_the_opt_out_beside_the_settings() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("hearth-optout-{}", std::process::id()));
+        let monitor = root.join("monitors/DP-1");
+        fs::create_dir_all(&monitor)?;
+        fs::write(
+            monitor.join("shell.json"),
+            r#"{"background":{"video":{"enabled":false}}}"#,
+        )?;
+        let settings = root.join("shell.json");
+        assert!(opted_out(&settings, "/background/video", "DP-1"));
+        assert!(!opted_out(&settings, "/background/video", "DP-2"));
+        assert!(!opted_out(&settings, "/background/video", ".."));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

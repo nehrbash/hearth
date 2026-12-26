@@ -455,6 +455,25 @@ fn pam_user_changes_and_missing_private_policy_fail_closed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn credentials_are_refreshed_once_and_only_after_success() -> Result<()> {
+    // PAM_REINITIALIZE_CRED, as the module receives it.
+    for (mode, wrong, status, calls) in [
+        ("multi", false, "authenticated", "8\n"),
+        ("setcred-fail", false, "authenticated", "8\n"),
+        ("multi", true, "denied", ""),
+        ("account-denied", false, "account_denied", ""),
+    ] {
+        let fixture = Fixture::new(mode)?;
+        let mut worker = fixture.worker(3000)?;
+        worker.start("credentials")?;
+        assert_eq!(worker.drive(wrong)?.0["status"], status, "{mode}");
+        let called = fs::read_to_string(fixture.dir.join("child.pid.setcred")).unwrap_or_default();
+        assert_eq!(called, calls, "{mode}");
+        worker.stop()?;
+    }
+    Ok(())
+}
+#[test]
 fn successful_attempt_does_not_leave_module_helpers_running() -> Result<()> {
     let fixture = Fixture::new("fork")?;
     let mut worker = fixture.worker(3000)?;

@@ -83,6 +83,7 @@ use crate::{
 };
 
 mod guests;
+mod reserve;
 use guests::View;
 
 const MAX_REQUEST: usize = 4096;
@@ -1146,6 +1147,7 @@ struct Stage {
     inspection: Option<PendingInspection>,
     inspection_wake: UnixStream,
     inspection_notify: UnixStream,
+    reservation: reserve::Reservation,
 }
 
 struct Suspended {
@@ -1280,13 +1282,14 @@ impl Stage {
             return;
         };
         for input in events {
-            let extra = self.extra(
-                &state,
-                serde_json::Map::from_iter([(
-                    "modifiers".into(),
-                    json!(modifier_names(&self.modifiers)),
-                )]),
-            );
+            let mut fields = serde_json::Map::from_iter([(
+                "modifiers".into(),
+                json!(modifier_names(&self.modifiers)),
+            )]);
+            if let Some(within) = self.views[self.at].interactive.within(&input.key, position) {
+                fields.insert("within".into(), json!(within));
+            }
+            let extra = self.extra(&state, fields);
             if !self.channel_listener.send_input_event(
                 &state,
                 &input.key,
@@ -1521,12 +1524,34 @@ impl Stage {
             region: None,
             keyboard: None,
         });
+        self.apply_reservation();
         Ok(())
+    }
+
+    fn apply_reservation(&mut self) {
+        let (Some(shell), Some(visible)) = (&self.shell, &self.visible) else {
+            return;
+        };
+        let output = visible
+            .output
+            .as_deref()
+            .and_then(|name| find_output(&self.outputs, name).ok());
+        if let Err(error) = self.reservation.apply(
+            reserve::requested(self.views[0].data()),
+            output.as_ref(),
+            shell,
+            &self.compositor,
+            &self.shm,
+            &self.qh,
+        ) {
+            self.record_error(format!("reserved edges: {error}"));
+        }
     }
 
     fn hide(&mut self) {
         self.suspended = None;
         self.exit |= self.exit_on_hide;
+        self.reservation.clear();
         self.unmap();
     }
 
@@ -1695,6 +1720,7 @@ impl Stage {
             self.send_viewport();
         }
         self.apply_input_region();
+        self.apply_reservation();
         self.draw();
         Ok(())
     }
@@ -2366,6 +2392,9 @@ impl CompositorHandler for Stage {
 
 impl LayerShellHandler for Stage {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.reservation.closed(layer) {
+            return;
+        }
         if self
             .visible
             .as_ref()
@@ -2382,6 +2411,9 @@ impl LayerShellHandler for Stage {
         config: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if self.reservation.configure(layer) {
+            return;
+        }
         if self
             .visible
             .as_ref()
@@ -3022,6 +3054,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
         inspection: None,
         inspection_wake,
         inspection_notify,
+        reservation: reserve::Reservation::default(),
     };
     stage.repeater.set_info(Some((25, 600)));
     events.roundtrip(&mut stage)?;

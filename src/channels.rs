@@ -47,6 +47,8 @@ const CAPABILITIES: &[&str] = &[
     "graph",
     "shapes",
     "key_capture",
+    "transition_easing",
+    "within",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is
 /// refused at hello rather than on every asset node.
@@ -325,6 +327,9 @@ impl ChannelListener {
                     )
                 }),
                 "node" => graph_id(value),
+                "within" => value.as_array().is_some_and(|v| {
+                    v.len() == 2 && v.iter().all(|n| n.as_f64().is_some_and(f64::is_finite))
+                }),
                 "near" => value
                     .as_array()
                     .is_some_and(|v| v.len() == 4 && v.iter().all(graph_id)),

@@ -36,6 +36,11 @@ empty region restores the whole surface and exclusive keyboard focus.
 keyboard mode is chosen before the surface's first commit, so showing a
 pass-through overlay never steals focus.
 
+`"reserve": [left, top, right, bottom]` in the channel `data` keeps that many
+logical pixels at each edge free of tiled windows while the overlay is shown,
+including while it is suspended for a capture. Each non-zero edge is a
+one-pixel transparent `hearth-reserve` layer surface without input.
+
 `"keyboard": "none"` in the channel `data` keeps pointer input but never takes
 keyboard focus. With `--stage-escape-status` the process exits with status 10
 when Escape hides it. A right click on an input node sends a `context` event.

@@ -92,7 +92,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `state` | Producer-selected state name, default `""` |
 | `states` | Name-to-style map; styles may override `color`, `offset` and, on a rect, `border`, which switches without a transition |
 | `transition_ms` | Default transition duration, 150 ms |
-| `transitions` | Optional per-property durations: `color` and `offset` |
+| `transitions` | Optional per-property durations: `color` and `offset`; `easing` (`linear`, `in_cubic`, `out_cubic` or `in_out_cubic`) shapes the offset's (capability `transition_easing`) |
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
 | `source` | Optional `[x,y,w,h]` image-pixel crop of an image node; see Source rectangle. Requires the `image_source` capability |
@@ -210,7 +210,9 @@ Only the owning producer receives node-key events:
 Events are `hover_enter`, `hover_leave`, `press`, `release`, `activate`, and
 `cancel`. A `--layer` surface also sends `context` when the secondary button is
 released over an input node (capability `context`). Coordinates are surface
-coordinates. Input must match the channel's current epoch and sequence, with two
+coordinates; `within` gives them as fractions of the node's width and height,
+outside 0 to 1 once a drag leaves it (capability `within`). Input must match the
+channel's current epoch and sequence, with two
 exceptions. Keys and focus changes may lag. With `late_gestures: true` in the
 channel data so may a pointer gesture whose target shows the same text, or
 without text the same image, as when it was made; it is delivered with the

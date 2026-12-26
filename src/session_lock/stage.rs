@@ -17,12 +17,12 @@ const CONTENT_MS: f32 = 500.0;
 const LEAVE_MS: f32 = 600.0;
 
 const STANDARD: [f32; 4] = [0.2, 0.0, 0.0, 1.0];
-const FAST_SPATIAL: [f32; 4] = [0.42, 1.67, 0.21, 0.9];
-const SPATIAL: [f32; 4] = [0.38, 1.21, 0.22, 1.0];
-const EFFECTS: [f32; 4] = [0.34, 0.8, 0.34, 1.0];
+pub(super) const FAST_SPATIAL: [f32; 4] = [0.42, 1.67, 0.21, 0.9];
+pub(super) const SPATIAL: [f32; 4] = [0.38, 1.21, 0.22, 1.0];
+pub(super) const EFFECTS: [f32; 4] = [0.34, 0.8, 0.34, 1.0];
 
 /// A cubic Bézier easing with control points `[x1, y1, x2, y2]`; `y` may leave 0..=1.
-fn ease([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
+pub(super) fn ease([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 || t >= 1.0 {
         return t;
@@ -270,6 +270,8 @@ pub struct Stage {
     blit: Option<Blit>,
     /// Offscreen targets by size, held only while something moves.
     targets: HashMap<[u32; 2], wgpu::TextureView>,
+    /// Whether dimming clears the surface instead of fading to the background.
+    reveal: bool,
 }
 
 impl Stage {
@@ -281,7 +283,14 @@ impl Stage {
             background: [r, g, b, 1.0],
             blit: None,
             targets: HashMap::new(),
+            reveal: false,
         }
+    }
+
+    /// Lets the leaving fade uncover whatever the compositor draws beneath the surfaces.
+    /// Only for after authentication: the surfaces stop being opaque.
+    pub fn reveal(&mut self) {
+        self.reveal = true;
     }
 
     pub fn draw(
@@ -301,7 +310,7 @@ impl Stage {
             return renderer.draw(gpu, target, &Scene::stack(below)?, size);
         }
         let [r, g, b, _] = self.background;
-        if frame.dim > 0.0 {
+        if frame.dim > 0.0 && !self.reveal {
             let shade = [r, g, b, frame.dim.clamp(0.0, 1.0)];
             below.push(Scene::new(vec![rect(
                 0.0,
@@ -317,7 +326,16 @@ impl Stage {
             b: b.into(),
             a: 1.0,
         };
-        renderer.draw_with_clear(gpu, target, &Scene::stack(below)?, size, clear)?;
+        if self.reveal {
+            let picture = self.target(gpu, size);
+            renderer.draw_with_clear(gpu, &picture, &Scene::stack(below)?, size, clear)?;
+            let nothing = Scene::stack(Vec::new())?;
+            renderer.draw_with_clear(gpu, target, &nothing, size, wgpu::Color::TRANSPARENT)?;
+            let backdrop = Pose::new(1.0, 1.0 - frame.dim);
+            self.blit(gpu).draw(gpu, target, &picture, backdrop);
+        } else {
+            renderer.draw_with_clear(gpu, target, &Scene::stack(below)?, size, clear)?;
+        }
         let moving = [
             (layers.seal.as_ref(), frame.seal),
             (Some(&layers.content), frame.content),
@@ -328,12 +346,14 @@ impl Stage {
             };
             let picture = self.target(gpu, size);
             renderer.draw_with_clear(gpu, &picture, scene, size, wgpu::Color::TRANSPARENT)?;
-            let format = self.format;
-            self.blit
-                .get_or_insert_with(|| Blit::new(gpu, format))
-                .draw(gpu, target, &picture, pose);
+            self.blit(gpu).draw(gpu, target, &picture, pose);
         }
         Ok(())
+    }
+
+    fn blit(&mut self, gpu: &Gpu) -> &Blit {
+        let format = self.format;
+        self.blit.get_or_insert_with(|| Blit::new(gpu, format))
     }
 
     fn target(&mut self, gpu: &Gpu, size: [u32; 2]) -> wgpu::TextureView {

@@ -96,8 +96,17 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     return correct ? PAM_SUCCESS : PAM_AUTH_ERR;
 }
 PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {
-    (void)pamh; (void)flags; (void)argc; (void)argv;
-    return PAM_SUCCESS;
+    (void)pamh;
+    const char *pidfile = option(argc, argv, "pidfile=");
+    if (*pidfile) {
+        char path[4096];
+        if (snprintf(path, sizeof(path), "%s.setcred", pidfile) >= (int)sizeof(path)) return PAM_SYSTEM_ERR;
+        FILE *file = fopen(path, "a");
+        if (!file) return PAM_SYSTEM_ERR;
+        fprintf(file, "%d\n", flags);
+        fclose(file);
+    }
+    return strcmp(option(argc, argv, "mode="), "setcred-fail") == 0 ? PAM_CRED_ERR : PAM_SUCCESS;
 }
 PAM_EXTERN int pam_sm_acct_mgmt(pam_handle_t *pamh, int flags, int argc, const char **argv) {
     (void)flags;

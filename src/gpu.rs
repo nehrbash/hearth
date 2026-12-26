@@ -27,7 +27,11 @@ impl Gpu {
             .await
             .context("No Vulkan adapter supports this target")?;
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                // A desktop runs a dozen renderers; the default reserves over 128 MiB for each.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })
             .await
             .context("Cannot open Vulkan device")?;
         Ok(Self {

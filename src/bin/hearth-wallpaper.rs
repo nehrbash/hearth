@@ -600,7 +600,12 @@ fn run(selection_file: &Path, flags: Flags) -> Result<()> {
                 moved = None;
                 player.restart(now);
             }
-            player.tick(source.poll(), now);
+            let connected: Vec<String> = state
+                .outputs
+                .outputs()
+                .filter_map(|output| state.outputs.info(&output).and_then(|info| info.name))
+                .collect();
+            player.tick(source.poll_for(&connected).as_ref(), now);
             state.follow_video(player.shown(now));
         }
         events.flush()?;

@@ -17,12 +17,27 @@ frame or authentication supervisor is retried.
 Typing fills a masked field; Return or the arrow submits, Backspace deletes,
 Escape, Ctrl+U and Ctrl+Backspace clear. The secret answers the first PAM prompt
 of its attempt; a later prompt is shown and waits for new entry. The field holds
-at most 4096 bytes and is zeroized when taken. Scene nodes carry only the dot
-count. Caps lock, Num lock and `pam_faillock` notices show under the field.
+at most 4096 bytes and is zeroized when taken. Each character appears as a shape
+that settles into a dot; shapes go by position in an order shuffled per run, so
+scene nodes carry only the count and timing. A spinner takes the icon's place
+while PAM checks. Caps lock, Num lock, a keyboard layout other than the first
+and `pam_faillock` notices show under the field.
 
 Until the compositor confirms the lock only the backdrop is drawn and input is
 ignored. After authentication the screen leaves within 600 ms; if drawing stalls,
 a watchdog releases the lock after 1.5 seconds. It is armed by authentication only.
+
+The surfaces are opaque while locked. After authentication, where the GPU driver
+offers premultiplied alpha, they turn transparent so the backdrop fades over what
+the compositor draws beneath: the desktop with Hyprland's
+`misc.session_lock_xray`, otherwise its blank. No screenshot is taken. Without
+premultiplied alpha the screen fades to the background colour.
+
+A config root's extra PAM services are looked up in `--config-dir`, like
+`--service`. There is no face unlock: it would need to start on request (Return
+on an empty field, or a resume) rather than retry continuously as the
+fingerprint reader does, or the camera would unlock the screen as soon as it
+locked.
 
 ## lock.json
 

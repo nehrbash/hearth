@@ -18,7 +18,7 @@ use crate::{
     window_host,
 };
 
-pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--host] [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]";
+pub const RUN_USAGE: &str = "hearth run SCRIPT --surface window|overlay|layer [--host|--hidden] [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]";
 pub const BAR_USAGE: &str = "hearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]";
 
 const BAR_SCRIPT: &str = "bar.scm";
@@ -68,6 +68,8 @@ pub struct RunSpec {
     pub monitor: Option<String>,
     /// The overlay also draws the panels opened on its output.
     pub host: bool,
+    /// The overlay stays unmapped until the controller shows it.
+    pub hidden: bool,
     pub layer: Option<Layer>,
     pub args: Vec<String>,
 }
@@ -94,7 +96,7 @@ impl RunSpec {
         let mut channel = "run".to_owned();
         let (mut title, mut size, mut min_size, mut monitor) = (None, None, None, None);
         let (mut edge, mut thickness, mut exclusive, mut below) = (None, None, false, false);
-        let mut host = false;
+        let (mut host, mut hidden) = (false, false);
         let mut rest = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -116,6 +118,7 @@ impl RunSpec {
                 "--thickness" => thickness = Some(value(&mut args, "--thickness")?.parse::<u32>()?),
                 "--exclusive" => exclusive = true,
                 "--host" => host = true,
+                "--hidden" => hidden = true,
                 "--level" => {
                     below = match value(&mut args, "--level")?.as_str() {
                         "bottom" => true,
@@ -155,6 +158,10 @@ impl RunSpec {
             "--host requires --surface overlay and --monitor"
         );
         ensure!(
+            !hidden || surface == Surface::Overlay && !host,
+            "--hidden requires --surface overlay without --host"
+        );
+        ensure!(
             surface == Surface::Window || (title.is_none() && min_size.is_none()),
             "--title and --min-size require --surface window"
         );
@@ -172,6 +179,7 @@ impl RunSpec {
             min_size,
             monitor,
             host,
+            hidden,
             layer,
             args: rest,
         })
@@ -196,7 +204,10 @@ impl RunSpec {
                 out.extend(["--stall-timeout", STALL_TIMEOUT].map(OsString::from));
             }
             (Surface::Overlay, _) => {
-                out.extend(["--stage", "--stage-visible", "--stage-exit-on-hide"].map(Into::into));
+                out.push("--stage".into());
+                if !self.hidden {
+                    out.extend(["--stage-visible", "--stage-exit-on-hide"].map(OsString::from));
+                }
                 if self.host {
                     out.push("--stage-host".into());
                 }

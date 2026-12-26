@@ -67,6 +67,10 @@ every output, since one process serves them all.
 Selecting a still does not end video mode; whoever owns the settings file
 clears `path`.
 
+An output opts out with `enabled` false in the same object of
+`monitors/NAME/shell.json`, beside `FILE`. The player then names only the other
+outputs, and the opted-out one keeps the still.
+
 ## Picker
 
 `hearth panel wallpaper` shows the images in `$XDG_DATA_HOME/wallpaper`

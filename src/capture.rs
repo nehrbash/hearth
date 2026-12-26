@@ -1236,31 +1236,39 @@ impl<R: CommandRunner> CaptureAgent<R> {
         if is_within(&source, &self.paths.saved) {
             return Ok(Some(result("saved", self.item_for(&source), None, None)));
         }
-        fs::create_dir_all(&self.paths.saved)?;
-        validate_png(&source, None)?;
-        let name = source.file_name().context("Screenshot has no filename")?;
-        let destination = unique_destination(&self.paths.saved, name, ".png")?;
-        let temp = destination.with_extension("png.part");
-        let mut from = File::open(&source)?;
-        let mut to = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        let temp = TempFile(temp);
-        io::copy(&mut from, &mut to)?;
-        to.sync_all()?;
-        fs::hard_link(&temp.0, &destination)
-            .context("Save screenshot without replacing an existing file")?;
-        drop(to);
-        drop(temp);
-        fs::remove_file(&source)?;
-        Ok(Some(result(
-            "saved",
-            self.item_for(&destination),
-            None,
-            None,
-        )))
+        match move_into(&self.paths.saved, &source) {
+            Ok(destination) => {
+                let body = format!("Kept in {}", shorten_home(&self.paths.saved));
+                self.notify(&destination, "Saved", &body);
+                Ok(Some(result(
+                    "saved",
+                    self.item_for(&destination),
+                    None,
+                    None,
+                )))
+            }
+            Err(error) => {
+                self.notify(
+                    &source,
+                    "Could not save screenshot",
+                    "Check that the source exists and the destination is writable.",
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// A missing notification daemon never fails the action it reports.
+    fn notify(&mut self, icon: &Path, summary: &str, body: &str) {
+        let args: Vec<OsString> = vec![
+            "-a".into(),
+            self.app_name.clone().into(),
+            "-i".into(),
+            icon.into(),
+            summary.into(),
+            body.into(),
+        ];
+        let _ = self.runner.spawn(OsStr::new("notify-send"), &args);
     }
 
     fn delete_item(&mut self, item_id: Option<&str>) -> Result<Option<CaptureResult>> {
@@ -1519,6 +1527,36 @@ fn unique_destination(directory: &Path, name: &OsStr, extension: &str) -> Result
 
 fn remove_if_exists(path: &Path) {
     let _ = fs::remove_file(path);
+}
+fn move_into(directory: &Path, source: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    validate_png(source, None)?;
+    let name = source.file_name().context("Screenshot has no filename")?;
+    let destination = unique_destination(directory, name, ".png")?;
+    let temp = destination.with_extension("png.part");
+    let mut from = File::open(source)?;
+    let mut to = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let temp = TempFile(temp);
+    io::copy(&mut from, &mut to)?;
+    to.sync_all()?;
+    fs::hard_link(&temp.0, &destination)
+        .context("Save screenshot without replacing an existing file")?;
+    drop(to);
+    drop(temp);
+    fs::remove_file(source)?;
+    Ok(destination)
+}
+fn shorten_home(path: &Path) -> String {
+    std::env::var_os("HOME")
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map_or_else(
+            || path.display().to_string(),
+            |rest| format!("~/{}", rest.display()),
+        )
 }
 fn is_within(path: &Path, directory: &Path) -> bool {
     path.parent() == Some(directory)

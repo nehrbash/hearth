@@ -37,6 +37,24 @@ guile -L scheme tests/services_export.scm
 cargo test --test service_stream
 ```
 
+## Surfaces on every output
+
+`hearth-outputs SPEC.json [--only OUTPUT]...` runs a set of commands on each
+connected output, starting them when an output appears and stopping them when it
+goes. `--only` limits it to the named outputs.
+
+```json
+{"commands": [
+  {"name": "bar", "argv": ["hearth", "bar", "--monitor", "{output}"]},
+  {"name": "clock", "argv": ["hearth", "run", "clock.scm", "--monitor", "{output}"], "delay_ms": 300}
+]}
+```
+
+`{output}` becomes the output's name and must appear in every `argv`. Layer
+surfaces of one level stack in the order they are mapped, so `delay_ms` puts a
+command's surface above an earlier one's. A command that ends is started again
+after a wait that grows from one second to thirty.
+
 ## UPower
 
 ```sh

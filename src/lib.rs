@@ -6,6 +6,7 @@ pub mod bar_runtime;
 pub mod bar_status;
 pub mod config;
 pub mod gpu;
+pub mod outputs;
 pub mod owner;
 pub mod owner_panel;
 pub mod panel;

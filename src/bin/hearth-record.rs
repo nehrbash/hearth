@@ -1,6 +1,7 @@
 //! `hearth-record start [--select | --region WxH+X+Y] [--audio] | pause | stop | status`.
 //! Start returns once gpu-screen-recorder runs; stop interrupts it so the file
-//! is finalised, then prints the saved path.
+//! is finalised, then prints the saved path. `toggle` takes `start`'s arguments
+//! and stops a running recording instead of refusing.
 //!
 //! `HEARTH_RECORD_DIR` sets where recordings go, and `HEARTH_RECORD_NOTIFY`
 //! names the application that announces them.
@@ -19,7 +20,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "hearth-record start [--select | --region WxH+X+Y] [--audio] | pause | stop | status";
+    "hearth-record start|toggle [--select | --region WxH+X+Y] [--audio] | pause | stop | status";
 
 fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program)
@@ -311,6 +312,8 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("start") => start(&args[1..]),
+        Some("toggle") if active()?.is_some() => stop(),
+        Some("toggle") => start(&args[1..]),
         Some("pause") => pause(),
         Some("stop") => stop(),
         Some("status") => status(),

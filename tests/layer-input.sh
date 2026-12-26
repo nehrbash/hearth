@@ -23,10 +23,7 @@ done
 python3 -I "$here/support/layer_producer.py" "$dir/ui.sock" "$dir/clicks" &
 producer=$!
 sleep 2
-size() { hyprctl -j monitors | grep -m1 "\"$1\"" | tr -dc 0-9; }
-width=$(size width)
-height=$(size height)
-click() { python3 -I "$here/support/vptr.py" "$1" "$2" "$width" "$height"; sleep 0.5; }
+click() { python3 -I "$here/support/vptr.py" "$1" "$2"; sleep 0.5; }
 [ -z "$shot" ] || grim "$shot" || echo "grim cannot capture the nested output"
 click 60 20
 click 160 20

@@ -474,6 +474,7 @@ struct PamConversation {
     ) -> c_int,
     data: *mut c_void,
 }
+const PAM_REINITIALIZE_CRED: c_int = 0x8;
 #[link(name = "pam")]
 unsafe extern "C" {
     fn pam_start(
@@ -491,6 +492,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn pam_authenticate(handle: *mut c_void, flags: c_int) -> c_int;
     fn pam_acct_mgmt(handle: *mut c_void, flags: c_int) -> c_int;
+    fn pam_setcred(handle: *mut c_void, flags: c_int) -> c_int;
     fn pam_get_item(handle: *mut c_void, item: c_int, value: *mut *const c_void) -> c_int;
     fn pam_end(handle: *mut c_void, status: c_int) -> c_int;
 }
@@ -693,6 +695,8 @@ pub fn run_attempt(policy: &Policy) -> Result<()> {
             })?;
             let account = unsafe { pam_acct_mgmt(handle, 0) };
             if account == 0 && same_user() {
+                // pam_gnupg presets its passphrase here; a failure must not refuse a valid unlock.
+                unsafe { pam_setcred(handle, PAM_REINITIALIZE_CRED) };
                 (Outcome::Authenticated, 0)
             } else if account == 0 {
                 (Outcome::Error, 4)

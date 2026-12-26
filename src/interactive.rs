@@ -342,6 +342,7 @@ struct Style {
 struct Durations {
     color: Option<u32>,
     offset: Option<u32>,
+    easing: Option<graph::Curve>,
 }
 fn white() -> [f32; 4] {
     [1.0; 4]
@@ -1372,10 +1373,10 @@ impl Retained {
     fn retarget(&mut self, hover: bool, pressed: bool, focus: bool) -> Result<()> {
         let (color, offset) = style(&self.definition, hover, pressed, focus);
         self.border = state_border(&self.definition, hover, pressed, focus);
-        let transition = |ms| -> Result<Transition> {
+        let transition = |ms, easing| -> Result<Transition> {
             Ok(Transition::Tween {
                 duration: Seconds::new(f64::from(ms) / 1000.0)?,
-                easing: Easing::EaseInOut,
+                easing,
             })
         };
         let target = Rgba(color.map(f64::from));
@@ -1387,6 +1388,7 @@ impl Retained {
                         .transitions
                         .color
                         .unwrap_or(self.definition.transition_ms),
+                    Easing::EaseInOut,
                 )?,
             )?;
         }
@@ -1395,6 +1397,13 @@ impl Retained {
                 .transitions
                 .offset
                 .unwrap_or(self.definition.transition_ms),
+            match self.definition.transitions.easing {
+                None => Easing::EaseInOut,
+                Some(graph::Curve::Linear) => Easing::Linear,
+                Some(graph::Curve::InCubic) => Easing::InCubic,
+                Some(graph::Curve::OutCubic) => Easing::OutCubic,
+                Some(graph::Curve::InOutCubic) => Easing::InOutCubic,
+            },
         )?;
         if self.x.target() != f64::from(offset[0]) {
             self.x.transition_to(f64::from(offset[0]), transition)?;
@@ -1947,6 +1956,13 @@ impl InteractiveScene {
             offset[0] + node.x.value() as f32 + x,
             offset[1] + node.y.value() as f32 + y,
         ]
+    }
+
+    /// A surface position as fractions of a node's width and height, outside
+    /// `0..=1` once a drag leaves it.
+    pub fn within(&self, key: &str, position: (f64, f64)) -> Option<[f64; 2]> {
+        let [x, y, width, height] = self.node_rect(key)?.map(f64::from);
+        (width > 0.0 && height > 0.0).then(|| [(position.0 - x) / width, (position.1 - y) / height])
     }
 
     /// Where a node is painted now, in logical surface pixels and not cut to scroll clips.
@@ -4205,6 +4221,27 @@ mod tests {
         );
         assert!(rect(json!({"kind":"conic","stops":stops})).is_err());
         assert!(rect(json!({"kind":"radial","stops":[]})).is_err());
+        Ok(())
+    }
+    #[test]
+    fn an_offset_follows_its_named_curve() -> Result<()> {
+        for (easing, halfway) in [("linear", 50.0), ("out_cubic", 87.5), ("in_cubic", 12.5)] {
+            let node = |x: f32| {
+                vec![
+                    json!({"key":"a","kind":"rect","bounds":[0,0,10,10],"offset":[x,0],
+                    "transitions":{"offset":100,"easing":easing}}),
+                ]
+            };
+            let mut scene = InteractiveScene::new();
+            scene.apply(&node(0.0))?;
+            scene.apply(&node(100.0))?;
+            scene.advance(Seconds::new(0.05)?);
+            assert_eq!(scene.node_rect("a"), Some([halfway, 0.0, 10.0, 10.0]));
+            assert_eq!(
+                scene.within("a", (f64::from(halfway) + 5.0, 20.0)),
+                Some([0.5, 2.0])
+            );
+        }
         Ok(())
     }
     #[test]
