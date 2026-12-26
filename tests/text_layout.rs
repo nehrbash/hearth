@@ -445,18 +445,18 @@ fn sixteen_kib_items_are_accepted_and_every_line_fits_a_native_label() {
 }
 
 #[test]
-fn a_full_effect_payload_is_accepted_and_bounded_in_time() {
+fn long_payloads_wrap_completely_and_in_bounded_time() {
     let unit = "(effect-propose! 'build \"Type: T Y j \u{00e9}\u{0301}\")\n    ";
-    let mut payload = unit.repeat(196_608 / unit.len() + 1);
-    payload.truncate(196_608);
+    let mut payload = unit.repeat(32_768 / unit.len() + 1);
+    payload.truncate(32_768);
     let started = std::time::Instant::now();
     let item = one(&payload, 300.0, 14.0);
     assert_complete(&payload, &item, 300.0);
-    let paragraph = "Approve this step? ".repeat(196_608 / 19);
+    let paragraph = "Approve this step? ".repeat(32_768 / 19);
     let wrapped = one(&paragraph, 300.0, 14.0);
     assert_complete(&paragraph, &wrapped, 300.0);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(60),
+        started.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );

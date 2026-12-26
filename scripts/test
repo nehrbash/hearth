@@ -29,8 +29,9 @@
 
 (define (seconds) (/ (get-internal-real-time) 1.0 internal-time-units-per-second))
 
-;; Starting several Vulkan devices at once can stall, so programs that open one
-;; share a single lane and run their own tests one at a time.
+;; Starting several Vulkan devices at once can stall, so few programs that open one
+;; run together, and each runs its own tests one at a time.
+(define gpu-width 2)
 (define (uses-gpu? source)
   (or (string-suffix? "/src/lib.rs" source)
       (string-contains (call-with-input-file source get-string-all) "Gpu")))
@@ -98,8 +99,9 @@
   (let loop ((waiting jobs) (running '()) (failed '()))
     (let ((next (and (< (length running) width)
                      (find (lambda (job)
-                             (not (and (job-gpu? job)
-                                       (any (lambda (entry) (job-gpu? (cadr entry))) running))))
+                             (or (not (job-gpu? job))
+                                 (< (count (lambda (entry) (job-gpu? (cadr entry))) running)
+                                    gpu-width)))
                            waiting))))
       (cond
        (next

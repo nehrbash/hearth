@@ -10,14 +10,17 @@ cargo clippy --all-targets -- -D warnings
 scripts/test
 ```
 
-Development and test builds keep line-number backtraces but disable incremental
-compiler caches to limit disk use. Use `CARGO_PROFILE_DEV_DEBUG=2` when variable
+Development and test builds keep line-number backtraces and incremental caches;
+`cargo clean` reclaims the disk they use. Use `CARGO_PROFILE_DEV_DEBUG=2` when variable
 inspection is needed. Run `cargo clean` after toolchain or build-profile changes
 to remove obsolete artifacts.
-`scripts/test` runs the Rust programs and Guile suites in parallel, except those
+`scripts/test` runs the Rust programs and Guile suites in parallel, but at most two
 that open a Vulkan device, since concurrent initialization can stall. A failed
 test runs again alone and is listed as flaky if it then passes. `--only TEXT`
 selects tests by name. `cargo test` still works and runs serially.
+
+Prefer one test of a behaviour that could plausibly break over several of its
+details. A test that waits on a clock takes a short deadline as a parameter.
 
 The demo opens a nonexclusive 480×320 layer-shell surface named `hearth` at
 the top right. Without `--frames`, it remains open and redraws on configure;

@@ -161,8 +161,8 @@
     (let* ((g (random-graph (car shape) (cadr shape))) (l (graph-layout (car g) (cdr g))))
       (everything-sound? l)
       (check (equal? l (graph-layout (car g) (cdr g))) "seeded layout is deterministic")))
-  '((2 3) (5 8) (8 20) (12 12) (20 30) (30 60) (40 40) (48 100) (64 128) (64 128) (64 20) (10 40) (6 24)
-    (16 64) (24 90) (3 12) (9 9) (1 4) (33 70) (50 128) (64 64) (7 30) (18 36) (28 50) (60 120)))
+  ;; Self-loops only, dense, balanced, sparse, and the accepted maximum.
+  '((1 4) (6 24) (12 12) (24 90) (64 20) (64 128)))
 
 (let* ((l (layout (names "a" "b" "c") '(("a" "b" "") ("a" "c" ""))))
        (e (edge-at l 1)))

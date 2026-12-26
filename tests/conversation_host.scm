@@ -1,5 +1,20 @@
 (use-modules (ui) (json) (ice-9 popen) (ice-9 ftw) (ice-9 rdelim) (srfi srfi-1) (srfi srfi-13))
 
+;; The scenarios wait on real clocks, so each runs in its own process, side by side.
+(define scenarios
+  '(("draft") ("uncertain-prompt" #t) ("disconnect" #f #t) ("orphan" #f #f #t)))
+(define selected (and (pair? (cdr (command-line))) (assoc (cadr (command-line)) scenarios)))
+(unless selected
+  (let* ((pids (map (lambda (entry)
+                      (spawn "guile" (list "guile" "--no-auto-compile" "-L" "scheme" (car (command-line)) (car entry))))
+                    scenarios))
+         (failed (filter-map (lambda (entry pid)
+                               (and (not (eqv? 0 (status:exit-val (cdr (waitpid pid))))) (car entry)))
+                             scenarios pids)))
+    (unless (null? failed) (error "conversation host scenarios failed" failed))
+    (display "Conversation host retention tests passed\n")
+    (exit 0)))
+
 (define (check value message) (unless value (error message)))
 (define (f value key) (and (list? value) (ui-field value key)))
 (define (now) (/ (get-internal-real-time) internal-time-units-per-second))
@@ -202,6 +217,8 @@
               (mode! 'delayed)
               (click! "Send")
               (wait-for (lambda () (= 1 (count-method "conversation-prompt"))) "Prompt was not dispatched")
+              ;; Input on a frame that is not on screen yet is refused.
+              (settle!)
               (click! "Close")
               (wait-for (lambda () (eq? #f (f metadata "visible"))) "Pending prompt did not hide")
               (wait-for (lambda () (and (eq? #t (f metadata "busy"))
@@ -258,9 +275,8 @@
 
 (dynamic-wind
   (lambda () #f)
-  (lambda () (scenario #f) (scenario #t) (scenario #f #t) (scenario #f #f #t))
+  (lambda () (apply scenario (if (null? (cdr selected)) '(#f) (cdr selected))))
   (lambda ()
     (for-each (lambda (path) (when (file-exists? path) (delete-file path)))
               (list fake-weft bridge-pid-path mode-path log-path))
     (rmdir bin-directory) (rmdir directory)))
-(display "Conversation host retention tests passed\n")

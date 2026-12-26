@@ -807,7 +807,15 @@ fn owned_watcher_emits_both_interface_registration_and_removal_signals() -> Resu
         expect_signals("StatusNotifierItemRegistered")?;
         drop(registration);
         drop(item);
-        client.snapshot()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !snapshot(&mut client)?["items"]
+            .as_array()
+            .context("items")?
+            .is_empty()
+        {
+            ensure!(Instant::now() < deadline, "Dead item was not removed");
+            thread::sleep(Duration::from_millis(10));
+        }
         expect_signals("StatusNotifierItemUnregistered")?;
         Ok(())
     })();
