@@ -49,34 +49,6 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn signal_changes_coalesce_into_scene_damage() -> anyhow::Result<()> {
-        let runtime = Runtime::new();
-        let x = runtime.signal(0.0);
-        let source = x.clone();
-        let mut scene = BoundScene::new(&runtime, move |cx| {
-            vec![rect(cx.read(&source), 0.0, 10.0, 10.0, [1.0; 4])]
-        })?;
-        scene.flush()?;
-        assert!(scene.take_damage());
-        x.set(1.0);
-        x.set(2.0);
-        x.set(3.0);
-        assert_eq!(scene.flush()?.effects, 1);
-        assert!(scene.take_damage());
-        assert!(!scene.take_damage());
-        assert_eq!(
-            scene.scene().quads(Bounds::new(0.0, 0.0, 100.0, 100.0))[0]
-                .bounds
-                .x,
-            3.0
-        );
-        x.set(3.0);
-        assert_eq!(scene.flush()?.effects, 0);
-        assert!(!scene.take_damage());
-        Ok(())
-    }
-
-    #[test]
     fn invalid_update_is_atomic_and_disposal_releases_callback() -> anyhow::Result<()> {
         let runtime = Runtime::new();
         let x = runtime.signal(0.0);

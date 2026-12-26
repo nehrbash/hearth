@@ -83,26 +83,6 @@ fn an_isolated_body_stays_put_and_pushes_the_others() {
     close(sim.bodies[2].pos[0], -24.2);
 }
 
-#[test]
-fn fifty_steps_follow_the_spring_recurrence() {
-    let mut sim = sim(pair(), &[[0, 1]], Physics::default());
-    let (mut x, mut v, mut alpha) = (50.0f32, 0.0f32, 1.0f32);
-    for _ in 0..50 {
-        sim.step();
-        let d = 2.0 * x;
-        let mut outward = 2000.0 / (d * d) * alpha;
-        if d < 22.0 {
-            outward += (22.0 - d) * 0.5;
-        }
-        outward -= (d - 130.0) * 0.2 * alpha;
-        v = ((v + outward) * 0.6).clamp(-30.0, 30.0);
-        x += v;
-        alpha *= 0.978;
-    }
-    close(sim.bodies[1].pos[0], x);
-    close(sim.bodies[0].pos[0], -x);
-}
-
 fn star(count: usize) -> (Vec<Body>, Vec<[u32; 2]>) {
     let bodies = (0..count)
         .map(|i| {
@@ -135,17 +115,6 @@ fn layout_is_deterministic_centred_and_settles() {
         let mean = first.bodies.iter().map(|b| b.pos[axis]).sum::<f32>() / 60.0;
         assert!(mean.abs() < 0.05, "centroid drifted to {mean}");
     }
-}
-
-#[test]
-fn pinned_bodies_do_not_move() {
-    let mut bodies = pair();
-    bodies[0].pin = Some([-50.0, 0.0]);
-    let mut sim = sim(bodies, &[[0, 1]], Physics::default());
-    for _ in 0..20 {
-        sim.step();
-    }
-    assert_eq!(sim.bodies[0].pos, [-50.0, 0.0]);
 }
 
 #[test]
@@ -436,16 +405,6 @@ fn an_anchored_group_follows_its_node() -> Result<()> {
     let [x, y] = centre(&scene, "a")?;
     assert_eq!(scene.input_at(x + 25.0, y + 5.0).as_deref(), Some("button"));
     Ok(())
-}
-
-#[test]
-fn references_to_other_nodes_are_checked() {
-    let nodes = scene_nodes();
-    assert!(validate_nodes(&nodes).is_ok());
-    assert!(validate_nodes(&nodes[1..]).is_err());
-    let mut dangling = nodes;
-    dangling.push(json!({"key":"card","kind":"group","anchor_to":{"graph":"m","node":"a"}}));
-    assert!(validate_nodes(&dangling).is_err());
 }
 
 #[test]

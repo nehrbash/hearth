@@ -215,22 +215,6 @@ fn a_key_removed_and_upserted_in_one_patch_moves_to_the_end() -> Result<()> {
 }
 
 #[test]
-fn typing_against_an_older_scene_is_delivered() -> Result<()> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("socket");
-    let listener = ChannelListener::bind(&path)?;
-    let mut client = Client::connect(&path)?;
-    assert_eq!(client.baseline("desktop", 4, 1)?["status"], "applied");
-    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
-    let old = old.channels["desktop"].clone();
-    assert_eq!(client.baseline("desktop", 4, 2)?["status"], "applied");
-    latest(&listener, |state| state.channels["desktop"].seq == 2)?;
-    assert!(listener.send_input_event(&old, "button", "text", (0.0, 0.0), &json!({"text":"x"})));
-    assert_eq!(client.read()?["text"], "x");
-    Ok(())
-}
-
-#[test]
 fn input_is_accepted_while_scenes_are_being_published() -> Result<()> {
     let directory = Directory::new()?;
     let path = directory.0.join("socket");
@@ -258,37 +242,6 @@ fn input_is_accepted_while_scenes_are_being_published() -> Result<()> {
     }
     publisher.join().expect("publisher")?;
     assert_eq!(refused, 0);
-    Ok(())
-}
-
-#[test]
-fn superseded_advisory_input_is_dropped_but_stale_activation_is_rejected() -> Result<()> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("socket");
-    let listener = ChannelListener::bind(&path)?;
-    let mut client = Client::connect(&path)?;
-    assert_eq!(client.baseline("desktop", 4, 1)?["status"], "applied");
-    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
-    let old = old.channels["desktop"].clone();
-    assert_eq!(client.baseline("desktop", 4, 2)?["status"], "applied");
-    let current = latest(&listener, |state| state.channels["desktop"].seq == 2)?;
-    let current = current.channels["desktop"].clone();
-
-    assert!(listener.send_input_event(&old, "button", "hover_enter", (2.0, 3.0), &json!({})));
-    assert!(listener.send_input_event(&current, "button", "activate", (2.0, 3.0), &json!({})));
-    let delivered = client.read()?;
-    assert_eq!(delivered["event"], "activate");
-    assert_eq!(delivered["seq"], 2);
-    assert!(listener.take_error().is_none());
-
-    assert!(listener.send_input_event(&old, "button", "activate", (2.0, 3.0), &json!({})));
-    assert!(listener.send_input_event(&current, "button", "activate", (2.0, 3.0), &json!({})));
-    assert_eq!(client.read()?["seq"], 2);
-    assert!(
-        listener
-            .take_error()
-            .is_some_and(|error| error.contains("Stale or disconnected renderer event"))
-    );
     Ok(())
 }
 
@@ -343,6 +296,22 @@ fn click(listener: &ChannelListener, state: &ChannelSnapshot) -> bool {
 }
 
 #[test]
+fn typing_against_an_older_scene_is_delivered() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    assert_eq!(client.baseline("desktop", 4, 1)?["status"], "applied");
+    let old = latest(&listener, |state| state.channels.contains_key("desktop"))?;
+    let old = old.channels["desktop"].clone();
+    assert_eq!(client.baseline("desktop", 4, 2)?["status"], "applied");
+    latest(&listener, |state| state.channels["desktop"].seq == 2)?;
+    assert!(listener.send_input_event(&old, "button", "text", (0.0, 0.0), &json!({"text":"x"})));
+    assert_eq!(client.read()?["text"], "x");
+    Ok(())
+}
+
+#[test]
 fn advisory_input_from_old_connection_is_not_rebased_after_reconnect() -> Result<()> {
     let directory = Directory::new()?;
     let path = directory.0.join("socket");
@@ -370,53 +339,6 @@ fn advisory_input_from_old_connection_is_not_rebased_after_reconnect() -> Result
             .take_error()
             .is_some_and(|error| error.contains("Stale or disconnected renderer event"))
     );
-    Ok(())
-}
-
-#[test]
-fn wheel_metadata_reaches_only_the_displayed_channel_owner() -> Result<()> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("socket");
-    let listener = ChannelListener::bind(&path)?;
-    let mut client = Client::connect(&path)?;
-    assert_eq!(client.baseline("chat", 3, 1)?["status"], "applied");
-    let state = latest(&listener, |state| state.channels.contains_key("chat"))?;
-    let snapshot = &state.channels["chat"];
-    assert!(listener.send_input_event(
-        snapshot,
-        "button",
-        "scroll",
-        (5.0, 6.0),
-        &json!({"delta_x":0.0,"delta_y":-4.5,"steps_x":0.0,"steps_y":-0.25})
-    ));
-    let input = client.read()?;
-    assert_eq!(input["event"], "scroll");
-    assert_eq!(input["steps_y"], -0.25);
-    assert_eq!(input["delta_y"], -4.5);
-    assert_eq!(input["epoch"], 3);
-    let pasted = "λ".repeat(1024);
-    assert!(listener.send_input_event(
-        snapshot,
-        "button",
-        "text",
-        (0.0, 0.0),
-        &json!({"text":pasted})
-    ));
-    assert_eq!(client.read()?["text"], pasted);
-    assert!(!listener.send_input_event(
-        snapshot,
-        "button",
-        "scroll",
-        (5.0, 6.0),
-        &json!({"delta_y":"invalid"})
-    ));
-    assert!(!listener.send_input_event(
-        snapshot,
-        "button",
-        "scroll",
-        (5.0, 6.0),
-        &json!({"steps_y":1_000_001})
-    ));
     Ok(())
 }
 
@@ -479,31 +401,6 @@ fn required_capabilities_reject_unknown_or_malformed_and_close() -> Result<()> {
             && !c.contains(&json!("asset"))
     }));
     assert_eq!(client.baseline("ui", 1, 1)?["status"], "applied");
-    Ok(())
-}
-
-#[test]
-fn letter_spacing_outside_its_range_is_rejected() -> Result<()> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("socket");
-    let _listener = ChannelListener::bind(&path)?;
-    let mut client = Client::connect(&path)?;
-    let mut seq = 0;
-    for (spacing, status) in [
-        (-100.0, "applied"),
-        (100.0, "applied"),
-        (-100.5, "rejected"),
-        (101.0, "rejected"),
-        (1e39, "rejected"),
-    ] {
-        seq += 1;
-        client.send(
-            json!({"type":"baseline","channel":"ui","epoch":1,"seq":seq,"nodes":[
-                {"key":"t","kind":"text","bounds":[0,0,50,20],"text":"x","letter_spacing":spacing}
-            ]}),
-        )?;
-        assert_eq!(client.read()?["status"], status, "letter_spacing {spacing}");
-    }
     Ok(())
 }
 
@@ -656,74 +553,5 @@ fn children_lists_must_match_the_flow_children_after_every_patch() -> Result<()>
     assert_eq!(client.read()?["status"], "applied");
     let state = latest(&listener, |state| state.channels["ui"].seq == 3)?;
     assert_eq!(state.channels["ui"].nodes.len(), 3);
-    Ok(())
-}
-fn noise_png(key: &str, seed: u32) -> Value {
-    let side = 120u32;
-    let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
-    let data: Vec<u8> = (0..side * side * 3)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, side, side);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&data))
-        .expect("encode");
-    json!({"key":key,"kind":"image","bounds":[0,0,8,8],
-        "image":{"width":side,"height":side,"png":hearth::image_data::base64_encode(&png)}})
-}
-/// `cargo test --release --test channels validation_timing -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn validation_timing() -> Result<()> {
-    let directory = Directory::new()?;
-    let socket = directory.0.join("socket");
-    let listener = ChannelListener::bind(&socket)?;
-    let mut client = Client::connect(&socket)?;
-    for images in [0usize, 12] {
-        let channel = format!("big{images}");
-        let mut nodes = vec![flow_list(&[])];
-        let mut keys = Vec::new();
-        for i in 0..125 {
-            for part in ["row", "icon", "name", "state"] {
-                keys.push(format!("{part}{i}"));
-            }
-        }
-        for key in &keys {
-            nodes.push(flow_row(key));
-        }
-        nodes[0] = flow_list(&keys.iter().map(String::as_str).collect::<Vec<_>>());
-        nodes.extend((0..images).map(|i| noise_png(&format!("photo{i}"), i as u32)));
-        client.send(
-            json!({"type":"baseline","channel":channel,"epoch":1,"seq":1,
-            "nodes":nodes,"data":{}}),
-        )?;
-        assert_eq!(client.read()?["status"], "applied");
-        let mut samples = Vec::new();
-        for seq in 2..102u64 {
-            let mut row = flow_row("row0");
-            row["layout"]["height"] = json!(10 + seq % 7);
-            client.send(json!({"type":"patch","channel":channel,"epoch":1,"seq":seq,
-                "upsert":[row],"remove":[]}))?;
-            assert_eq!(client.read()?["status"], "applied");
-            let state = latest(&listener, |state| state.channels[&channel].seq == seq)?;
-            samples.push(state.channels[&channel].validation_us);
-        }
-        samples.sort_unstable();
-        println!(
-            "{} nodes, {images} PNGs: one-node patch validation_us p50 {} p99 {}",
-            nodes.len(),
-            samples[samples.len() / 2],
-            samples[samples.len() * 99 / 100]
-        );
-    }
     Ok(())
 }

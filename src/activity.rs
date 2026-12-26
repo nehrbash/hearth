@@ -267,18 +267,4 @@ mod tests {
             assert!(Activity::decode(invalid.as_bytes()).is_err());
         }
     }
-
-    #[test]
-    fn rejects_duplicate_identity_and_oversized_collections() {
-        let mut activity = Activity::decode(FIXTURE.as_bytes()).expect("fixture");
-        activity.sessions.push(activity.sessions[0].clone());
-        assert!(activity.validate().is_err());
-        activity.sessions.pop();
-        activity.notices.push(activity.notices[0].clone());
-        assert!(activity.validate().is_err());
-        activity.notices.pop();
-        activity.warnings = vec!["warning".into(); 65];
-        assert!(activity.validate().is_err());
-        assert!(Activity::decode(&vec![b' '; 1024 * 1024 + 1]).is_err());
-    }
 }

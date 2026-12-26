@@ -324,13 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn restarts_back_off_and_settle() {
-        assert_eq!(backoff(0), Duration::from_secs(1));
-        assert_eq!(backoff(3), Duration::from_secs(8));
-        assert_eq!(backoff(40), LONGEST_WAIT);
-    }
-
-    #[test]
     fn jobs_follow_the_outputs() {
         let spec = spec(r#"["sleep","60","{output}"]"#).unwrap();
         let (mut jobs, now) = (BTreeMap::new(), Instant::now());

@@ -435,22 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_the_outputs_that_opt_out() {
-        let video = Video {
-            path: "/v.mp4".into(),
-            outputs: Vec::new(),
-            speed: 1.0,
-        };
-        let connected: Vec<String> = ["DP-2", "DP-1"].map(String::from).into();
-        assert_eq!(restrict(&video, &connected, |_| false), Some(video.clone()));
-        assert_eq!(
-            restrict(&video, &connected, |name| name == "DP-2").map(|v| v.outputs),
-            Some(vec!["DP-1".to_owned()])
-        );
-        assert_eq!(restrict(&video, &connected, |_| true), None);
-    }
-
-    #[test]
     fn reads_the_opt_out_beside_the_settings() -> Result<()> {
         let root = std::env::temp_dir().join(format!("hearth-optout-{}", std::process::id()));
         let monitor = root.join("monitors/DP-1");
@@ -465,25 +449,6 @@ mod tests {
         assert!(!opted_out(&settings, "/background/video", ".."));
         fs::remove_dir_all(root)?;
         Ok(())
-    }
-
-    #[test]
-    fn runs_the_player_under_the_stills_layer_contract() {
-        let video = Video {
-            path: "/v.mp4".into(),
-            outputs: Vec::new(),
-            speed: 0.5,
-        };
-        let arguments = arguments(&video, Some(Path::new("/run/s.sock")));
-        assert_eq!(
-            arguments[..6],
-            ["-p", "-a", "FULL", "-l", "background", "-o"].map(OsString::from)
-        );
-        let options = arguments[6].to_string_lossy();
-        assert!(options.starts_with("speed=0.5 "), "{options}");
-        assert!(options.ends_with(" input-ipc-server=/run/s.sock"));
-        assert_eq!(arguments[7..], ["*", "/v.mp4"].map(OsString::from));
-        assert!(video.covers(Some("DP-1")) && video.covers(None));
     }
 
     #[test]

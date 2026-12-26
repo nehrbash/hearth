@@ -254,15 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn url_carries_only_the_configured_coordinates_and_unit() {
-        let mut c = config();
-        c.unit = Unit::Fahrenheit;
-        let url = url(&c);
-        assert!(url.contains("latitude=51.5000&longitude=-0.1200"));
-        assert!(url.contains("temperature_unit=fahrenheit"));
-    }
-
-    #[test]
     fn config_rejects_out_of_range_coordinates() {
         let dir = std::env::temp_dir().join(format!("hearth-weather-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

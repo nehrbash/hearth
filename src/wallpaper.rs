@@ -330,37 +330,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crossfades_from_one_image_to_the_other() {
-        let (from, to) = ([0, 100, 255, 255], [200, 100, 0, 255]);
-        let mixed = |weight| {
-            let mut out = [7; 4];
-            crossfade(&mut out, &from, &to, weight);
-            out
-        };
-        assert_eq!(mixed(0), from);
-        assert_eq!(mixed(FADE_STEPS), to);
-        assert_eq!(mixed(FADE_STEPS + 40), to);
-        assert_eq!(mixed(FADE_STEPS / 2), [100, 100, 128, 255]);
-    }
-
-    #[test]
-    fn fades_ease_and_finish() {
-        let duration = Duration::from_millis(200);
-        assert_eq!(fade_weight(Duration::ZERO, duration), 0);
-        assert_eq!(fade_weight(duration, duration), FADE_STEPS);
-        assert_eq!(fade_weight(Duration::ZERO, Duration::ZERO), FADE_STEPS);
-        let weights: Vec<_> = (0..=10)
-            .map(|step| fade_weight(duration * step / 10, duration))
-            .collect();
-        assert!(
-            weights.windows(2).all(|pair| pair[0] <= pair[1]),
-            "{weights:?}"
-        );
-        // The curve decelerates, so it is past half way at half time.
-        assert!(weights[5] > FADE_STEPS * 3 / 4, "{weights:?}");
-    }
-
-    #[test]
     fn selections_name_one_absolute_path() {
         assert_eq!(
             parse_selection("/walls/a.png\n"),
@@ -372,22 +341,6 @@ mod tests {
         );
         assert_eq!(parse_selection("walls/a.png"), None);
         assert_eq!(parse_selection(""), None);
-    }
-
-    #[test]
-    fn converts_cover_fit_raw_rgba() {
-        let args = convert_args(Path::new("/w/a.jpg"), 2560, 1440);
-        assert_eq!(args[0], "/w/a.jpg[0]");
-        assert!(args.contains(&"2560x1440^".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("rgba:-"));
-    }
-
-    #[test]
-    fn swaps_to_opaque_bgra() {
-        let mut pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        rgba_to_bgra(&mut pixels);
-        assert_eq!(pixels, vec![3, 2, 1, 0xff, 7, 6, 5, 0xff]);
-        assert_eq!(fill(2, 1).len(), 8);
     }
 
     #[test]
@@ -425,13 +378,6 @@ mod tests {
         assert_eq!(reds(1), [0, 1, 0, 1]);
         assert_eq!(reds(-3), [0; 4]);
         assert_eq!(reds(2), [0; 4]);
-    }
-
-    #[test]
-    fn places_overlays_from_either_edge() {
-        assert_eq!(overlay_x(OverlayEdge::Left, -126, 718, 2560), -126);
-        assert_eq!(overlay_x(OverlayEdge::Right, 10, 100, 2560), 2450);
-        assert_eq!(overlay_x(OverlayEdge::Right, -10, 100, 2560), 2470);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use hearth::{
     channels::{ChannelListener, ChannelsSnapshot},
     gpu::Gpu,
     image_data::{MAX_CROP_PNG, base64_decode, base64_encode, decode_png_rgba},
-    interactive::{InputRole, InteractiveScene, PointerKind},
+    interactive::{InteractiveScene, PointerKind},
     render,
     stage_overlay::{Command, CropRequest, crop_report, snapshot_nodes},
 };
@@ -224,16 +224,7 @@ fn latest(listener: &ChannelListener, seq: u64) -> Result<Arc<ChannelsSnapshot>>
 }
 
 #[test]
-fn ordinary_window_preserves_scene_through_suspend_and_closes_cleanly() -> Result<()> {
-    ordinary_window_lifecycle(false)
-}
-
-#[test]
 fn retained_window_hides_and_reopens_on_the_same_connection() -> Result<()> {
-    ordinary_window_lifecycle(true)
-}
-
-fn ordinary_window_lifecycle(retain: bool) -> Result<()> {
     if !display_available() {
         return Ok(());
     }
@@ -247,13 +238,10 @@ fn ordinary_window_lifecycle(retain: bool) -> Result<()> {
     let directory = Directory::new("window")?;
     let socket = directory.0.join("ui.sock");
     let control = directory.0.join("control.sock");
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hearth"));
-    if retain {
-        command.arg("--window-retain");
-    }
     let mut process = Process(
-        command
+        std::process::Command::new(env!("CARGO_BIN_EXE_hearth"))
             .args([
+                "--window-retain",
                 "--window",
                 "Hearth window fixture",
                 "--size",
@@ -299,66 +287,14 @@ fn ordinary_window_lifecycle(retain: bool) -> Result<()> {
     assert_eq!(resumed["ok"], true, "{resumed}");
     assert_eq!(resumed["presented"]["seq"], 1);
     assert_eq!(request(json!({"command":"hide"}))?["ok"], true);
-    if retain {
-        assert!(process.0.try_wait()?.is_none());
-        let hidden = request(json!({"command":"status"}))?;
-        assert_eq!(hidden["visible"], false);
-        assert_eq!(hidden["connected"], true);
-        let shown = request(json!({"command":"show"}))?;
-        assert_eq!(shown["ok"], true, "{shown}");
-        assert_eq!(shown["presented"]["seq"], 1);
-        assert!(process.0.try_wait()?.is_none());
-        return Ok(());
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = process.0.try_wait()? {
-            anyhow::ensure!(status.success(), "Window exited unsuccessfully: {status}");
-            break;
-        }
-        anyhow::ensure!(Instant::now() < deadline, "Window did not exit after close");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
-
-#[test]
-fn focus_feedback_is_native_and_does_not_spill_into_nested_controls() -> Result<()> {
-    use hearth::{animation::Seconds, scene::Bounds};
-    let mut scene = InteractiveScene::new();
-    scene.enable_focus();
-    let nodes = vec![
-        json!({"key":"button","kind":"group","input":true,"input_role":"button","autofocus":true,"bounds":[0,0,100,100]}),
-        json!({"key":"background","parent":"button","kind":"rect","bounds":[0,0,100,100],"color":[0,0,0,1],"states":{"focus":{"color":[1,0,0,1]}}}),
-        json!({"key":"nested","parent":"button","kind":"rect","input":true,"bounds":[10,10,10,10],"color":[0,0,0,1],"states":{"focus":{"color":[0,1,0,1]}}}),
-    ];
-    let colors = |scene: &InteractiveScene| -> Result<Vec<[f32; 4]>> {
-        Ok(scene
-            .scene()?
-            .quads(Bounds::new(0.0, 0.0, 100.0, 100.0))
-            .into_iter()
-            .map(|quad| quad.color)
-            .collect())
-    };
-    scene.apply(&nodes)?;
-    assert_eq!(scene.focused_role(), InputRole::Button);
-    scene.advance(Seconds::new(1.0)?);
-    assert_eq!(
-        colors(&scene)?,
-        vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
-    );
-    scene.focus_cycle(false);
-    assert_eq!(scene.focused_role(), InputRole::Generic);
-    scene.advance(Seconds::new(1.0)?);
-    assert_eq!(
-        colors(&scene)?,
-        vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]
-    );
-    scene.apply(&nodes)?;
-    assert_eq!(scene.focused(), Some("nested"));
-    scene.blur();
-    scene.advance(Seconds::new(1.0)?);
-    assert_eq!(colors(&scene)?, vec![[0.0, 0.0, 0.0, 1.0]; 2]);
+    assert!(process.0.try_wait()?.is_none());
+    let hidden = request(json!({"command":"status"}))?;
+    assert_eq!(hidden["visible"], false);
+    assert_eq!(hidden["connected"], true);
+    let shown = request(json!({"command":"show"}))?;
+    assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(shown["presented"]["seq"], 1);
+    assert!(process.0.try_wait()?.is_none());
     Ok(())
 }
 

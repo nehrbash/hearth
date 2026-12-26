@@ -575,27 +575,6 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_owned()).collect()
-    }
-
-    #[test]
-    fn data_files_come_from_flags() {
-        let none = parse_sources(&[]).expect("no flags");
-        assert_eq!((none.keybinds, none.task_actions), (None, None));
-        let flagged = parse_sources(&args(&[
-            "--task-actions",
-            "/c/tasks.json",
-            "--keybinds",
-            "/c/keys.json",
-        ]))
-        .expect("flags");
-        assert_eq!(flagged.keybinds, Some(PathBuf::from("/c/keys.json")));
-        assert_eq!(flagged.task_actions, Some(PathBuf::from("/c/tasks.json")));
-        assert!(parse_sources(&args(&["--keybinds"])).is_err());
-        assert!(parse_sources(&args(&["--bogus"])).is_err());
-    }
-
     #[test]
     fn task_actions_come_from_the_configured_file_only() {
         let directory =

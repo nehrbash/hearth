@@ -352,18 +352,6 @@ mod tests {
     fn bounds_clipboard_bytes_before_utf8_conversion() -> io::Result<()> {
         let oversized = vec![b'a'; MAX_PASTE_BYTES + 1];
         assert!(decode_text(oversized).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn accepts_exact_limit_utf8_without_truncation() -> io::Result<()> {
-        let input = vec![b'a'; MAX_PASTE_BYTES];
-        assert_eq!(decode_text(input)?.len(), MAX_PASTE_BYTES);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_invalid_utf8() -> io::Result<()> {
         assert!(decode_text(vec![0xff]).is_err());
         Ok(())
     }

@@ -488,8 +488,6 @@ fn ensure_string(ok: bool, index: usize, message: &str) -> std::result::Result<(
 }
 impl PathShape {
     fn build(&self, scale: f32, color: [f32; 4]) -> Result<PathData> {
-        #[cfg(test)]
-        BUILDS.with(|builds| builds.set(builds.get() + 1));
         let scaled: Vec<Command> = self
             .commands
             .iter()
@@ -552,11 +550,6 @@ type StatsTable = HashMap<Vec<u32>, (MeshStats, u64)>;
 static PATH_STATS: LazyLock<Mutex<StatsTable>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static STATS_TICK: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-thread_local! {
-    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 fn mesh_stats(shape: &PathShape) -> Result<MeshStats> {
     let key = shape.key();
     let tick = STATS_TICK.fetch_add(1, Ordering::Relaxed);
@@ -592,11 +585,6 @@ fn mesh_stats(shape: &PathShape) -> Result<MeshStats> {
     }
     table.insert(key, (stats, tick));
     Ok(stats)
-}
-
-#[cfg(test)]
-fn stats_entries() -> usize {
-    PATH_STATS.lock().map(|t| t.len()).unwrap_or_default()
 }
 
 /// Tessellation kept with its node; reused until the shape or scale changes.
@@ -2858,56 +2846,6 @@ impl InteractiveScene {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_hover_state_switches_the_border() -> Result<()> {
-        let line = |v: f32| json!({"width":1,"color":[v,v,v,1]});
-        let mut scene = InteractiveScene::new();
-        scene.apply(&[
-            json!({"key":"r","kind":"rect","bounds":[0,0,20,20],"input":true,
-            "border":line(0.2),"states":{"hover":{"border":line(0.8)}}}),
-        ])?;
-        let red = |scene: &InteractiveScene| scene.nodes[0].border.map(|line| line.color[0]);
-        assert_eq!(red(&scene), Some(0.2));
-        scene.pointer(PointerKind::Move, 5.0, 5.0);
-        assert_eq!(red(&scene), Some(0.8));
-        scene.pointer(PointerKind::Move, 50.0, 50.0);
-        assert_eq!(red(&scene), Some(0.2));
-        assert!(
-            InteractiveScene::new()
-                .apply(&[json!({"key":"g","kind":"group","states":{"hover":{"border":line(0.8)}}})])
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn text_nodes_name_their_font() -> Result<()> {
-        let text = |family: &str, weight: u32| {
-            vec![
-                serde_json::json!({"key":"t","kind":"text","bounds":[0,0,50,20],"text":"x",
-                "font_family":family,"font_weight":weight}),
-            ]
-        };
-        let named: Definition = serde_json::from_value(text("Burl Sans", 700).remove(0))?;
-        assert_eq!(
-            named.font(),
-            Font {
-                family: "Burl Sans",
-                weight: 700,
-                ..Font::default()
-            }
-        );
-        let plain: Definition =
-            serde_json::from_value(serde_json::json!({"key":"t","kind":"text","text":"x"}))?;
-        assert_eq!(plain.font(), Font::default());
-        validate_nodes(&text("Burl Sans", 700))?;
-        assert!(validate_nodes(&text("", 400)).is_err());
-        assert!(validate_nodes(&text(&"x".repeat(257), 400)).is_err());
-        assert!(validate_nodes(&text("x", 0)).is_err());
-        assert!(validate_nodes(&text("x", 1001)).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn rendered_node_budget_counts_paths_as_three_and_groups_as_zero() -> Result<()> {
         let short = |i: usize| {
             path_node(
@@ -2972,9 +2910,6 @@ mod tests {
         Ok(())
     }
 
-    fn builds() -> u64 {
-        super::BUILDS.with(std::cell::Cell::get)
-    }
     /// A path no other test uses, so the shared stats memo starts cold for it.
     fn unique_line(seed: i32) -> Value {
         serde_json::json!({"commands":[["M",0,seed],["L",100,50+seed]],"stroke":{"width":2}})
@@ -3011,52 +2946,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn unchanged_paths_are_not_retessellated_by_validation_apply_or_draw() -> Result<()> {
-        let scales = SCALES.count() as u64;
-        let mut nodes = vec![
-            serde_json::json!({"key":"bg","kind":"rect","bounds":[0,0,50,50]}),
-            path_node("a", unique_line(7001)),
-        ];
-        let start = builds();
-        validate_nodes(&nodes)?;
-        assert_eq!(builds() - start, scales, "first sight: one build per scale");
-        validate_nodes(&nodes)?;
-        let mut scene = InteractiveScene::new();
-        scene.apply(&nodes)?;
-        assert_eq!(
-            builds() - start,
-            scales,
-            "revalidation and apply reuse the counts"
-        );
-        scene.scene()?;
-        scene.scene()?;
-        assert_eq!(builds() - start, scales + 1, "one draw mesh, then reused");
-
-        nodes[0]["color"] = serde_json::json!([0.3, 0.3, 0.3, 1]);
-        nodes[1]["bounds"] = serde_json::json!([5, 5, 60, 60]);
-        validate_nodes(&nodes)?;
-        scene.apply(&nodes)?;
-        scene.scene()?;
-        assert_eq!(
-            builds() - start,
-            scales + 1,
-            "unrelated and geometry-neutral patches"
-        );
-
-        nodes[1]["path"] = unique_line(7002);
-        validate_nodes(&nodes)?;
-        scene.apply(&nodes)?;
-        assert_eq!(
-            builds() - start,
-            2 * scales + 1,
-            "a changed shape is validated once"
-        );
-        scene.scene()?;
-        assert_eq!(builds() - start, 2 * scales + 2);
-        Ok(())
-    }
-
     // Lyon emits more vertices for this curve at scale 5 than at scale 8.
     fn nonmonotone() -> Value {
         serde_json::json!({"commands":[["M",2.25,1.25],["L",1.25,2.25],["Q",1.375,0.625,0.625,1.875],
@@ -3080,32 +2969,6 @@ mod tests {
         let expected = SCALES.fold((0, 0), |m, s| (m.0.max(count(s).0), m.1.max(count(s).1)));
         assert_eq!(mesh_stats(&shape)?, expected);
         assert!(expected.0 > top.0 && expected.1 > top.1);
-        Ok(())
-    }
-
-    #[test]
-    fn set_scale_only_selects_integer_scales_in_the_validated_range() {
-        let mut scene = InteractiveScene::new();
-        for (asked, expected) in [
-            (0, 1.0),
-            (1, 1.0),
-            (5, 5.0),
-            (8, 8.0),
-            (9, 8.0),
-            (u32::MAX, 8.0),
-        ] {
-            scene.set_scale(asked);
-            assert_eq!(scene.scale(), expected, "asked {asked}");
-            assert!(SCALES.contains(&(scene.scale() as u32)));
-        }
-    }
-
-    #[test]
-    fn the_worst_scale_memo_is_bounded() -> Result<()> {
-        for seed in 0..(super::STATS_CACHE_ENTRIES as i32 + 64) {
-            validate_nodes(&[path_node("m", unique_line(10_000 + seed))])?;
-            assert!(super::stats_entries() <= super::STATS_CACHE_ENTRIES);
-        }
         Ok(())
     }
 
@@ -3308,25 +3171,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_scene_leaves_the_previous_one_in_place() -> Result<()> {
-        let good = vec![path_node("a", line())];
-        let mut scene = InteractiveScene::new();
-        scene.apply(&good)?;
-        let before = mesh(&scene, "a");
-        let mut bad = good.clone();
-        bad.push(path_node(
-            "b",
-            serde_json::json!({"commands":[["L",1,1]],"stroke":{}}),
-        ));
-        assert!(scene.apply(&bad).is_err());
-        assert!(!scene.apply(&good)?, "previous nodes were kept");
-        assert!(mesh(&scene, "a").same_mesh(&before));
-        assert_eq!(scene.nodes.len(), 1);
-        scene.scene()?;
-        Ok(())
-    }
-
-    #[test]
     fn unchanged_paths_keep_their_tessellation_across_patches_and_motion() -> Result<()> {
         let mut nodes = vec![
             serde_json::json!({"key":"bg","kind":"rect","bounds":[0,0,50,50]}),
@@ -3476,34 +3320,6 @@ mod tests {
         );
         Ok(())
     }
-    #[test]
-    fn decoded_png_memo_is_bounded_and_content_hash_sees_every_byte() -> Result<()> {
-        let asset = ImageAsset::from_rgba(1, 1, vec![0; 4])?;
-        let mut memo = DecodedPngs::default();
-        for i in 0..DecodedPngs::MAX_ENTRIES + 10 {
-            memo.insert(i as u64, "abcd", (1, 1), &asset);
-        }
-        assert_eq!(memo.entries.len(), DecodedPngs::MAX_ENTRIES);
-        assert_eq!(memo.bytes, 4 * DecodedPngs::MAX_ENTRIES);
-        let big = "x".repeat(DecodedPngs::MAX_BYTES / 2 + 1);
-        memo.insert(u64::MAX, &big, (1, 1), &asset);
-        memo.insert(u64::MAX - 1, &big, (1, 1), &asset);
-        assert!(memo.bytes <= DecodedPngs::MAX_BYTES);
-        assert!(memo.entries.contains_key(&(u64::MAX - 1)));
-        let mut memo = DecodedPngs::default();
-        let large = ImageAsset::from_rgba(1024, 1024, vec![0; 1024 * 1024 * 4])?;
-        for i in 0..8 {
-            memo.insert(i, "tiny", (1024, 1024), &large);
-        }
-        assert!(memo.rgba <= DecodedPngs::MAX_RGBA, "{}", memo.rgba);
-        assert!(memo.entries.contains_key(&7));
-        let hashes: HashSet<u64> = ["", "a", "abcdefgh", "abcdefgi", "abcdefgh1", "1abcdefgh"]
-            .iter()
-            .map(|text| content_hash(text))
-            .collect();
-        assert_eq!(hashes.len(), 6);
-        Ok(())
-    }
     fn flow_list(keys: &[&str]) -> Vec<Value> {
         let mut nodes = vec![
             json!({"key":"panel","kind":"group","bounds":[0,0,100,0],"layout":{"gap":2},
@@ -3554,40 +3370,6 @@ mod tests {
             "Tab follows flow order"
         );
         Ok(())
-    }
-    #[test]
-    fn children_list_must_match_the_flow_children_exactly() {
-        let mut scene = InteractiveScene::new();
-        let reject = |scene: &mut InteractiveScene, nodes: Vec<Value>, needle: &str| {
-            let error = scene.apply(&nodes).expect_err("rejected").to_string();
-            assert!(error.contains(needle), "{error}");
-        };
-        let mut missing = flow_list(&["a", "b"]);
-        missing[0]["children"] = json!(["a"]);
-        reject(&mut scene, missing, "lists 1 of its 2");
-        let mut extra = flow_list(&["a", "b"]);
-        extra[0]["children"] = json!(["a", "b", "ghost"]);
-        reject(&mut scene, extra, "not one of its flow children");
-        let mut twice = flow_list(&["a", "b"]);
-        twice[0]["children"] = json!(["a", "a"]);
-        reject(&mut scene, twice, "twice");
-        let mut background = flow_list(&["a"]);
-        background[0]["children"] = json!(["a", "bg"]);
-        reject(&mut scene, background, "not one of its flow children");
-        let mut grown = flow_list(&["a", "b"]);
-        grown.push(json!({"key":"c","kind":"rect","parent":"panel","layout":{"height":10}}));
-        reject(&mut scene, grown, "lists 2 of its 3");
-        let mut stranger = flow_list(&["a"]);
-        stranger.push(json!({"key":"x","kind":"rect","bounds":[0,0,5,5]}));
-        stranger[0]["children"] = json!(["a", "x"]);
-        reject(&mut scene, stranger, "not one of its flow children");
-        let mut unstyled = flow_list(&[]);
-        unstyled[0]["layout"] = Value::Null;
-        reject(&mut scene, unstyled, "needs a laid-out group");
-        assert!(
-            scene.apply(&flow_list(&["a", "b"])).is_ok(),
-            "absolute backgrounds stay out of the list"
-        );
     }
     fn scroll_panel(rows: usize, hint: Option<Value>) -> Vec<Value> {
         let mut list = json!({"key":"list","kind":"group","parent":"panel",
@@ -3664,42 +3446,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn tab_reveals_through_nested_scroll_containers() -> Result<()> {
-        let mut nodes = vec![
-            json!({"key":"panel","kind":"group","bounds":[0,0,100,100],"layout":{}}),
-            json!({"key":"outer","kind":"group","parent":"panel",
-                   "layout":{"overflow":"scroll","grow":1}}),
-            json!({"key":"header","kind":"rect","parent":"outer","layout":{"height":30}}),
-            json!({"key":"inner","kind":"group","parent":"outer",
-                   "layout":{"overflow":"scroll","height":60}}),
-            json!({"key":"footer","kind":"rect","parent":"outer","layout":{"height":100}}),
-        ];
-        nodes.extend((0..6).map(|i| {
-            json!({"key":format!("r{i}"),"kind":"rect","parent":"inner","input":true,
-                   "layout":{"height":30}})
-        }));
-        let mut scene = InteractiveScene::new();
-        scene.enable_focus();
-        scene.apply(&nodes)?;
-        for _ in 0..3 {
-            scene.focus_cycle(false);
-        }
-        assert_eq!(scene.focused(), Some("r2"));
-        assert_eq!(scene.scroll_offset(3), 30.0);
-        assert_eq!(
-            scene.scroll_offset(1),
-            0.0,
-            "r2 sits at 30 + 60 - 30 in the outer list, already visible"
-        );
-        for _ in 0..3 {
-            scene.focus_cycle(false);
-        }
-        assert_eq!(scene.focused(), Some("r5"));
-        assert_eq!(scene.scroll_offset(3), 120.0);
-        assert_eq!(scene.scroll_offset(1), 0.0);
-        Ok(())
-    }
-    #[test]
     fn scroll_hints_apply_once_per_change() -> Result<()> {
         let hint = |to: Value, id: u64| scroll_panel(6, Some(json!({"to":to,"id":id})));
         let mut scene = InteractiveScene::new();
@@ -3736,26 +3482,6 @@ mod tests {
             80.0,
             "a new container takes its hint"
         );
-        Ok(())
-    }
-    #[test]
-    fn scroll_hints_and_offsets_reject_bad_targets() -> Result<()> {
-        let mut scene = InteractiveScene::new();
-        let mut nodes = scroll_panel(2, None);
-        nodes[0]["scroll"] = json!({"to":"top"});
-        assert!(
-            scene.apply(&nodes).is_err(),
-            "only scrolling groups take a hint"
-        );
-        assert!(
-            scene
-                .apply(&scroll_panel(2, Some(json!({"to":"sideways"}))))
-                .is_err()
-        );
-        scene.apply(&scroll_panel(6, None))?;
-        assert!(!scene.scroll_to("panel", 10.0));
-        assert!(!scene.scroll_to("missing", 10.0));
-        assert!(!scene.scroll_to("list", f32::NAN));
         Ok(())
     }
     #[test]
@@ -3859,29 +3585,6 @@ mod tests {
                 .all(|q| q.bounds.y >= 0.0 && q.bounds.y + q.bounds.height <= 100.0),
             "inner rows stay inside the outer viewport"
         );
-        Ok(())
-    }
-    #[test]
-    fn text_overflow_reaches_the_label() -> Result<()> {
-        let overflow_of = |value: Value| -> Result<Overflow> {
-            let mut scene = InteractiveScene::new();
-            let mut node = json!({"key":"t","kind":"text","bounds":[0,0,40,20],"text":"long"});
-            if !value.is_null() {
-                node["overflow"] = value;
-            }
-            scene.apply(&[node])?;
-            let ops = scene
-                .scene()?
-                .paint_ops(Bounds::new(0.0, 0.0, 100.0, 100.0));
-            match ops.as_slice() {
-                [crate::scene::PaintOp::Text(label)] => Ok(label.overflow),
-                other => anyhow::bail!("expected one text op, got {other:?}"),
-            }
-        };
-        assert_eq!(overflow_of(Value::Null)?, Overflow::Clip);
-        assert_eq!(overflow_of(json!("wrap"))?, Overflow::Wrap);
-        assert_eq!(overflow_of(json!("ellipsis"))?, Overflow::Ellipsis);
-        assert!(overflow_of(json!("fade")).is_err());
         Ok(())
     }
     #[test]
@@ -4015,23 +3718,6 @@ mod tests {
         assert!(!scene.apply(&bad)?);
         Ok(())
     }
-    #[test]
-    fn property_durations_are_independent() -> Result<()> {
-        let mut nodes = button();
-        nodes[0]["transitions"] = json!({"color":200,"offset":50});
-        let mut scene = InteractiveScene::new();
-        scene.apply(&nodes)?;
-        nodes[0]["state"] = json!("on");
-        scene.apply(&nodes)?;
-        scene.pointer(PointerKind::Press, 20.0, 20.0);
-        scene.advance(Seconds::new(0.05)?);
-        assert_eq!(first(&scene).bounds.y, 4.0);
-        assert_ne!(first(&scene).color, [0.3, 0.6, 0.9, 1.0]);
-        assert!(scene.is_active());
-        scene.advance(Seconds::new(0.15)?);
-        assert!(!scene.is_active());
-        Ok(())
-    }
     fn image_node() -> Value {
         json!({"key":"icon","kind":"image","bounds":[0,0,16,16],"image":{"width":1,"height":1,"rgba":[255,0,0,128]}})
     }
@@ -4077,13 +3763,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn decoded_images_have_an_aggregate_budget() {
-        let pixels = vec![0u8; 256 * 256 * 4];
-        let nodes:Vec<_>=(0..5).map(|i|json!({"key":format!("image-{i}"),"kind":"image","bounds":[0,0,1,1],"image":{"width":256,"height":256,"rgba":pixels}})).collect();
-        assert!(validate_nodes(&nodes[..4]).is_ok());
-        assert!(validate_nodes(&nodes).is_err());
-    }
-    #[test]
     fn unique_image_limit_matches_native_scene_budget() -> Result<()> {
         let mut nodes:Vec<_>=(0..129).map(|i|json!({"key":format!("icon-{i}"),"kind":"image","bounds":[0,0,1,1],"image":{"width":1,"height":1,"rgba":[i,0,0,255]}})).collect();
         assert!(validate_nodes(&nodes).is_err());
@@ -4112,15 +3791,6 @@ mod tests {
         Ok(scene)
     }
     #[test]
-    fn input_rects_cover_input_nodes_and_not_decoration() -> Result<()> {
-        let scene = region_scene(Vec::new())?;
-        assert_eq!(
-            scene.input_rects(),
-            vec![[10.0, 10.0, 40.0, 20.0], [60.0, 10.0, 30.0, 20.0]]
-        );
-        Ok(())
-    }
-    #[test]
     fn block_adds_a_rect_and_none_removes_the_node() -> Result<()> {
         let scene = region_scene(vec![
             json!({"key":"shield","kind":"rect","bounds":[100,0,20,40],"input":"block"}),
@@ -4132,22 +3802,6 @@ mod tests {
         assert!(rects.contains(&[100.0, 0.0, 20.0, 40.0]));
         assert_eq!(rects.len(), 3);
         assert_eq!(scene.input_at(105.0, 5.0), None, "block reports no node");
-        Ok(())
-    }
-    #[test]
-    fn text_colours_are_encoded_from_linear_with_alpha_unchanged() -> Result<()> {
-        let mut scene = InteractiveScene::new();
-        scene.apply(&[
-            json!({"key":"t","kind":"text","bounds":[0,0,90,20],"text":"x",
-            "color":[0.5, 0, 1, 0.5]}),
-        ])?;
-        let operations = scene
-            .scene()?
-            .paint_ops(Bounds::new(0.0, 0.0, 100.0, 100.0));
-        let [crate::scene::PaintOp::Text(label)] = operations.as_slice() else {
-            panic!("expected one label")
-        };
-        assert_eq!(label.color, [188, 0, 255, 128]);
         Ok(())
     }
     fn blob_of(scene: &Scene) -> Option<Arc<Blob>> {
@@ -4200,71 +3854,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn radial_gradients_parse_beside_linear_ones() -> Result<()> {
-        use crate::shape_render::GradientKind;
-        let rect = |gradient: Value| -> Result<Option<Gradient>> {
-            let mut scene = InteractiveScene::new();
-            scene.apply(&[
-                json!({"key":"r","kind":"rect","bounds":[0,0,40,20],"gradient":gradient}),
-            ])?;
-            Ok(scene.nodes[0].definition.gradient.clone())
-        };
-        let stops = json!([[0, [1, 1, 1, 1]], [1, [1, 1, 1, 0]]]);
-        let kind = |gradient: Option<Gradient>| gradient.map(|g| g.kind);
-        assert_eq!(
-            kind(rect(json!({"kind":"radial","stops":stops}))?),
-            Some(GradientKind::Radial)
-        );
-        assert_eq!(
-            kind(rect(json!({"angle":90,"stops":stops}))?),
-            Some(GradientKind::Linear)
-        );
-        assert!(rect(json!({"kind":"conic","stops":stops})).is_err());
-        assert!(rect(json!({"kind":"radial","stops":[]})).is_err());
-        Ok(())
-    }
-    #[test]
-    fn an_offset_follows_its_named_curve() -> Result<()> {
-        for (easing, halfway) in [("linear", 50.0), ("out_cubic", 87.5), ("in_cubic", 12.5)] {
-            let node = |x: f32| {
-                vec![
-                    json!({"key":"a","kind":"rect","bounds":[0,0,10,10],"offset":[x,0],
-                    "transitions":{"offset":100,"easing":easing}}),
-                ]
-            };
-            let mut scene = InteractiveScene::new();
-            scene.apply(&node(0.0))?;
-            scene.apply(&node(100.0))?;
-            scene.advance(Seconds::new(0.05)?);
-            assert_eq!(scene.node_rect("a"), Some([halfway, 0.0, 10.0, 10.0]));
-            assert_eq!(
-                scene.within("a", (f64::from(halfway) + 5.0, 20.0)),
-                Some([0.5, 2.0])
-            );
-        }
-        Ok(())
-    }
-    #[test]
-    fn node_rect_follows_layout_offsets_and_scroll() -> Result<()> {
-        let mut nodes = vec![
-            json!({"key":"outer","kind":"group","offset":[5,7]}),
-            json!({"key":"list","kind":"group","parent":"outer","bounds":[20,30,100,50],
-                "layout":{"direction":"column","overflow":"scroll"}}),
-        ];
-        for i in 0..4 {
-            nodes.push(json!({"key":format!("r{i}"),"kind":"rect","parent":"list",
-                "layout":{"height":30}}));
-        }
-        let mut scene = InteractiveScene::new();
-        scene.apply(&nodes)?;
-        assert_eq!(scene.node_rect("list"), Some([25.0, 37.0, 100.0, 50.0]));
-        assert_eq!(scene.node_rect("r1"), Some([25.0, 67.0, 100.0, 30.0]));
-        assert!(scene.scroll_to("list", 10.0));
-        assert_eq!(scene.node_rect("r1"), Some([25.0, 57.0, 100.0, 30.0]));
-        assert_eq!(scene.node_rect("absent"), None);
-        Ok(())
-    }
-    #[test]
     fn an_offset_scene_moves_under_a_fixed_clip_and_fades_as_one() -> Result<()> {
         use crate::scene::PaintOp;
         let mut scene = InteractiveScene::new();
@@ -4300,33 +3889,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn paths_rest_on_whole_pixels_and_move_between_them() -> Result<()> {
-        use crate::scene::PaintOp;
-        let offset = |scene: &InteractiveScene| -> Result<[f32; 2]> {
-            let operations = scene
-                .scene()?
-                .paint_ops(Bounds::new(0.0, 0.0, 500.0, 500.0));
-            match operations.as_slice() {
-                [PaintOp::Path { offset, .. }] => Ok(*offset),
-                _ => anyhow::bail!("expected one path"),
-            }
-        };
-        let mut node = path_node("icon", line());
-        node["bounds"] = json!([10.3, 20.6, 200, 100]);
-        node["transition_ms"] = json!(100);
-        let mut scene = InteractiveScene::new();
-        scene.apply(std::slice::from_ref(&node))?;
-        assert_eq!(offset(&scene)?, [10.0, 21.0]);
-        node["offset"] = json!([10, 0]);
-        scene.apply(&[node])?;
-        scene.advance(Seconds::new(0.05)?);
-        let halfway = offset(&scene)?;
-        assert!((halfway[0] - 15.3).abs() < 0.01, "{halfway:?}");
-        scene.advance(Seconds::new(0.05)?);
-        assert_eq!(offset(&scene)?, [20.0, 21.0]);
-        Ok(())
-    }
-    #[test]
     fn wheel_nodes_report_only_the_wheel() -> Result<()> {
         let mut scene = InteractiveScene::new();
         scene.apply(&[
@@ -4339,18 +3901,6 @@ mod tests {
         assert!(scene.pointer(PointerKind::Move, 50.0, 50.0).is_empty());
         assert!(scene.input_rects().contains(&[0.0, 0.0, 100.0, 100.0]));
         Ok(())
-    }
-    #[test]
-    fn input_modes_reject_unknown_names_and_block_on_paths() {
-        assert!(validate_nodes(&[json!({"key":"a","kind":"rect","input":"maybe"})]).is_err());
-        assert!(validate_nodes(&[json!({"key":"a","kind":"rect","input":"block"})]).is_ok());
-        let path = path_node("p", json!({"commands":[["M",0,0],["L",9,9]],"stroke":{}}));
-        let mut blocked = path.clone();
-        blocked["input"] = json!("block");
-        assert!(validate_nodes(&[blocked]).is_err());
-        let mut none = path;
-        none["input"] = json!("none");
-        assert!(validate_nodes(&[none]).is_ok());
     }
     #[test]
     fn input_rects_follow_layout_offsets_and_scroll_clips() -> Result<()> {

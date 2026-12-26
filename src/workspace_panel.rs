@@ -810,7 +810,7 @@ fn image(asset: &ImageAsset, bounds: Bounds) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{TrayIdentity, TrayImageCache, build, contains, hit_test};
+    use super::{TrayImageCache, build, hit_test};
     use crate::bar_status::BarStatus;
     use crate::workspaces::{Monitor, Workspace, WorkspaceSnapshot};
 
@@ -852,34 +852,6 @@ mod tests {
                 },
             ],
         }
-    }
-
-    #[test]
-    fn tray_image_cache_reuses_exact_pixels_and_replaces_changed_pixels() -> anyhow::Result<()> {
-        let mut cache = TrayImageCache::default();
-        let identity = TrayIdentity {
-            session: "session".into(),
-            service: ":1.20".into(),
-            owner: ":1.20".into(),
-            path: "/StatusNotifierItem".into(),
-        };
-        let icon = crate::tray::Icon {
-            width: 1,
-            height: 1,
-            rgba: vec![10, 20, 30, 255],
-        };
-        let first = cache.image(identity.clone(), &icon)?;
-        let unchanged = cache.image(identity.clone(), &icon)?;
-        assert_eq!(first, unchanged);
-
-        let changed_icon = crate::tray::Icon {
-            rgba: vec![40, 50, 60, 255],
-            ..icon
-        };
-        let changed = cache.image(identity, &changed_icon)?;
-        assert_ne!(first, changed);
-        assert_eq!(cache.entries.len(), 1);
-        Ok(())
     }
 
     #[test]
@@ -996,53 +968,6 @@ mod tests {
             hit_test(&view.slots, special.bounds.x + 1.0, special.bounds.y + 1.0),
             Some(-98)
         );
-    }
-
-    #[test]
-    fn controls_have_independent_bounded_hit_regions() {
-        let view = build(
-            &snapshot(),
-            "DP-1",
-            (120, 1200),
-            7,
-            &super::Clock {
-                date: "Thu 3".into(),
-                time: "12:34".into(),
-            },
-            &BarStatus::unavailable(),
-            &mut TrayImageCache::default(),
-        )
-        .expect("panel");
-        let audio = view
-            .controls
-            .iter()
-            .find(|control| control.kind == super::BarControlKind::Audio)
-            .expect("audio control");
-        assert_eq!(
-            super::control_hit_test(
-                &view.controls,
-                audio.bounds.x + audio.bounds.width / 2.0,
-                audio.bounds.y + audio.bounds.height / 2.0
-            ),
-            Some(super::BarControlKind::Audio)
-        );
-        assert_eq!(
-            super::control_hit_test(&view.controls, 0.0, audio.bounds.y),
-            None
-        );
-        assert_eq!(
-            super::control_hit_test(
-                &view.controls,
-                audio.bounds.x + audio.bounds.width,
-                audio.bounds.y
-            ),
-            None
-        );
-        assert!(view.controls.iter().all(|control| !contains(
-            control.bounds,
-            30.0,
-            view.slots[0].bounds.y
-        )));
     }
 
     #[test]

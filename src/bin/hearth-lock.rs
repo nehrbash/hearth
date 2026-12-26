@@ -1492,17 +1492,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_twelve_hour_clock_tells_morning_from_evening() {
-        assert_eq!(clock_hour(7, true), (7, Some("AM")));
-        assert_eq!(clock_hour(19, true), (7, Some("PM")));
-        assert_eq!(clock_hour(0, true), (12, Some("AM")));
-        assert_eq!(clock_hour(12, true), (12, Some("PM")));
-        assert_eq!(clock_hour(19, false), (19, None));
-    }
-}

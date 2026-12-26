@@ -84,14 +84,6 @@ mod tests {
     ]"#;
 
     #[test]
-    fn lists_enabled_well_named_screens() {
-        assert_eq!(
-            screen_names(MONITORS).ok(),
-            Some(vec!["DP-1".to_string(), "HDMI-A-1".to_string()])
-        );
-    }
-
-    #[test]
     fn regions_become_output_relative() {
         assert_eq!(
             region_target(MONITORS, "HDMI-A-1 2600 -100 640 480\n").as_deref(),

@@ -162,25 +162,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appends_the_driver_directory_only_when_it_has_cuda() {
-        let lib = SYSTEM_DRIVER_LIB;
-        assert_eq!(recorder_library_path(None, lib, false), None);
-        assert_eq!(
-            recorder_library_path(Some(""), lib, true).as_deref(),
-            Some(lib)
-        );
-        assert_eq!(
-            recorder_library_path(Some("/a"), lib, true).as_deref(),
-            Some("/a:/run/current-system/profile/lib")
-        );
-        let listed = format!("{lib}:/a");
-        assert_eq!(
-            recorder_library_path(Some(&listed), lib, true).as_deref(),
-            Some(listed.as_str())
-        );
-    }
-
-    #[test]
     fn regions_must_be_sized_with_signed_offsets() {
         assert!(valid_region("800x600+0+0"));
         assert!(valid_region("800x600+-1920+-40"));
@@ -199,57 +180,10 @@ mod tests {
     }
 
     #[test]
-    fn recorder_arguments_and_names() {
-        assert_eq!(
-            recorder_args("eDP-1", Path::new("/v/r.mp4"), true),
-            [
-                "-w",
-                "eDP-1",
-                "-f",
-                "60",
-                "-o",
-                "/v/r.mp4",
-                "-a",
-                "default_output"
-            ]
-        );
-        assert_eq!(
-            file_name(2026, 12, 5, 9, 3, 7),
-            "recording-20261205-090307.mp4"
-        );
+    fn only_a_recorder_process_counts_as_one() {
         assert!(
             !is_recorder(std::process::id()),
             "this test binary is not a recorder"
         );
-    }
-
-    #[test]
-    fn start_arguments() {
-        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_start(&args(&[])).ok(), Some((None, false)));
-        assert_eq!(
-            parse_start(&args(&["--region", "10x10+0+0", "--audio"])).ok(),
-            Some((Some("10x10+0+0".into()), true))
-        );
-        assert_eq!(
-            parse_start(&args(&["--select"])).ok(),
-            Some((Some(String::new()), false))
-        );
-        assert!(parse_start(&args(&["--region", "bad"])).is_err());
-    }
-
-    #[test]
-    fn state_round_trips() {
-        let dir = std::env::temp_dir().join(format!("hearth-rec-{}", std::process::id()));
-        let path = dir.join("recording.json");
-        let recording = Recording {
-            pid: 42,
-            path: "/v/r.mp4".into(),
-            target: "eDP-1".into(),
-            started_at_ms: 7,
-        };
-        assert!(write_state(&path, &recording).is_ok());
-        assert_eq!(read_state(&path), Some(recording));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

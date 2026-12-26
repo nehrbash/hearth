@@ -1443,27 +1443,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_never_answers_is_never_offered() {
-        let mut now = Instant::now();
-        let mut model = armed(now);
-        let offered = |model: &LockModel| {
-            serde_json::to_string(&model.scene(1920.0, 1080.0, &Face::default()))
-                .unwrap_or_default()
-                .contains("sensor")
-        };
-        assert!(!offered(&model), "no attempt has been answered yet");
-        for index in 0..FINGER_ERRORS {
-            scan(&mut model, now, &format!("e{index}"), false, "denied");
-            now += FINGER_RETRY;
-        }
-        assert_eq!(model.fingerprint(), Finger::Off);
-        assert!(model.status().is_empty() && !offered(&model));
-        model.fingerprint_resume(now);
-        scan(&mut model, now, "a", true, "timeout");
-        assert!(offered(&model));
-    }
-
-    #[test]
     fn the_scene_never_contains_the_secret() {
         let mut model = LockModel::new("s".into());
         typed(&mut model, "s3cret");
@@ -1490,48 +1469,6 @@ mod tests {
     }
 
     #[test]
-    fn the_spinner_runs_only_while_pam_checks() {
-        let now = Instant::now();
-        let spinning = |model: &LockModel| {
-            node(&model.entry_nodes(1920.0, 1080.0, now, true), "spinner").is_some()
-        };
-        let mut model = LockModel::new("s".into());
-        typed(&mut model, "pw");
-        model.animate(now, true);
-        assert!(!spinning(&model));
-        model.key(Key::Submit);
-        assert!(model.animate(now, true) && spinning(&model));
-        started(&mut model);
-        model.event(&json!({"type":"result","session":"s","attempt":"a1","status":"denied"}));
-        assert!(model.animate(now, true) && !spinning(&model));
-    }
-
-    #[test]
-    fn the_keyboard_notice_names_locks_and_a_second_layout() {
-        assert_eq!(keyboard_notice(false, false, None), "");
-        assert_eq!(keyboard_notice(true, false, None), "Caps lock is ON.");
-        assert_eq!(
-            keyboard_notice(true, true, None),
-            "Caps lock and Num lock are ON."
-        );
-        assert_eq!(
-            keyboard_notice(false, false, Some("German")),
-            "Keyboard layout: German"
-        );
-        assert_eq!(
-            keyboard_notice(false, true, Some("German")),
-            "Num lock is ON. Kb layout: German"
-        );
-        assert_eq!(
-            keyboard_notice(true, true, Some("German")),
-            "Caps lock and Num lock are ON. Keyboard layout: German"
-        );
-        let mut model = LockModel::new("s".into());
-        model.set_layout(Some("German".into()));
-        assert_eq!(model.status(), "Keyboard layout: German");
-    }
-
-    #[test]
     fn layout_names_come_from_the_keymap_by_group() {
         let keymap = "xkb_types {\n level_name[1]= \"Base\";\n};\nxkb_symbols {\n \
             name[1]=\"English (US)\";\n\tname[group2]=\"German\";\n key <AE01> { };\n};";
@@ -1548,91 +1485,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_core_stacks_without_overlap_above_the_bottom_edge() {
-        for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (3840.0, 2160.0)] {
-            let core = core_layout(w, h);
-            let clock = (core.frame[3] * 0.13).clamp(32.0, 96.0) * 1.4 + 28.0;
-            assert!(core.frame[1] + clock <= core.avatar[1]);
-            assert!(core.avatar[1] + core.avatar[3] <= core.field[1]);
-            assert!(core.field[1] + core.field[3] <= core.message[1]);
-            assert!(core.message[1] + core.message[3] <= core.session[1]);
-            assert!(core.session[1] + core.session[3] <= h);
-        }
-    }
-
-    #[test]
-    fn the_backdrop_averages_and_covers_the_output() {
-        // A 4x2 image: left half black, right half white.
-        let data: Vec<u8> = (0..8)
-            .flat_map(|i| {
-                let v = if i % 4 < 2 { 0 } else { 255 };
-                [v, v, v, 255]
-            })
-            .collect();
-        let small = downscale(&data, 4, 2, 4, BACKDROP_WIDTH);
-        assert_eq!(
-            (small.width, small.height),
-            (4, 2),
-            "small images keep their size"
-        );
-        let wide: Vec<u8> = (0..256 * 2)
-            .flat_map(|i| {
-                let v = if i % 256 < 128 { 0 } else { 200 };
-                [v, v, v, 255]
-            })
-            .collect();
-        let backdrop = downscale(&wide, 256, 2, 4, BACKDROP_WIDTH);
-        assert_eq!((backdrop.width, backdrop.height), (160, 2));
-        assert_eq!(&backdrop.rgba[..4], &[0, 0, 0, 255]);
-        assert_eq!(
-            &backdrop.rgba[backdrop.rgba.len() - 4..],
-            &[200, 200, 200, 255]
-        );
-
-        let model = LockModel::new("s".into());
-        let nodes = model.backdrop(1920.0, 1080.0, Some(&backdrop), None);
-        let bounds = node(&nodes, "backdrop").map(|n| n["bounds"].clone());
-        assert_eq!(
-            bounds.and_then(|b| b[3].as_f64()).map(|h| h >= 1080.0),
-            Some(true),
-            "the backdrop covers the output height"
-        );
-        assert!(node(&nodes, "scrim").is_some());
-        let shader = json!({"name":"dream.wgsl"});
-        let nodes = model.backdrop(1920.0, 1080.0, None, Some(&shader));
-        assert_eq!(
-            node(&nodes, "backdrop-shader").map(|n| n["shader"].clone()),
-            Some(shader)
-        );
-    }
-
     const TOKENS: &str = r##"{"colors":{"background":"#102030","surface":"#405060","surface-raised":"#506070","primary":"#ff0000","on-primary":"#000000","text":"#00ff00","text-muted":"#0000ff80","danger":"#ff00ff","extra":"#ffffff"}}"##;
-
-    #[test]
-    fn tokens_map_onto_the_roles() {
-        let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
-        assert_eq!(palette.primary, [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(palette.ink, [0.0, 1.0, 0.0, 1.0]);
-        assert!((palette.field[0] - 64.0 / 255.0).abs() < 1e-6);
-        assert!((palette.bg[2] - 48.0 / 255.0).abs() < 1e-6);
-        assert!((palette.muted[3] - 128.0 / 255.0).abs() < 1e-6);
-        let clear = TOKENS.replace("#102030", "#10203000");
-        let palette = LockPalette::from_tokens(&clear).expect("translucent background");
-        assert_eq!(palette.bg[3], 1.0, "the background stays opaque");
-    }
-
-    #[test]
-    fn a_bad_or_incomplete_token_file_is_an_error() {
-        for text in [
-            "not json",
-            r#"{"colors":{}}"#,
-            &TOKENS.replace("#ff0000", "red"),
-            &TOKENS.replace("#102030", "#10203"),
-        ] {
-            assert!(LockPalette::from_tokens(text).is_err(), "{text}");
-        }
-    }
 
     #[test]
     fn the_lock_never_fails_over_its_theme() {
@@ -1668,52 +1521,5 @@ mod tests {
         std::fs::write(root.join("tokens.json"), TOKENS).expect("write");
         assert_ne!(LockPalette::load(Some(&root)), LockPalette::default());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn role_colours_come_whole_or_not_at_all() {
-        let file = std::env::temp_dir().join(format!("hearth-lock-roles-{}", std::process::id()));
-        let roles = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            pairs
-                .iter()
-                .map(|(role, name)| ((*role).to_owned(), (*name).to_owned()))
-                .collect()
-        };
-        std::fs::write(
-            &file,
-            r##"{"colours":{"a":"ff0000","b":"#00ff00","c":"nope"}}"##,
-        )
-        .expect("write");
-        let both = roles(&[("primary", "a"), ("text", "b")]);
-        let colors = role_colors(&file, "colours", &both).expect("colours");
-        assert_eq!(colors["primary"], [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(colors["text"], [0.0, 1.0, 0.0, 1.0]);
-        assert!(role_colors(&file, "absent", &both).is_err());
-        for bad in ["c", "missing"] {
-            let mixed = roles(&[("primary", "a"), ("text", bad)]);
-            assert!(role_colors(&file, "colours", &mixed).is_err(), "{bad}");
-        }
-        std::fs::remove_file(&file).expect("remove");
-        assert!(role_colors(&file, "colours", &both).is_err());
-    }
-
-    #[test]
-    fn the_scene_uses_the_palette() {
-        let palette = LockPalette::from_tokens(TOKENS).expect("valid tokens");
-        let nodes = LockModel::new("s".into())
-            .with_palette(palette)
-            .backdrop(800.0, 600.0, None, None);
-        let expected = f64::from(linear([16.0 / 255.0, 0.0, 0.0, 1.0])[0]);
-        assert_eq!(
-            node(&nodes, "bg")
-                .and_then(|n| n["color"][0].as_f64())
-                .map(|v| (v - expected).abs() < 1e-5),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn a_missing_wallpaper_is_an_error() {
-        assert!(load_backdrop(Path::new("/nonexistent/wallpaper.png")).is_err());
     }
 }

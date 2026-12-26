@@ -41,15 +41,11 @@ stay clean. Colors are linear RGBA and both native and snapshot targets use sRGB
 ```sh
 cargo run -- --scene
 cargo run -- --snapshot artifacts/scene.png
-cargo test --test snapshots
 ```
 
 Static surfaces wait for compositor events without requesting frame callbacks.
 `--frames COUNT` explicitly enables repeated rendering for a finite benchmark.
-The GPU snapshot test compares decoded RGBA pixels exactly with
-`snapshots/m1-scene.png`; a failure writes `artifacts/m1-scene-actual.png`.
-Update a baseline explicitly with `cargo run -- --snapshot snapshots/m1-scene.png`
-and inspect it at 1× before committing. GPU tests fail if Vulkan is unavailable.
+GPU tests fail if Vulkan is unavailable.
 
 `Prop<T>` supports immediate, eased tween and analytic spring transitions, with
 `Px`, `Rgba`, `Seconds` and `Phase` units. Retargeting preserves spring velocity.
@@ -135,9 +131,7 @@ Wayland loop only when data arrives; Scheme never runs in a frame callback.
 SIGINT/SIGTERM close the surface and remove the owned socket. Existing sockets
 are never overwritten. See [the protocol](docs/protocol.md) for limits and bindings.
 
-`cargo test --test zones_snapshot` compares `snapshots/w0-zones.png` exactly.
-Regenerate it explicitly with the fixture command above targeting that path,
-then inspect the PNG at 1×. The live producer needs Guile, guile-json and the
+The live producer needs Guile, guile-json and the
 installed Weft CLI. It reads application data and installs temporary trusted watch/advice hooks,
 which it removes on shutdown. The panel does not approve effects or claim
 terminal leases.

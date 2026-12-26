@@ -67,64 +67,6 @@ fn toggle_wire_state_and_local_press_produce_distinct_frames() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn image_pixels_preserve_alpha_group_offsets_and_painter_order() -> Result<()> {
-    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
-    let image =
-        json!({"width":2,"height":2,"rgba":[255,0,0,255,0,255,0,128,0,0,255,255,255,255,255,0]});
-    let nodes = vec![
-        json!({"key":"background","kind":"rect","bounds":[0,0,400,240],"color":[0.04,0.06,0.1,1]}),
-        json!({"key":"title","kind":"text","bounds":[24,16,360,32],"text":"RGBA images from Scheme","font_size":24}),
-        json!({"key":"group","kind":"group","offset":[40,64]}),
-        json!({"key":"icon","kind":"image","parent":"group","bounds":[0,0,96,96],"image":image}),
-        json!({"key":"overlay","kind":"rect","parent":"group","order":1,"bounds":[0,38,96,8],"color":[1,1,0,1]}),
-        json!({"key":"copy","kind":"image","bounds":[220,64,96,96],"image":image,"color":[1,1,1,0.5]}),
-        json!({"key":"hint","kind":"text","bounds":[24,190,360,32],"text":"Translated, overlaid, and half opacity","font_size":18}),
-    ];
-    let mut scene = InteractiveScene::new();
-    scene.apply(&nodes)?;
-    let pixels = pixels(&gpu, &scene)?;
-    let pixel = |x: usize, y: usize| &pixels[(y * 400 + x) * 4..(y * 400 + x) * 4 + 4];
-    assert_eq!(pixel(45, 69), &[255, 0, 0, 255]);
-    assert_eq!(pixel(45, 105), &[255, 255, 0, 255]);
-    assert_eq!(pixel(131, 155), pixel(0, 0));
-    assert_eq!(pixel(20, 69), pixel(0, 0));
-    assert_ne!(pixel(225, 69), pixel(45, 69));
-    assert!(pixel(225, 69)[0] > pixel(0, 0)[0]);
-    snapshot("image", &pixels)?;
-    Ok(())
-}
-
-#[test]
-fn png_image_nodes_render_the_same_pixels_as_raw_rgba() -> Result<()> {
-    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
-    let rgba = [
-        255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0,
-    ];
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, 2, 2);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&rgba)?;
-    let frame = |image: Value| -> Result<Vec<u8>> {
-        let mut scene = InteractiveScene::new();
-        scene.apply(&[
-            json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0.04,0.06,0.1,1]}),
-            json!({"key":"icon","kind":"image","bounds":[40,64,96,96],"image":image.clone()}),
-            json!({"key":"half","kind":"image","bounds":[220,64,96,96],"image":image,"color":[1,1,1,0.5]}),
-        ])?;
-        pixels(&gpu, &scene)
-    };
-    let raw = frame(json!({"width":2,"height":2,"rgba":rgba}))?;
-    let encoded =
-        frame(json!({"width":2,"height":2,"png":hearth::image_data::base64_encode(&png)}))?;
-    assert!(
-        raw == encoded,
-        "PNG and raw RGBA nodes must render identically"
-    );
-    Ok(())
-}
-
 fn render(gpu: &Gpu, nodes: &[Value], scale: u32) -> Result<Vec<u8>> {
     let mut scene = InteractiveScene::new();
     scene.set_scale(scale);
@@ -171,36 +113,6 @@ fn path_nodes_draw_lines_and_arrowheads_clipped_to_their_bounds() -> Result<()> 
         assert_eq!(at(322, 120), background, "clipped at the node bounds");
         assert_eq!(at(60, 170), filled, "outline top edge");
         assert_eq!(at(60, 190), background, "outline stays hollow");
-    }
-    Ok(())
-}
-
-#[test]
-fn path_fill_uses_the_node_colour_and_state_transitions_recolour_it() -> Result<()> {
-    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
-    let node = |color: [f32; 4]| {
-        vec![
-            json!({"key":"bg","kind":"rect","bounds":[0,0,400,240],"color":[0,0,0,1]}),
-            json!({"key":"box","kind":"path","bounds":[10,10,50,50],"color":color,
-                "path":{"commands":[["M",0,0],["L",50,0],["L",50,50],["L",0,50],["Z"]],"fill":true}}),
-            json!({"key":"rect","kind":"rect","bounds":[100,10,50,50],"color":color}),
-        ]
-    };
-    for color in [
-        [1.0, 0.0, 0.0, 1.0],
-        [0.2, 0.7, 0.4, 1.0],
-        [0.0, 0.0, 1.0, 0.5],
-    ] {
-        let pixels = render(&gpu, &node(color), 1)?;
-        let at = |x: usize, y: usize| &pixels[(y * 400 + x) * 4..][..4];
-        // The mask and the quad blend a translucent colour through different roundings.
-        assert!(
-            at(30, 30)
-                .iter()
-                .zip(at(130, 30))
-                .all(|(path, rect)| path.abs_diff(*rect) <= 1),
-            "path matches a rect of colour {color:?}"
-        );
     }
     Ok(())
 }

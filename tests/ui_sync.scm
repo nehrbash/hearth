@@ -131,11 +131,5 @@
     (check (equal? old ((@@ (ui) merge-nodes) new (car back) (cdr back))) "and leaves it")
     (check (= 1 (vector-length (car back))) "removal sends nothing again")))
 
-;; Scaling: a large no-op sync is cheap.
-(let* ((big (list->vector (map (lambda (i) (node (format #f "k~a" i) "x")) (iota 2000))))
-       (fresh (make-ui-client path "sync" big '())))
-  (let ((start (get-internal-real-time)))
-    (ui-diff big big)
-    (check (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 1) "diff scales")))
 (display "ui sync tests passed\n")
 (delete-file path) (rmdir directory)

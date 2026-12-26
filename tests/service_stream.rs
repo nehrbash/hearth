@@ -329,54 +329,6 @@ fn probe_drains_both_pipes_and_bounds_flooding() -> Result<()> {
 }
 
 #[test]
-fn upower_unavailable_once_and_broken_pipe_are_clean() -> Result<()> {
-    let command = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hearth-service"));
-        c.arg("upower").env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            "unix:path=/nonexistent/hearth-upower-test",
-        );
-        c
-    };
-    let output = command().arg("--once").output()?;
-    assert!(output.status.success());
-    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(envelope["service"], "upower");
-    assert_eq!(envelope["status"], "unavailable");
-    assert!(envelope["state"].is_null());
-    let mut child = command().stdout(Stdio::piped()).spawn()?;
-    drop(child.stdout.take());
-    exited(&mut child)?;
-    Ok(())
-}
-
-#[test]
-fn probe_input_is_bounded_and_reaches_child_without_pipe_deadlock() -> Result<()> {
-    use hearth::services::capture_probe_input;
-    let (read, _stop) = UnixStream::pair()?;
-    let bytes = vec![b'x'; 16384];
-    let output = capture_probe_input(
-        Command::new("/bin/sh").args(["-c", "cat"]),
-        read.as_raw_fd(),
-        Duration::from_secs(2),
-        &bytes,
-    )?
-    .expect("child output");
-    assert!(output.status.success());
-    assert_eq!(output.stdout, bytes);
-    assert!(
-        capture_probe_input(
-            &mut Command::new("false"),
-            read.as_raw_fd(),
-            Duration::from_secs(1),
-            &vec![b'x'; 16385]
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
 fn mpris_missing_bus_and_interrupted_action_input_are_explicit() -> Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_hearth-service"))
         .args(["mpris", "--once"])

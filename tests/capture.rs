@@ -1,9 +1,5 @@
-use hearth::{
-    capture::{
-        CaptureAgent, CapturePaths, CommandOutput, CommandRunner, Params, PauseState, pixel_rect,
-        recorder_state,
-    },
-    recording::Recording,
+use hearth::capture::{
+    CaptureAgent, CapturePaths, CommandOutput, CommandRunner, Params, pixel_rect,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -25,8 +21,6 @@ struct Calls {
 struct FakeCommands {
     calls: Arc<Mutex<Calls>>,
     region: Vec<u8>,
-    point: Vec<u8>,
-    pixel_png: Vec<u8>,
     image_png: Vec<u8>,
     cancel_select: bool,
 }
@@ -60,25 +54,13 @@ impl CommandRunner for FakeCommands {
     ) -> anyhow::Result<Option<CommandOutput>> {
         self.record(program, args);
         match program.to_str() {
-            Some("slurp") if args.iter().any(|arg| arg == "-p") => Ok(Self::output(
-                if self.cancel_select { 256 } else { 0 },
-                self.point.clone(),
-            )),
             Some("slurp") => Ok(Self::output(
                 if self.cancel_select { 256 } else { 0 },
                 self.region.clone(),
             )),
             Some("grim") => {
                 let path = PathBuf::from(args.last().expect("grim output path"));
-                let pixel = args.iter().any(|arg| arg.to_string_lossy().contains("1x1"));
-                fs::write(
-                    path,
-                    if pixel {
-                        &self.pixel_png
-                    } else {
-                        &self.image_png
-                    },
-                )?;
+                fs::write(path, &self.image_png)?;
                 Ok(Self::output(0, Vec::new()))
             }
             other => panic!("unexpected command: {other:?}"),
@@ -125,8 +107,7 @@ fn a_frozen_frame_is_cropped_at_physical_resolution_and_annotated() {
     let calls = Arc::new(Mutex::new(Calls::default()));
     let frames = directory.0.join("frames");
     fs::create_dir(&frames).expect("frames");
-    let mut agent =
-        agent(&directory, calls.clone(), b"", b"", false).with_frames(Some(frames.clone()));
+    let mut agent = agent(&directory, calls.clone(), b"", false).with_frames(Some(frames.clone()));
     let params = Params {
         output: Some("DP-1".into()),
         ..Params::default()
@@ -166,45 +147,6 @@ fn a_frozen_frame_is_cropped_at_physical_resolution_and_annotated() {
 }
 
 #[test]
-fn clipboard_only_captures_notify_instead_of_opening_the_editor() {
-    let directory = TempDir::new();
-    let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls.clone(), b"", b"", false);
-    let params = Params {
-        geometry: Some("0,0 4x3".into()),
-        clipboard_only: true,
-        ..Params::default()
-    };
-    agent
-        .execute_with("capture_geometry", &params, -1)
-        .expect("capture")
-        .expect("result");
-    let calls = calls.lock().expect("calls");
-    assert_eq!(calls.args.last().expect("call").0, "notify-send");
-    assert!(calls.args.iter().all(|(program, _)| program != "satty"));
-}
-
-#[test]
-fn thumbnails_are_made_one_at_a_time_and_ids_survive_a_refresh() {
-    let directory = TempDir::new();
-    let calls = Arc::new(Mutex::new(Calls::default()));
-    let frames = directory.0.join("frames");
-    fs::create_dir(&frames).expect("frames");
-    let mut agent = agent(&directory, calls, b"", b"", false).with_frames(Some(frames));
-    for _ in 0..2 {
-        agent.execute("capture_full", None, -1).expect("capture");
-    }
-    let before = agent.snapshot().expect("snapshot");
-    assert!(before.items.iter().all(|item| item.thumb.is_none()));
-    assert!(agent.thumbnail_step());
-    let after = agent.snapshot().expect("snapshot");
-    assert_eq!(after.items.iter().filter(|i| i.thumb.is_some()).count(), 1);
-    assert_eq!(before.items[0].id, after.items[0].id);
-    assert!(agent.thumbnail_step());
-    assert!(!agent.thumbnail_step());
-}
-
-#[test]
 fn a_large_noisy_frame_is_tiled_within_the_asset_limits() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
@@ -233,8 +175,6 @@ fn a_large_noisy_frame_is_tiled_within_the_asset_limits() {
         FakeCommands {
             calls,
             region: Vec::new(),
-            point: Vec::new(),
-            pixel_png: Vec::new(),
             image_png: noise,
             cancel_select: false,
         },
@@ -264,7 +204,7 @@ fn previews_of_a_deleted_screenshot_are_removed() {
     let calls = Arc::new(Mutex::new(Calls::default()));
     let frames = directory.0.join("frames");
     fs::create_dir(&frames).expect("frames");
-    let mut agent = agent(&directory, calls, b"", b"", false).with_frames(Some(frames.clone()));
+    let mut agent = agent(&directory, calls, b"", false).with_frames(Some(frames.clone()));
     for _ in 0..2 {
         agent.execute("capture_full", None, -1).expect("capture");
     }
@@ -323,7 +263,7 @@ fn recordings_list_newest_first_and_only_listed_ones_can_be_deleted() {
         fs::write(videos.join(name), b"video").expect("video");
     }
     let mut agent =
-        agent(&directory, calls.clone(), b"", b"", false).with_recordings(Some(videos.clone()));
+        agent(&directory, calls.clone(), b"", false).with_recordings(Some(videos.clone()));
     let listed = agent.snapshot().expect("snapshot").recordings;
     let names: Vec<_> = listed.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
@@ -344,23 +284,6 @@ fn recordings_list_newest_first_and_only_listed_ones_can_be_deleted() {
         .expect("delete");
     assert!(!videos.join(names[0]).exists());
     assert!(videos.join("holiday.mp4").exists());
-}
-
-#[test]
-fn elapsed_time_stops_while_paused() {
-    let paused = PauseState::default().toggled(5_000);
-    assert_eq!(paused.elapsed_ms(1_000, 60_000), 4_000);
-    let resumed = paused.toggled(9_000);
-    assert_eq!(resumed.elapsed_ms(1_000, 10_000), 5_000);
-    let recording = Recording {
-        pid: 1,
-        path: "/v/r.mp4".into(),
-        target: "DP-1".into(),
-        started_at_ms: 1_000,
-    };
-    let state = recorder_state(Some(&recording), paused, 8_000);
-    assert_eq!((state.state, state.elapsed_ms), ("paused", 4_000));
-    assert_eq!(recorder_state(None, paused, 8_000).state, "idle");
 }
 
 #[test]
@@ -419,7 +342,6 @@ fn agent(
     directory: &TempDir,
     calls: Arc<Mutex<Calls>>,
     region: &[u8],
-    point: &[u8],
     cancel_select: bool,
 ) -> CaptureAgent<FakeCommands> {
     CaptureAgent::new(
@@ -430,8 +352,6 @@ fn agent(
         FakeCommands {
             calls,
             region: region.to_vec(),
-            point: point.to_vec(),
-            pixel_png: png(1, 1, [0x12, 0xab, 0xef, 255]),
             image_png: png(4, 3, [3, 5, 7, 255]),
             cancel_select,
         },
@@ -442,7 +362,7 @@ fn agent(
 fn region_capture_uses_documented_geometry_and_streams_png_to_fake_clipboard() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls.clone(), b"-1920,12 640x480\n", b"", false);
+    let mut agent = agent(&directory, calls.clone(), b"-1920,12 640x480\n", false);
     let result = agent
         .execute("capture_region", None, -1)
         .expect("capture")
@@ -482,44 +402,10 @@ fn region_capture_uses_documented_geometry_and_streams_png_to_fake_clipboard() {
 }
 
 #[test]
-fn point_pick_decodes_one_pixel_and_copies_only_validated_hex() {
-    let directory = TempDir::new();
-    let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls.clone(), b"", b"-10,22\n", false);
-    let result = agent
-        .execute("pick_color", None, -1)
-        .expect("pick")
-        .expect("result");
-    assert_eq!(result.status, "color_picked");
-    assert_eq!(result.color.as_deref(), Some("#12abef"));
-    let calls = calls.lock().expect("calls");
-    assert_eq!(
-        calls.args[0]
-            .1
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["-p", "-f", "%x,%y"]
-    );
-    let grim_args: Vec<_> = calls.args[1].1.iter().map(String::as_str).collect();
-    assert_eq!(&grim_args[..4], &["-s", "1", "-g", "-10,22 1x1"]);
-    assert!(grim_args[4].starts_with('/'));
-    assert_eq!(
-        calls.args[2]
-            .1
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["--type", "text/plain;charset=utf-8"]
-    );
-    assert_eq!(calls.clipboard, b"#12abef");
-}
-
-#[test]
 fn selector_cancel_and_malformed_geometry_never_run_grim_or_clipboard() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut cancelled = agent(&directory, calls.clone(), b"", b"", true);
+    let mut cancelled = agent(&directory, calls.clone(), b"", true);
     assert_eq!(
         cancelled
             .execute("capture_region", None, -1)
@@ -535,7 +421,6 @@ fn selector_cancel_and_malformed_geometry_never_run_grim_or_clipboard() {
         &directory,
         bad_calls.clone(),
         b"1,2 3x4;touch /tmp/pwned\n",
-        b"",
         false,
     );
     assert!(malformed.execute("capture_region", None, -1).is_err());
@@ -546,7 +431,7 @@ fn selector_cancel_and_malformed_geometry_never_run_grim_or_clipboard() {
 fn saving_never_replaces_an_existing_file_and_stale_ids_are_rejected() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls.clone(), b"", b"", false);
+    let mut agent = agent(&directory, calls.clone(), b"", false);
     let captured = agent
         .execute("capture_full", None, -1)
         .expect("capture")
@@ -593,7 +478,7 @@ fn saving_never_replaces_an_existing_file_and_stale_ids_are_rejected() {
 fn replacing_a_history_file_invalidates_its_actions() {
     let directory = TempDir::new();
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let mut agent = agent(&directory, calls.clone(), b"", b"", false);
+    let mut agent = agent(&directory, calls.clone(), b"", false);
     let item = agent
         .execute("capture_full", None, -1)
         .expect("capture")

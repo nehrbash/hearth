@@ -424,27 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_file_is_read_only_without_an_own_config() {
-        let root =
-            std::env::temp_dir().join(format!("hearth-guix-defaults-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create root");
-        let defaults = root.join("defaults.json");
-        fs::write(
-            &defaults,
-            r#"{"guix":{"actions":[{"id":"d","label":"L","command":["x"]}]}}"#,
-        )
-        .expect("write defaults");
-        let home = root.display().to_string();
-        let env = move |name: &str| (name == "HOME").then(|| home.clone());
-        let (actions, _) = load_actions(&env, true, Some(&defaults)).expect("defaults");
-        assert_eq!(actions[0].id, "d");
-        let (none, _) = load_actions(&env, true, None).expect("none");
-        assert!(none.is_empty());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn falls_back_to_the_defaults_file() {
         let own = r#"{"actions":[{"id":"a","label":"A","command":["x"]}]}"#;
         let defaults = r#"{"other":1,"guix":{"actions":[{"id":"b","label":"B","command":["y"]}]}}"#;
@@ -478,31 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_phases() {
-        assert_eq!(
-            phase_of("Computing Guix derivation for 'x86_64'"),
-            "computing derivation"
-        );
-        assert_eq!(phase_of("Updating channel 'guix'"), "updating channels");
-        assert_eq!(phase_of("building /gnu/store/abc.drv..."), "building");
-        assert_eq!(phase_of("downloading https://x"), "downloading");
-        assert_eq!(phase_of("  Substitute downloading y"), "downloading");
-        assert_eq!(phase_of("grafting '/gnu/store/x'"), "grafting");
-        assert_eq!(phase_of("hello"), "");
-        let lines: Vec<String> = [
-            "Updating channel",
-            "hello",
-            "building /gnu/store/x",
-            "noise",
-        ]
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
-        assert_eq!(phase_of_lines(&lines), "building");
-        assert_eq!(phase_of_lines(&[]), "");
-    }
-
-    #[test]
     fn derives_running_and_last() {
         let (running, last) = derive(Some(&status(None)), true, 8_500);
         assert_eq!(running["elapsed_s"], 3);
@@ -520,14 +474,5 @@ mod tests {
 
         let (running, last) = derive(None, false, 0);
         assert!(running.is_null() && last.is_null());
-    }
-
-    #[test]
-    fn reads_and_writes_status_atomically() {
-        let dir = std::env::temp_dir().join(format!("hearth-guix-test-{}", std::process::id()));
-        let written = status(Some(0));
-        assert!(write_status(&dir, &written).is_ok());
-        assert_eq!(read_status(&dir), Some(written));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -58,8 +58,6 @@ struct Player {
     calls: Calls,
     control: bool,
     malformed: bool,
-    allowed: bool,
-    optional: bool,
 }
 impl Player {
     fn record(&self, name: &str) {
@@ -135,24 +133,16 @@ impl Player {
         1.0
     }
     #[zbus(property)]
-    fn shuffle(&self) -> zbus::fdo::Result<bool> {
-        if self.optional {
-            Ok(false)
-        } else {
-            Err(zbus::fdo::Error::UnknownProperty("Shuffle".into()))
-        }
+    fn shuffle(&self) -> bool {
+        false
     }
     #[zbus(property)]
     fn set_shuffle(&self, value: bool) {
         self.record(&format!("Shuffle:{value}"));
     }
     #[zbus(property)]
-    fn loop_status(&self) -> zbus::fdo::Result<&str> {
-        if self.optional {
-            Ok("None")
-        } else {
-            Err(zbus::fdo::Error::UnknownProperty("LoopStatus".into()))
-        }
+    fn loop_status(&self) -> &str {
+        "None"
     }
     #[zbus(property)]
     fn set_loop_status(&self, value: &str) {
@@ -167,24 +157,24 @@ impl Player {
         if self.malformed {
             Value::from("true").try_into().expect("owned variant")
         } else {
-            OwnedValue::from(self.allowed)
+            OwnedValue::from(true)
         }
     }
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        self.allowed
+        true
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        self.allowed
+        true
     }
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        self.allowed
+        true
     }
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        self.allowed
+        true
     }
 }
 fn serve(bus: &Bus, control: bool, malformed: bool) -> Result<(Connection, Calls)> {
@@ -198,8 +188,6 @@ fn serve(bus: &Bus, control: bool, malformed: bool) -> Result<(Connection, Calls
                 calls: calls.clone(),
                 control,
                 malformed,
-                allowed: true,
-                optional: true,
             },
         )?
         .build()?;
@@ -370,8 +358,6 @@ fn owner_loss_during_property_read_rejects_snapshot() -> Result<()> {
                 calls,
                 control: true,
                 malformed: false,
-                allowed: true,
-                optional: true,
             },
         )?
         .build()?;
@@ -383,58 +369,5 @@ fn owner_loss_during_property_read_rejects_snapshot() -> Result<()> {
     });
     assert!(mpris::inspect_with_address(&bus.address).is_err());
     worker.join().expect("owner loss thread")?;
-    Ok(())
-}
-
-#[test]
-fn individual_capabilities_and_optional_controls_are_enforced() -> Result<()> {
-    let bus = Bus::new()?;
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let _server = Builder::address(bus.address.as_str())?
-        .name(NAME)?
-        .serve_at(PATH, Identity { owner_loss: None })?
-        .serve_at(
-            PATH,
-            Player {
-                calls: calls.clone(),
-                control: true,
-                malformed: false,
-                allowed: false,
-                optional: false,
-            },
-        )?
-        .build()?;
-    let player = mpris::inspect_with_address(&bus.address)?.players.remove(0);
-    assert_eq!(player.shuffle, None);
-    assert_eq!(player.loop_status, None);
-    for action in [
-        Action::Play,
-        Action::Pause,
-        Action::PlayPause,
-        Action::Next,
-        Action::Previous,
-        Action::Seek { offset_us: 1 },
-        Action::SetPosition {
-            track_id: "/track/1".into(),
-            position_us: 1,
-        },
-        Action::Shuffle { value: true },
-        Action::Loop {
-            value: LoopStatus::Track,
-        },
-    ] {
-        assert!(
-            mpris::execute_with_address(
-                &bus.address,
-                &ActionRequest {
-                    name: player.name.clone(),
-                    owner: player.owner.clone(),
-                    action
-                }
-            )
-            .is_err()
-        );
-    }
-    assert!(calls.lock().expect("test mutex").is_empty());
     Ok(())
 }

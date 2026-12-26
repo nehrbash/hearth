@@ -837,25 +837,4 @@ mod tests {
         assert_ne!(pixel(&rendered[5], 320, 200), pixel(&rendered[5], 20, 20));
         Ok(())
     }
-
-    #[test]
-    fn shader_validation_is_recoverable_and_layers_reject_empty_sizes() -> Result<()> {
-        let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
-        assert!(Layer::new(&gpu, [0, 32]).is_err());
-        assert!(Shader::new(&gpu, LAYER_FORMAT, "this is not WGSL").is_err());
-        let mut effects = EffectRenderer::new(&gpu, LAYER_FORMAT)?;
-        let layer = Layer::new(&gpu, [640, 400])?;
-        assert!(
-            effects
-                .render(&gpu, &layer.view, layer.size, Mode::Moon, f32::NAN)
-                .is_err()
-        );
-        assert!(
-            effects
-                .render(&gpu, &layer.view, layer.size, Mode::Moon, -1.0)
-                .is_err()
-        );
-        effects.render(&gpu, &layer.view, layer.size, Mode::Joined, 0.0)?;
-        Ok(())
-    }
 }

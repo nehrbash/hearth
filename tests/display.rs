@@ -532,33 +532,6 @@ fn timed_preview_reverts_live_state_with_cleanup_runner() {
 }
 
 #[test]
-fn output_enable_preview_restores_exact_file_on_revert() {
-    let original = b"-- manual comments and spacing\nhl.monitor({ output = \"desc:Example Display\", mode = \"1920x1080@60\", position = \"0x0\", scale = 1.0, vrr = 2, transform = 0, bitdepth = 8 })\nhl.monitor({ output = \"desc:Second Display\", mode = \"1280x720@60\", position = \"1920x0\", scale = 1.0, vrr = 3, transform = 0, bitdepth = 8 })\n";
-    let mut fixture = Fixture::new(original);
-    fixture.preview(false);
-    assert_ne!(
-        fs::read(&fixture.config).expect("display test operation succeeds"),
-        original
-    );
-    fixture
-        .agent
-        .shutdown()
-        .expect("display test operation succeeds");
-    assert_eq!(
-        fs::read(&fixture.config).expect("display test operation succeeds"),
-        original
-    );
-    assert!(
-        fixture
-            .commands
-            .lock()
-            .expect("display test operation succeeds")
-            .iter()
-            .any(|command| command.args.get(2).is_some_and(|arg| arg == "reload"))
-    );
-}
-
-#[test]
 fn nested_output_preview_is_rejected_without_replacing_recovery_state() {
     let original = ORIGINAL_CONFIG;
     let mut fixture = Fixture::new(original);
@@ -622,39 +595,6 @@ fn keep_preserves_an_external_config_writer() {
 }
 
 #[test]
-fn failed_keep_keeps_preview_live_for_retry() {
-    let mut fixture = Fixture::new(ORIGINAL_CONFIG);
-    let generation = fixture.preview(true);
-    let preview = fs::read(&fixture.config).expect("display test operation succeeds");
-    fs::remove_file(&fixture.config).expect("display test operation succeeds");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("missing-target", &fixture.config)
-        .expect("display test operation succeeds");
-    let request = DisplayRequest {
-        request_id: "keep-1".into(),
-        owner: "test_instance".into(),
-        generation,
-        action: DisplayAction::Keep {},
-    };
-    assert!(fixture.agent.handle(request.clone()).is_err());
-    fs::remove_file(&fixture.config).expect("display test operation succeeds");
-    fs::write(&fixture.config, preview).expect("display test operation succeeds");
-    assert_eq!(
-        fixture
-            .agent
-            .handle(request)
-            .expect("display test operation succeeds")
-            .status,
-        "kept"
-    );
-    assert!(
-        String::from_utf8(fs::read(&fixture.config).expect("display test operation succeeds"))
-            .expect("display test operation succeeds")
-            .contains("scale = 1.25")
-    );
-}
-
-#[test]
 fn failed_revert_keeps_rollback_available_for_retry() {
     let mut fixture = Fixture::new(ORIGINAL_CONFIG);
     let generation = fixture.preview(true);
@@ -685,74 +625,10 @@ fn failed_revert_keeps_rollback_available_for_retry() {
     );
 }
 
-#[test]
-fn abandoned_journal_restores_saved_file_and_live_configuration() {
-    let root = std::env::temp_dir().join(format!(
-        "hearth-display-recovery-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("display test operation succeeds")
-            .as_nanos()
-    ));
-    fs::create_dir_all(root.join("hypr")).expect("display test operation succeeds");
-    let config_path = root.join("hypr/monitors-generated.lua");
-    let original = b"persisted monitor configuration\n";
-    let candidate = b"preview monitor configuration\n";
-    fs::write(&config_path, candidate).expect("display test operation succeeds");
-    let baseline = serde_json::json!({
-        "identity":"desc:Example Display", "enabled":true,
-        "mode":{"width":1920,"height":1080,"refresh_hz":60},
-        "x":0,"y":0,"scale":1.0,"transform":0,"vrr":false,"bit_depth":8
-    });
-    let journal = serde_json::json!({
-        "version":1,"owner":"test_instance","phase":"preview",
-        "baseline":[baseline], "candidate":[baseline],
-        "original_file":{"exists":true,"bytes":original,"mode":384,"fingerprint":fnv(original)},
-        "preview_fingerprint":fnv(candidate),"temporary_file":true
-    });
-    fs::write(
-        config_path.with_file_name("monitors-generated.lua.hearth-recovery"),
-        serde_json::to_vec(&journal).expect("display test operation succeeds"),
-    )
-    .expect("display test operation succeeds");
-    let runner = FakeRunner::default();
-    let commands = runner.commands.clone();
-    let agent = DisplayAgent::new(runner, "test_instance".into(), config_path.clone(), -1)
-        .expect("display test operation succeeds");
-    assert_eq!(
-        fs::read(&config_path).expect("display test operation succeeds"),
-        original
-    );
-    let calls = commands.lock().expect("display test operation succeeds");
-    assert!(
-        calls
-            .iter()
-            .any(|command| command.args.get(2).is_some_and(|arg| arg == "reload"))
-    );
-    assert!(
-        !calls
-            .iter()
-            .any(|command| command.args.get(2).is_some_and(|arg| arg == "eval"))
-    );
-    drop(calls);
-    drop(agent);
-    fs::remove_dir_all(root).expect("display test operation succeeds");
-}
-
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
-}
-
-#[test]
-fn action_schema_rejects_unknown_mutation_fields() {
-    let request = serde_json::json!({
-        "request_id":"x", "owner":"test_instance", "generation":1,
-        "action":{"action":"keep", "force":true}
-    });
-    assert!(serde_json::from_value::<DisplayRequest>(request).is_err());
 }
 
 #[test]

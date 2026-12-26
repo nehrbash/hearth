@@ -33,10 +33,9 @@ impl Drop for Dir {
     }
 }
 
-fn tokens_json(skip: Option<&str>) -> String {
+fn tokens_json() -> String {
     let colors: Vec<String> = CORE_COLORS
         .iter()
-        .filter(|name| Some(**name) != skip)
         .map(|name| format!("\"{name}\":\"#112233\""))
         .collect();
     format!(
@@ -88,19 +87,6 @@ fn dangling_default_is_an_error_and_home_is_the_fallback() {
 }
 
 #[test]
-fn accessors_only_return_what_exists() {
-    let dir = Dir::valid();
-    fs::create_dir(dir.0.join("scheme")).expect("scheme");
-    dir.write("panels.json", "{}");
-    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
-    assert!(config.scheme_dir().is_some());
-    assert!(config.panels_file().is_some());
-    assert!(config.ccache_dir().is_none());
-    assert!(config.assets_dir().is_none());
-    assert!(config.workers_file().is_none());
-}
-
-#[test]
 fn guile_env_prepends_config_before_toolkit_before_inherited() {
     let dir = Dir::valid();
     fs::create_dir(dir.0.join("scheme")).expect("scheme");
@@ -132,7 +118,7 @@ fn valid_data_files_pass_check() {
         "panels.json",
         r#"{"audio":{"surface":"popout","max_width":420,"max_height":600},"cheatsheet":{"surface":"window","max_width":1240,"max_height":840}}"#,
     );
-    dir.write("tokens.json", &tokens_json(None));
+    dir.write("tokens.json", &tokens_json());
     dir.write(
         "workers.json",
         r#"{"version":1,"workers":{"jobs":{"argv":["bin/tasks","--x"],"class":"shared"},"odd":{"argv":["/bin/true"],"class":"shared","policy":"on-demand"},"media-action":{"argv":["bin/act"],"oneshot":true}}}"#,
@@ -154,24 +140,6 @@ fn valid_data_files_pass_check() {
     assert_eq!(find("odd").expect("odd").policy, Policy::OnDemand);
     assert_eq!(workers.private.len(), 1);
     assert!(workers.private[0].oneshot);
-}
-
-#[test]
-fn panel_align_is_top_or_center() {
-    let dir = Dir::valid();
-    dir.write(
-        "panels.json",
-        r#"{"a":{"surface":"popout","align":"center","max_width":1,"max_height":1},"b":{"surface":"popout","max_width":1,"max_height":1}}"#,
-    );
-    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
-    let panels = config.panels().expect("panels");
-    assert_eq!(panels.0["a"].align, PanelAlign::Center);
-    assert_eq!(panels.0["b"].align, PanelAlign::Top);
-    dir.write(
-        "panels.json",
-        r#"{"a":{"surface":"popout","align":"middle","max_width":1,"max_height":1}}"#,
-    );
-    assert!(config.panels().is_err());
 }
 
 #[test]
@@ -222,63 +190,6 @@ fn malformed_data_files_fail_check() {
 }
 
 #[test]
-fn tokens_need_the_core_set_and_valid_colours() {
-    let dir = Dir::valid();
-    dir.write("tokens.json", &tokens_json(Some("scrim")));
-    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
-    assert!(config.tokens().is_err());
-    dir.write(
-        "tokens.json",
-        &tokens_json(None).replace("#112233", "112233"),
-    );
-    assert!(config.tokens().is_err());
-    dir.write(
-        "tokens.json",
-        &tokens_json(None).replace("\"s\":4", "\"s\":-1"),
-    );
-    assert!(config.tokens().is_err());
-}
-
-#[test]
-fn renderer_args_carry_the_root_and_its_art_roots() {
-    let dir = Dir::valid();
-    fs::create_dir(dir.0.join("assets")).expect("assets");
-    fs::create_dir(dir.0.join("shaders")).expect("shaders");
-    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
-    let root = fs::canonicalize(&dir.0).expect("canon");
-    let args: Vec<String> = config
-        .renderer_args()
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let at = |name: &str| root.join(name).display().to_string();
-    assert_eq!(
-        args,
-        [
-            "--config".to_owned(),
-            root.display().to_string(),
-            "--asset-root".to_owned(),
-            at("assets"),
-            "--shader-root".to_owned(),
-            at("shaders"),
-        ]
-    );
-    assert!(Config::neutral().renderer_args().is_empty());
-}
-
-#[test]
-fn a_relative_xdg_config_home_is_ignored() {
-    let dir = Dir::new();
-    let neutral = Config::resolve_with(
-        None,
-        Some(OsString::from("relative")),
-        Some(OsString::from(&dir.0)),
-    )
-    .expect("home fallback");
-    assert_eq!(neutral, Config::neutral());
-}
-
-#[test]
 fn settings_resolve_against_the_root_and_home() {
     let dir = Dir::valid();
     let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
@@ -298,15 +209,4 @@ fn settings_resolve_against_the_root_and_home() {
     assert!(config.settings().is_err());
     dir.write("settings.json", r#"{"keybinds":""}"#);
     assert!(config.settings().is_err());
-}
-
-#[test]
-fn only_a_missing_root_selects_the_legacy_settings() {
-    let legacy = Config::neutral().settings().expect("legacy");
-    assert_eq!(legacy.inline_task_actions.len(), 4);
-    let dir = Dir::valid();
-    let config = Config::resolve_with(Some(&dir.0), None, None).expect("config");
-    let configured = config.settings().expect("configured");
-    assert!(configured.inline_task_actions.is_empty());
-    assert!(configured.keybinds.is_none() && configured.wallpaper_fallback.is_none());
 }

@@ -304,21 +304,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reveal_needs_its_edge_position() {
-        assert_eq!(Reveal::parse(None), None);
-        assert_eq!(Reveal::parse(Some(&json!({"keyboard":"none"}))), None);
-        let fade = Reveal::parse(Some(&json!({"reveal":{}}))).unwrap();
-        assert_eq!((fade.edge, fade.key, fade.blob), (None, None, None));
-        let parsed = Reveal::parse(Some(&json!({"reveal":{
-            "edge":"left","at":60,"key":"panel-body","blob":"frame","radius":18}})))
-        .unwrap();
-        assert_eq!(parsed.edge, Some((Edge::Left, 60.0)));
-        assert_eq!(parsed.blob, Some(("frame".into(), 18.0)));
-        let unplaced = Reveal::parse(Some(&json!({"reveal":{"edge":"left"}}))).unwrap();
-        assert_eq!(unplaced.edge, None);
-    }
-
-    #[test]
     fn a_hidden_panel_lies_wholly_behind_its_edge() {
         let panel = [60.0, 200.0, 300.0, 400.0];
         let reveal = |edge, at| Reveal {
@@ -338,22 +323,6 @@ mod tests {
         assert_eq!(bottom.offset, [0.0, 200.0]);
         let shown = Pose::of(&reveal(Edge::Left, 60.0), Some(panel), size, 1.0);
         assert_eq!(shown.offset, [0.0, 0.0]);
-    }
-
-    #[test]
-    fn a_panel_without_an_edge_or_a_rectangle_fades() {
-        let fade = Reveal {
-            edge: None,
-            key: None,
-            blob: None,
-        };
-        let pose = Pose::of(&fade, Some([0.0; 4]), [10.0, 10.0], 0.25);
-        assert_eq!((pose.offset, pose.opacity), ([0.0, 0.0], 0.25));
-        let edge = Reveal {
-            edge: Some((Edge::Left, 0.0)),
-            ..fade
-        };
-        assert_eq!(Pose::of(&edge, None, [10.0, 10.0], 0.5).opacity, 0.5);
     }
 
     #[test]

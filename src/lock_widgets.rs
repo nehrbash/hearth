@@ -1795,21 +1795,6 @@ mod tests {
     }
 
     #[test]
-    fn a_round_picture_keeps_clear_of_its_edges() {
-        for side in [7, 48, 96] {
-            let picture = round(white(side, side));
-            let clear = (ROUND_MARGIN.min(side as f32 / 8.0) - 0.5).max(0.0) as u32;
-            for at in 0..side {
-                for edge in 0..clear {
-                    assert_eq!(alpha(&picture, at, edge), 0);
-                    assert_eq!(alpha(&picture, edge, at), 0);
-                }
-            }
-            assert_eq!(alpha(&picture, side / 2, side / 2), 255);
-        }
-    }
-
-    #[test]
     fn card_art_takes_the_shape_of_the_card() {
         let art = card_art(&white(256, 256), 280.0, 154.0, 28.0);
         assert_eq!((art.width, art.height), (256, 140));

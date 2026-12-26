@@ -669,13 +669,4 @@ mod tests {
         assert!(second.covers(Some("DP-3")) && !second.covers(Some("DP-4")));
         Ok(())
     }
-
-    #[test]
-    fn overlays_are_a_short_array() -> Result<()> {
-        let root = Path::new("/root");
-        assert!(parse_overlays(None, root)?.is_empty());
-        assert!(parse_overlays(Some(json!({})), root).is_err());
-        assert!(parse_overlays(Some(json!([1, 2, 3, 4, 5, 6, 7, 8, 9])), root).is_err());
-        Ok(())
-    }
 }

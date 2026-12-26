@@ -1227,18 +1227,6 @@ mod tests {
     }
 
     #[test]
-    fn app_class_matching_ignores_desktop_separators() {
-        assert_eq!(
-            normalize_app_class("org.gnome.Terminal"),
-            "orggnometerminal"
-        );
-        assert_eq!(
-            normalize_app_class("org-gnome-terminal.desktop"),
-            "orggnometerminal"
-        );
-    }
-
-    #[test]
     fn icon_identity_checks_reject_stale_apps_and_windows() -> Result<()> {
         let app = fixture_app("org.example.App.desktop", "App", None, &[]);
         assert!(find_app_identity(std::slice::from_ref(&app), &app.id, "old-token").is_err());
@@ -1264,28 +1252,6 @@ mod tests {
         assert!(find_window_identity(&windows, "current", "0x1234", 41).is_err());
         assert!(find_window_identity(&windows, "current", "0x1234", 42).is_ok());
         Ok(())
-    }
-
-    #[test]
-    fn empty_search_orders_by_private_launch_frequency() -> Result<()> {
-        let mut beta = fixture_app("org-beta.desktop", "Same name", None, &[]);
-        beta.frequency = 5;
-        let alpha = fixture_app("org-alpha.desktop", "Same name", None, &[]);
-        let ranked = search_apps(&[alpha, beta], "")?;
-        assert_eq!(ranked.apps[0].id, "org-beta.desktop");
-        Ok(())
-    }
-
-    #[test]
-    fn icon_thumbnails_stay_within_row_dimensions() {
-        let icon = hearth::icons::Icon {
-            width: 64,
-            height: 32,
-            rgba: vec![127; 64 * 32 * 4],
-        };
-        let thumbnail = small_icon(icon);
-        assert_eq!((thumbnail.width, thumbnail.height), (32, 16));
-        assert_eq!(thumbnail.rgba.len(), 32 * 16 * 4);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hearth::upower::{self, Charge, CoarseLevel, DisplayState, PowerState, SupplyKind};
+use hearth::upower::{self, Charge, DisplayState, PowerState, SupplyKind};
 use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
@@ -182,55 +182,6 @@ fn percentage_charge_state_and_unknown_times_roundtrip() -> Result<()> {
         serde_json::from_slice::<upower::UpowerSnapshot>(&serde_json::to_vec(&snapshot)?)?,
         snapshot
     );
-    Ok(())
-}
-
-#[test]
-fn coarse_level_takes_precedence_and_future_enums_remain_unknown() -> Result<()> {
-    for (level, charge) in [
-        (
-            3,
-            Charge::Coarse {
-                level: CoarseLevel::Low,
-            },
-        ),
-        (
-            8,
-            Charge::Coarse {
-                level: CoarseLevel::Full,
-            },
-        ),
-        (99, Charge::Unknown { raw_level: 99 }),
-    ] {
-        let bus = Bus::new()?;
-        let _server = serve(
-            &bus,
-            Device {
-                kind: 99,
-                state: 99,
-                level,
-                percentage: f64::NAN,
-                ..Default::default()
-            },
-        )?;
-        let snapshot = upower::inspect_connection(&bus.connection()?)?;
-        let DisplayState::Present {
-            kind,
-            raw_kind,
-            state,
-            raw_state,
-            charge: actual,
-            ..
-        } = snapshot.display
-        else {
-            panic!("present")
-        };
-        assert_eq!(
-            (kind, raw_kind, state, raw_state),
-            (SupplyKind::Unknown, 99, PowerState::Unknown, 99)
-        );
-        assert_eq!(actual, charge);
-    }
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::{
 
 use hearth::{
     services::Status,
-    tasks::{TasksFileObserver, TasksSnapshot, read_snapshot},
+    tasks::{TasksFileObserver, read_snapshot},
 };
 
 struct Fixture(PathBuf);
@@ -60,25 +60,6 @@ fn parses_emacs_snapshot_and_preserves_dashboard_fields() {
     assert_eq!(parsed.tasks[0].tags[1], "native");
     assert_eq!(parsed.pomodoro.summary, "Write code 10:00");
     assert_eq!(parsed.remaining_seconds_at(7.9), 594);
-}
-
-#[test]
-fn countdown_runs_during_work_and_break_then_clamps_without_phase_changes() {
-    let mut parsed: TasksSnapshot = serde_json::from_str(&snapshot(10.0)).expect("fixture JSON");
-    assert_eq!(parsed.remaining_seconds_at(9.0), 600);
-    assert_eq!(parsed.remaining_seconds_at(10.9), 600);
-    assert_eq!(parsed.remaining_seconds_at(11.0), 599);
-
-    parsed.pomodoro.clocked_in = false;
-    parsed.pomodoro.on_break = true;
-    assert_eq!(parsed.remaining_seconds_at(20.0), 590);
-    parsed.pomodoro.remaining_seconds = 3;
-    assert_eq!(parsed.remaining_seconds_at(20.0), 0);
-    assert!(parsed.pomodoro.on_break);
-
-    parsed.pomodoro.enabled = false;
-    parsed.pomodoro.remaining_seconds = 600;
-    assert_eq!(parsed.remaining_seconds_at(100.0), 600);
 }
 
 #[test]

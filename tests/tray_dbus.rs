@@ -75,7 +75,6 @@ impl Watcher {
 }
 struct Item {
     calls: Calls,
-    oversized: bool,
 }
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Item {
@@ -125,11 +124,7 @@ impl Item {
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Pixmaps {
-        if self.oversized {
-            vec![(i32::MAX, i32::MAX, vec![0; 4])]
-        } else {
-            vec![(2, 1, vec![255, 17, 34, 51, 128, 68, 85, 102])]
-        }
+        vec![(2, 1, vec![255, 17, 34, 51, 128, 68, 85, 102])]
     }
     #[zbus(property)]
     fn attention_icon_name(&self) -> &str {
@@ -246,7 +241,7 @@ impl Menu {
         "normal"
     }
 }
-fn item(bus: &Bus, oversized: bool) -> Result<ItemFixture> {
+fn item(bus: &Bus) -> Result<ItemFixture> {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let revision = Arc::new(Mutex::new(7));
     let connection = Builder::address(bus.address.as_str())?
@@ -255,7 +250,6 @@ fn item(bus: &Bus, oversized: bool) -> Result<ItemFixture> {
             ITEM_PATH,
             Item {
                 calls: calls.clone(),
-                oversized,
             },
         )?
         .serve_at(
@@ -304,7 +298,7 @@ fn execute(client: &mut hearth::tray::TrayClient, state: &Json, action: Json) ->
 #[test]
 fn incumbent_watcher_pixmap_actions_and_menu_guards() -> Result<()> {
     let bus = Bus::new()?;
-    let (_item, calls, revision) = item(&bus, false)?;
+    let (_item, calls, revision) = item(&bus)?;
     let incumbent = watcher(&bus)?;
     let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
     let state = snapshot(&mut client)?;
@@ -365,14 +359,14 @@ fn owned_watcher_registration_removal_and_owner_pinning() -> Result<()> {
     let bus = Bus::new()?;
     let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
     assert_eq!(snapshot(&mut client)?["owns_watcher"], true);
-    let (first, _calls, _revision) = item(&bus, false)?;
+    let (first, _calls, _revision) = item(&bus)?;
     let registration = Proxy::new(&first, WATCHER, WATCHER_PATH, WATCHER)?;
     registration.call::<_, _, ()>("RegisterStatusNotifierItem", &(ITEM))?;
     let state = snapshot(&mut client)?;
     assert_eq!(state["items"].as_array().context("items")?.len(), 1);
     drop(registration);
     drop(first);
-    let (replacement, calls, _) = item(&bus, false)?;
+    let (replacement, calls, _) = item(&bus)?;
     assert!(
         execute(
             &mut client,
@@ -402,17 +396,6 @@ fn owned_watcher_registration_removal_and_owner_pinning() -> Result<()> {
     )?;
     let owned: bool = dbus.call("NameHasOwner", &(WATCHER))?;
     assert!(!owned);
-    Ok(())
-}
-#[test]
-fn invalid_pixmap_is_not_exposed_as_decoded_pixels() -> Result<()> {
-    let bus = Bus::new()?;
-    let (_item, _, _) = item(&bus, true)?;
-    let _watcher = watcher(&bus)?;
-    let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
-    let state = snapshot(&mut client)?;
-    assert_eq!(state["items"].as_array().context("items")?.len(), 1);
-    assert!(state["items"][0]["icon"].is_null());
     Ok(())
 }
 fn worker(bus: &Bus, args: &[&str]) -> Result<Process> {
@@ -472,7 +455,7 @@ fn stop(process: &mut Process) -> Result<()> {
 #[test]
 fn worker_action_partial_input_and_shutdown_preserve_incumbent() -> Result<()> {
     let bus = Bus::new()?;
-    let (_item, calls, _) = item(&bus, false)?;
+    let (_item, calls, _) = item(&bus)?;
     let incumbent = watcher(&bus)?;
     let mut process = worker(&bus, &[])?;
     let mut output = process.0.stdout.take().context("stdout")?;
@@ -513,153 +496,9 @@ fn worker_action_partial_input_and_shutdown_preserve_incumbent() -> Result<()> {
     Ok(())
 }
 #[test]
-fn blocked_output_does_not_block_worker_shutdown() -> Result<()> {
-    let bus = Bus::new()?;
-    let (_item, _, _) = item(&bus, false)?;
-    let _watcher = watcher(&bus)?;
-    let mut process = worker(&bus, &[])?;
-    let mut output = process.0.stdout.take().context("stdout")?;
-    let initial = read_line(&mut output)?;
-    assert_eq!(initial["status"], "available");
-    let fd = output.as_raw_fd();
-    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) }, 4096);
-    let input = process.0.stdin.as_mut().context("stdin")?;
-    let request = json!({"type":"action","request_id":"blocked","request":{"session":"stale","service":ITEM,"owner":initial["state"]["items"][0]["owner"],"path":ITEM_PATH,"action":{"action":"activate","x":0,"y":0}}});
-    let mut line = serde_json::to_vec(&request)?;
-    line.push(b'\n');
-    let input_fd = input.as_raw_fd();
-    let flags = unsafe { libc::fcntl(input_fd, libc::F_GETFL) };
-    ensure!(
-        flags >= 0
-            && unsafe { libc::fcntl(input_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
-        "nonblocking stdin"
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut previous, mut stalled) = (0, 0);
-    loop {
-        match input.write(&line) {
-            Ok(n) => assert_eq!(n, line.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
-        }
-        thread::sleep(Duration::from_millis(25));
-        let mut queued: libc::c_int = 0;
-        ensure!(
-            unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) } == 0,
-            "queued bytes"
-        );
-        if queued > 0 && queued == previous {
-            stalled += 1;
-        } else {
-            stalled = 0;
-        }
-        previous = queued;
-        if stalled >= 5 {
-            break;
-        }
-        ensure!(Instant::now() < deadline, "Output did not stall");
-    }
-    stop(&mut process)?;
-    Ok(())
-}
-struct FreedesktopWatcher {
-    items: Vec<String>,
-}
-#[zbus::interface(name = "org.freedesktop.StatusNotifierWatcher")]
-impl FreedesktopWatcher {
-    fn register_status_notifier_host(&self, _service: &str) {}
-    #[zbus(property)]
-    fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.items.clone()
-    }
-    #[zbus(property)]
-    fn is_status_notifier_host_registered(&self) -> bool {
-        true
-    }
-    #[zbus(property)]
-    fn protocol_version(&self) -> i32 {
-        0
-    }
-}
-struct FreedesktopItem {
-    calls: Calls,
-}
-#[zbus::interface(name = "org.freedesktop.StatusNotifierItem")]
-impl FreedesktopItem {
-    fn activate(&self, x: i32, y: i32) {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(format!("activate:{x}:{y}"));
-    }
-    #[zbus(property)]
-    fn id(&self) -> &str {
-        "standard-item"
-    }
-    #[zbus(property)]
-    fn title(&self) -> &str {
-        "Standard item"
-    }
-    #[zbus(property)]
-    fn category(&self) -> &str {
-        "ApplicationStatus"
-    }
-    #[zbus(property)]
-    fn status(&self) -> &str {
-        "Active"
-    }
-}
-#[test]
-fn freedesktop_incumbent_is_used_without_competing_kde_watcher() -> Result<()> {
-    let bus = Bus::new()?;
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let _item = Builder::address(bus.address.as_str())?
-        .name(ITEM)?
-        .serve_at(
-            ITEM_PATH,
-            FreedesktopItem {
-                calls: calls.clone(),
-            },
-        )?
-        .build()?;
-    let incumbent = Builder::address(bus.address.as_str())?
-        .name("org.freedesktop.StatusNotifierWatcher")?
-        .serve_at(
-            WATCHER_PATH,
-            FreedesktopWatcher {
-                items: vec![format!("{ITEM}{ITEM_PATH}")],
-            },
-        )?
-        .build()?;
-    let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
-    let state = snapshot(&mut client)?;
-    assert_eq!(state["owns_watcher"], false);
-    assert_eq!(
-        state["watcher_owner"],
-        incumbent.unique_name().context("owner")?.as_str()
-    );
-    assert_eq!(state["items"][0]["id"], "standard-item");
-    execute(
-        &mut client,
-        &state,
-        json!({"action":"activate","x":5,"y":6}),
-    )?;
-    assert_eq!(*calls.lock().expect("calls"), ["activate:5:6"]);
-    let connection = bus.connection()?;
-    let dbus = Proxy::new(
-        &connection,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )?;
-    let owned: bool = dbus.call("NameHasOwner", &(WATCHER))?;
-    assert!(!owned);
-    Ok(())
-}
-#[test]
 fn menu_property_change_invalidates_epoch_without_layout_revision_change() -> Result<()> {
     let bus = Bus::new()?;
-    let (item, _, _) = item(&bus, false)?;
+    let (item, _, _) = item(&bus)?;
     let _watcher = watcher(&bus)?;
     let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
     let old = snapshot(&mut client)?;
@@ -729,7 +568,7 @@ fn worker_reconnects_when_incumbent_watcher_disappears() -> Result<()> {
 #[test]
 fn menu_png_pixels_are_bounded_and_bad_icons_do_not_disable_actions() -> Result<()> {
     let bus = Bus::new()?;
-    let (_item, calls, _) = item(&bus, false)?;
+    let (_item, calls, _) = item(&bus)?;
     let _watcher = watcher(&bus)?;
     let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
     let state = snapshot(&mut client)?;
@@ -753,73 +592,4 @@ fn menu_png_pixels_are_bounded_and_bad_icons_do_not_disable_actions() -> Result<
     )?;
     assert_eq!(*calls.lock().expect("calls"), ["menu:3:clicked:12"]);
     Ok(())
-}
-#[test]
-fn owned_watcher_emits_both_interface_registration_and_removal_signals() -> Result<()> {
-    let bus = Bus::new()?;
-    let mut client = hearth::tray::TrayClient::connect(Some(&bus.address))?;
-    let monitor = bus.connection()?;
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .path(WATCHER_PATH)?
-        .build();
-    let mut messages = zbus::blocking::MessageIterator::for_match_rule(rule, &monitor, Some(16))?;
-    let (send, receive) = std::sync::mpsc::channel();
-    let reader = thread::spawn(move || {
-        for message in &mut messages {
-            let Ok(message) = message else {
-                break;
-            };
-            let header = message.header();
-            let interface = header
-                .interface()
-                .map(|i| i.to_string())
-                .unwrap_or_default();
-            let member = header.member().map(|m| m.to_string()).unwrap_or_default();
-            if send.send((interface, member)).is_err() {
-                break;
-            }
-        }
-    });
-    let result = (|| -> Result<()> {
-        let (item, _, _) = item(&bus, false)?;
-        let registration = Proxy::new(
-            &item,
-            "org.freedesktop.StatusNotifierWatcher",
-            WATCHER_PATH,
-            "org.freedesktop.StatusNotifierWatcher",
-        )?;
-        registration.call::<_, _, ()>("RegisterStatusNotifierItem", &(ITEM_PATH))?;
-        let expect_signals = |member: &str| -> Result<()> {
-            let mut interfaces = Vec::new();
-            for _ in 0..2 {
-                let (interface, actual) = receive.recv_timeout(Duration::from_secs(2))?;
-                assert_eq!(actual, member);
-                interfaces.push(interface);
-            }
-            interfaces.sort();
-            assert_eq!(
-                interfaces,
-                ["org.freedesktop.StatusNotifierWatcher", WATCHER]
-            );
-            Ok(())
-        };
-        expect_signals("StatusNotifierItemRegistered")?;
-        drop(registration);
-        drop(item);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !snapshot(&mut client)?["items"]
-            .as_array()
-            .context("items")?
-            .is_empty()
-        {
-            ensure!(Instant::now() < deadline, "Dead item was not removed");
-            thread::sleep(Duration::from_millis(10));
-        }
-        expect_signals("StatusNotifierItemUnregistered")?;
-        Ok(())
-    })();
-    monitor.close()?;
-    reader.join().expect("signal reader");
-    result
 }

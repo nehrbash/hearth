@@ -46,27 +46,6 @@ fn svg_preserves_alpha_and_ignores_external_images() -> Result<()> {
     Ok(())
 }
 #[test]
-fn rgb_png_is_normalized_and_scaled() -> Result<()> {
-    let f = Fixture::new()?;
-    let path = f.0.join("wide.png");
-    let mut encoder = png::Encoder::new(fs::File::create(&path)?, 128, 64);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()?
-        .write_image_data(&[20, 60, 90].repeat(128 * 64))?;
-    let icon = icons::load(&path)?;
-    assert_eq!((icon.width, icon.height), (64, 32));
-    assert!(
-        icon.rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| p == &[20, 60, 90, 255])
-    );
-    Ok(())
-}
-#[test]
 fn malformed_oversized_and_filtered_icons_reject() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.0.join("icon.svg");

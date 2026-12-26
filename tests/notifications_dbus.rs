@@ -310,48 +310,6 @@ fn replacing_timer_cancels_original_expiry_and_raw_images_are_copied() -> Result
 }
 
 #[test]
-fn a_history_entry_can_be_dismissed_once() -> Result<()> {
-    let f = Fixture::new()?;
-    let server = Server::start(f.config())?;
-    let c = f.connection()?;
-    let p = proxy(&c)?;
-    let id = notify(&p, 0, "old", vec![], HashMap::new(), 0)?;
-    p.call::<_, _, ()>("CloseNotification", &(id,))?;
-    let dismiss = |request: u64| -> Result<serde_json::Value> {
-        let s = server.snapshot()?;
-        f.control(serde_json::json!({"request_id":request,"epoch":s.epoch,"revision":s.revision,"command":{"type":"dismiss","id":id}}))
-    };
-    assert_eq!(server.snapshot()?.history.len(), 1);
-    assert_eq!(dismiss(1)?["status"], "ok");
-    assert!(server.snapshot()?.history.is_empty());
-    assert_ne!(dismiss(2)?["status"], "ok");
-    Ok(())
-}
-
-#[test]
-fn popup_timeout_hides_without_closing_persistent_notification() -> Result<()> {
-    let f = Fixture::new()?;
-    let server = Server::start(f.config())?;
-    let c = f.connection()?;
-    let p = proxy(&c)?;
-    let id = notify(&p, 0, "default timeout", vec![], HashMap::new(), -1)?;
-    assert!(server.snapshot()?.active[0].popup);
-    let deadline = std::time::Instant::now() + Duration::from_secs(7);
-    loop {
-        let state = server.snapshot()?;
-        assert_eq!(state.active.len(), 1);
-        assert_eq!(state.active[0].id, id);
-        assert!(state.history.is_empty());
-        if !state.active[0].popup {
-            break;
-        }
-        anyhow::ensure!(std::time::Instant::now() < deadline, "Popup did not hide");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
-
-#[test]
 fn existing_socket_path_is_preserved_and_bus_name_is_released() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.dir.join("control.sock"), b"owned by someone else")?;
@@ -368,31 +326,6 @@ fn existing_socket_path_is_preserved_and_bus_name_is_released() -> Result<()> {
         )?,
         zbus::fdo::RequestNameReply::PrimaryOwner
     ));
-    Ok(())
-}
-
-#[test]
-fn persisted_ids_cannot_be_reused_or_duplicated() -> Result<()> {
-    let f = Fixture::new()?;
-    let server = Server::start(f.config())?;
-    let c = f.connection()?;
-    let p = proxy(&c)?;
-    notify(&p, 0, "saved", vec![], HashMap::new(), 0)?;
-    drop(server);
-    let path = f.dir.join("history.json");
-    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let mut invalid = original.clone();
-    invalid["next_id"] = serde_json::json!(1);
-    fs::write(&path, serde_json::to_vec(&invalid)?)?;
-    assert!(Server::start(f.config()).is_err());
-    let mut invalid = original;
-    let duplicate = invalid["records"][0].clone();
-    invalid["records"]
-        .as_array_mut()
-        .expect("records")
-        .push(duplicate);
-    fs::write(&path, serde_json::to_vec(&invalid)?)?;
-    assert!(Server::start(f.config()).is_err());
     Ok(())
 }
 

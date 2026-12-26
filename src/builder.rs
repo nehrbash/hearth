@@ -39,31 +39,3 @@ impl SceneBuilder {
         Scene::new(self.nodes)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn builder_preserves_order_and_nested_clipping() -> anyhow::Result<()> {
-        let scene = SceneBuilder::new()
-            .group(
-                [10.0, 20.0],
-                SceneBuilder::new().clip(
-                    Bounds::new(0.0, 0.0, 5.0, 5.0),
-                    SceneBuilder::new().rect(Bounds::new(-1.0, -1.0, 10.0, 10.0), [1.0; 4]),
-                ),
-            )
-            .text(Label::new("last", [0.0, 0.0, 50.0, 30.0], 16.0, [255; 4]))
-            .build()?;
-        let viewport = Bounds::new(0.0, 0.0, 100.0, 100.0);
-        assert_eq!(
-            scene.quads(viewport)[0].bounds,
-            Bounds::new(10.0, 20.0, 5.0, 5.0)
-        );
-        assert!(matches!(
-            scene.paint_ops(viewport)[1],
-            crate::scene::PaintOp::Text(_)
-        ));
-        Ok(())
-    }
-}

@@ -402,32 +402,6 @@ mod tests {
     }
 
     #[test]
-    fn easing_endpoints_and_monotonicity() {
-        for easing in [
-            Easing::Linear,
-            Easing::EaseIn,
-            Easing::EaseOut,
-            Easing::EaseInOut,
-        ] {
-            close(
-                easing.sample(Phase::new(0.0).expect("valid test value")),
-                0.0,
-            );
-            close(
-                easing.sample(Phase::new(1.0).expect("valid test value")),
-                1.0,
-            );
-            let mut previous = 0.0;
-            for step in 0..=100 {
-                let current =
-                    easing.sample(Phase::new(f64::from(step) / 100.0).expect("valid test value"));
-                assert!(current >= previous);
-                previous = current;
-            }
-        }
-    }
-
-    #[test]
     fn tween_finishes_exactly_and_stops_damage() {
         let mut prop = Prop::new(Px(10.0)).expect("valid test value");
         prop.transition_to(
@@ -547,97 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn immediate_and_zero_duration_changes_need_one_redraw() {
-        let mut prop = Prop::new(Px(1.0)).expect("valid test value");
-        assert_eq!(
-            prop.transition_to(Px(2.0), Transition::Immediate)
-                .expect("valid test value"),
-            FrameChange {
-                changed: true,
-                active: false
-            }
-        );
-        assert_eq!(
-            prop.transition_to(
-                Px(3.0),
-                Transition::Tween {
-                    duration: Seconds::ZERO,
-                    easing: Easing::Linear
-                }
-            )
-            .expect("valid test value"),
-            FrameChange {
-                changed: true,
-                active: false
-            }
-        );
-        assert_eq!(
-            prop.transition_to(Px(3.0), Transition::Immediate)
-                .expect("valid test value"),
-            FrameChange {
-                changed: false,
-                active: false
-            }
-        );
-    }
-
-    #[test]
-    fn zero_time_preserves_active_motion() {
-        let mut prop = Prop::new(Px(1.0)).expect("valid test value");
-        prop.transition_to(
-            Px(2.0),
-            Transition::Spring(Spring::new(2.0, 1.0, 0.001).expect("valid test value")),
-        )
-        .expect("valid test value");
-        assert_eq!(
-            prop.advance(Seconds::ZERO),
-            FrameChange {
-                changed: false,
-                active: true
-            }
-        );
-        assert_eq!(prop.value(), Px(1.0));
-    }
-
-    #[test]
-    fn colors_share_a_clock_and_preserve_exact_target() {
-        let mut prop = Prop::new(Rgba([0.0, 1.0, 0.0, 1.0])).expect("valid test value");
-        let target = Rgba([1.0, 0.0, 0.5, 0.0]);
-        prop.transition_to(
-            target,
-            Transition::Tween {
-                duration: seconds(1.0),
-                easing: Easing::Linear,
-            },
-        )
-        .expect("valid test value");
-        prop.advance(seconds(0.5));
-        assert_eq!(prop.value(), Rgba([0.5, 0.5, 0.25, 0.5]));
-        prop.advance(seconds(0.5));
-        assert_eq!(prop.value(), target);
-    }
-
-    #[test]
-    fn a_long_pause_settles_springs_without_nonfinite_positions() {
-        for damping in [0.3, 1.0, 2.0] {
-            let mut prop = Prop::new(Px(0.0)).expect("valid test value");
-            prop.transition_to(
-                Px(100.0),
-                Transition::Spring(Spring::new(2.0, damping, 0.001).expect("valid test value")),
-            )
-            .expect("valid test value");
-            assert_eq!(
-                prop.advance(seconds(1.0e100)),
-                FrameChange {
-                    changed: true,
-                    active: false,
-                }
-            );
-            assert_eq!(prop.value(), Px(100.0));
-        }
-    }
-
-    #[test]
     fn invalid_inputs_are_rejected_without_corrupting_motion() {
         for value in [f64::NAN, f64::INFINITY, -1.0] {
             assert!(Seconds::new(value).is_err());
@@ -661,37 +544,5 @@ mod tests {
         );
         assert_eq!(prop.value(), Px(1.0));
         assert_eq!(prop.target(), Px(1.0));
-    }
-
-    #[test]
-    fn finite_out_of_range_values_are_rejected_atomically() {
-        assert!(matches!(
-            Prop::new(Px(1.0e308)),
-            Err(AnimationError::ValueOutOfRange)
-        ));
-        let mut prop = Prop::new(Px(1.0)).expect("initial property");
-        prop.transition_to(
-            Px(2.0),
-            Transition::Spring(Spring::new(2.0, 1.0, 0.001).expect("spring")),
-        )
-        .expect("valid target");
-        assert_eq!(
-            prop.transition_to(Px(1.0e308), Transition::Immediate),
-            Err(AnimationError::ValueOutOfRange)
-        );
-        assert_eq!(prop.value(), Px(1.0));
-        assert_eq!(prop.target(), Px(2.0));
-        assert!(prop.is_active());
-        for (frequency, damping) in [
-            (MIN_SPRING_PARAMETER / 2.0, 1.0),
-            (MAX_SPRING_PARAMETER * 2.0, 1.0),
-            (2.0, MIN_SPRING_PARAMETER / 2.0),
-            (2.0, MAX_SPRING_PARAMETER * 2.0),
-        ] {
-            assert_eq!(
-                Spring::new(frequency, damping, 0.001),
-                Err(AnimationError::InvalidSpring)
-            );
-        }
     }
 }

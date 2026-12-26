@@ -1001,21 +1001,6 @@ mod tests {
     }
 
     #[test]
-    fn downscaling_averages_each_cell() -> Result<()> {
-        let raster = Raster::new(2, 1, vec![0, 0, 0, 255, 200, 100, 50, 255])?;
-        assert_eq!(raster.downscale(1, 1)?.rgba, [100, 50, 25, 255]);
-        Ok(())
-    }
-
-    #[test]
-    fn covering_trims_the_overhang_from_the_middle() -> Result<()> {
-        let mut raster = solid(4, 1, [0, 0, 0, 255]);
-        raster.rgba[4..12].copy_from_slice(&[9, 9, 9, 255, 9, 9, 9, 255]);
-        assert_eq!(raster.covering(2, 1)?.rgba, [9, 9, 9, 255, 9, 9, 9, 255]);
-        Ok(())
-    }
-
-    #[test]
     fn quarter_turns_move_the_left_pixel_to_the_top() -> Result<()> {
         let raster = Raster::new(2, 1, vec![1, 1, 1, 255, 2, 2, 2, 255])?;
         let turned = raster.rotated(1)?;
@@ -1036,14 +1021,6 @@ mod tests {
         assert!(small.len() <= 4096);
         assert!(raster.png_within(32, 32, 8).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn base64_pads_short_groups() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

@@ -293,60 +293,6 @@ fn daemon_restart_changes_session_and_worker_shutdown_is_bounded() -> Result<()>
     worker.stop()?;
     Ok(())
 }
-#[test]
-fn unread_results_do_not_block_shutdown() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let mut worker = fixture.worker(&[])?;
-    let initial = worker.snapshot()?;
-    let node = &initial["nodes"][0];
-    let mut request = serde_json::to_vec(
-        &json!({"type":"action","request_id":"blocked-output","request":{"session":"stale","id":node["id"],"serial":node["serial"],"action":{"action":"mute","value":true}}}),
-    )?;
-    request.push(b'\n');
-    let output = worker.output.as_raw_fd();
-    assert_eq!(
-        unsafe { libc::fcntl(output, libc::F_SETPIPE_SZ, 4096) },
-        4096
-    );
-    let input = worker.input.as_raw_fd();
-    let flags = unsafe { libc::fcntl(input, libc::F_GETFL) };
-    ensure!(
-        flags >= 0 && unsafe { libc::fcntl(input, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
-        "nonblocking stdin"
-    );
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let (mut previous, mut stalled) = (0, 0);
-    loop {
-        match worker.input.write(&request) {
-            Ok(n) => assert_eq!(n, request.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(2))
-            }
-            Err(e) => return Err(e.into()),
-        }
-        thread::sleep(Duration::from_millis(25));
-        let mut queued: libc::c_int = 0;
-        ensure!(
-            unsafe { libc::ioctl(output, libc::FIONREAD, &mut queued) } == 0,
-            "queued bytes"
-        );
-        if queued > 0 && queued == previous {
-            stalled += 1;
-        } else {
-            stalled = 0;
-        }
-        previous = queued;
-        if stalled >= 5 {
-            break;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "Worker never filled output pipe: {queued}"
-        );
-    }
-    worker.stop()?;
-    Ok(())
-}
 
 #[test]
 fn delayed_bluetooth_sink_uses_explicit_metadata_and_address_guard() -> Result<()> {

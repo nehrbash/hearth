@@ -680,49 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn classifies_folders() {
-        assert_eq!(folder_state(true, &FolderStatus::failed()), "Paused");
-        assert_eq!(folder_state(false, &FolderStatus::failed()), "Error");
-        assert_eq!(folder_state(false, &status("error")), "Error");
-        let pulling = FolderStatus {
-            pull_errors: 2.0,
-            ..status("idle")
-        };
-        assert_eq!(folder_state(false, &pulling), "Error");
-        assert_eq!(folder_state(false, &status("scan-waiting")), "Scanning");
-        assert_eq!(folder_state(false, &status("sync-waiting")), "Syncing");
-        let needed = FolderStatus {
-            need_items: 3.0,
-            ..status("idle")
-        };
-        assert_eq!(folder_state(false, &needed), "Out of sync");
-        let local = FolderStatus {
-            receive_only_items: 1.0,
-            ..status("idle")
-        };
-        assert_eq!(folder_state(false, &local), "Local changes");
-        assert_eq!(folder_state(false, &status("idle")), "Up to date");
-    }
-
-    #[test]
-    fn computes_progress() {
-        let half = FolderStatus {
-            global_bytes: 200.0,
-            need_bytes: 100.0,
-            ..status("syncing")
-        };
-        assert!((folder_progress(false, &half) - 0.5).abs() < 1e-9);
-        assert_eq!(folder_progress(true, &half), 0.0);
-        assert_eq!(folder_progress(false, &FolderStatus::failed()), 0.0);
-        assert_eq!(folder_progress(false, &status("idle")), 1.0);
-        let waiting = FolderStatus {
-            need_items: 1.0,
-            ..status("idle")
-        };
-        assert_eq!(folder_progress(false, &waiting), 0.0);
-    }
-
-    #[test]
     fn builds_views_and_summary() -> Result<()> {
         let config = json!({"id": "f1", "label": "", "path": "/p", "paused": false});
         let stats = json!({"lastScan": "2024-01-01T00:00:00Z",

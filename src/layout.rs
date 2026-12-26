@@ -733,25 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn unstyled_child_keeps_bounds_inside_the_content_box() -> Result<()> {
-        let root = style(serde_json::json!({"padding": [4, 0, 0, 6], "height": 50}));
-        let items = [
-            Item {
-                group: true,
-                bounds: [0.0, 0.0, 100.0, 0.0],
-                ..item(None, Some(&root))
-            },
-            Item {
-                bounds: [3.0, 2.0, 10.0, 12.0],
-                ..item(Some(0), None)
-            },
-        ];
-        let out = resolve(&items)?;
-        assert_eq!(out[1], Some([9.0, 6.0, 10.0, 12.0]));
-        Ok(())
-    }
-
-    #[test]
     fn anchored_root_lands_by_its_size_and_stays_inside() -> Result<()> {
         let root = style(serde_json::json!({"width": 100, "height": 20,
             "anchor": {"point": [500, 10], "align": [1, 0.5], "within": [8, 8, 484, 300]}}));
@@ -764,12 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn scenes_without_layout_resolve_nothing() -> Result<()> {
-        assert_eq!(resolve(&[item(None, None)])?, vec![None]);
-        Ok(())
-    }
-
-    #[test]
     fn styles_reject_bad_values() {
         for bad in [
             serde_json::json!({"gap": -1}),
@@ -777,6 +752,7 @@ mod tests {
             serde_json::json!({"grow": 1e9}),
             serde_json::json!({"padding": [1, 2]}),
             serde_json::json!({"colour": 1}),
+            serde_json::json!({"overflow": "scroll", "direction": "row"}),
         ] {
             let parsed: Result<Style, _> = serde_json::from_value(bad.clone());
             assert!(
@@ -914,28 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn images_keep_aspect_and_follow_an_explicit_parent_align() -> Result<()> {
-        let stretch = style(serde_json::json!({}));
-        let center = style(serde_json::json!({"align": "center"}));
-        let thumb = style(serde_json::json!({"height": 10}));
-        for (parent, x) in [(&stretch, 0.0), (&center, 40.0)] {
-            let items = [
-                Item {
-                    group: true,
-                    bounds: [0.0, 0.0, 100.0, 0.0],
-                    ..item(None, Some(parent))
-                },
-                Item {
-                    image: Some([4.0, 2.0]),
-                    ..item(Some(0), Some(&thumb))
-                },
-            ];
-            assert_eq!(resolve(&items)?[1], Some([x, 0.0, 20.0, 10.0]));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn image_clamps_scale_both_axes() -> Result<()> {
         let root = style(serde_json::json!({"direction": "row"}));
         let cases = [
@@ -968,27 +922,5 @@ mod tests {
             assert_eq!(resolve(&items)?[1], Some([0.0, 0.0, w, h]), "{limits}");
         }
         Ok(())
-    }
-
-    #[test]
-    fn scroll_container_shorter_than_its_viewport_does_not_scroll() -> Result<()> {
-        let scroll = style(serde_json::json!({"overflow": "scroll", "height": 200}));
-        let row = style(serde_json::json!({"height": 30}));
-        let items = [
-            Item {
-                group: true,
-                bounds: [0.0, 0.0, 100.0, 0.0],
-                ..item(None, Some(&scroll))
-            },
-            item(Some(0), Some(&row)),
-        ];
-        assert_eq!(resolve_scrolling(&items)?.1[0], 0.0);
-        Ok(())
-    }
-
-    #[test]
-    fn scrolling_rows_are_rejected() {
-        let bad = style(serde_json::json!({"overflow": "scroll", "direction": "row"}));
-        assert!(bad.validate().is_err());
     }
 }

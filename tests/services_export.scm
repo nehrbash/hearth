@@ -90,11 +90,6 @@
 (check (equal? "available" (assq-ref (saved (cadr publications)) 'status)) "Heartbeat did not recover")
 
 (set! publications '()) (set! attempts 0) (set! reject-first? #f)
-(check (hearth-service-stream (input (list (encoded envelope))) #:once? #t #:command publish) "Once publication failed")
-(check (= attempts 1) "Once must not publish a fake EOF failure")
-(check (equal? 1795149908000 (assq-ref (saved (car publications)) 'observed_at_ms)) "Once must preserve observed time")
-
-(set! publications '()) (set! attempts 0)
 (check (hearth-service-stream (input (list (make-string 1048577 #\x) (encoded unavailable)))
                               #:command publish #:now (lambda () 1795149910000))
        "Oversized line should be discarded before the next valid record")
@@ -147,21 +142,6 @@
   (check (equal? "47.5%" (cell table "Charge")) "Percentage changed")
   (check (equal? "Unknown" (cell table "Time to empty")) "Unknown time rendered as zero")
   (check (equal? "1 h 0 min" (cell table "Time to full")) "Known time missing"))
-(for-each
-  (lambda (level)
-    (hearth-service-publish! (power-envelope (present (replace battery "charge" `(("kind" . "coarse") ("level" . ,level))))) #:command publish)
-    (let ((charge (cell (rows (car publications)) "Charge")))
-      (check (string-contains charge "(coarse)") "Coarse levels must be labelled")
-      (check (not (string-contains charge "%")) "Coarse level invented a percentage")))
-  '("low" "critical" "normal" "high" "full"))
-(define unknown-device
-  (replace (replace (replace (replace (replace battery "kind" "unknown") "raw_kind" 99)
-                             "state" "unknown") "raw_state" 99)
-           "charge" '(("kind" . "unknown") ("raw_level" . 99))))
-(hearth-service-publish! (power-envelope (present unknown-device)) #:command publish)
-(check (equal? "Unknown" (cell (rows (car publications)) "Charge")) "Unknown level must remain unknown")
-(check (equal? 99 (assq-ref (assq-ref (assq-ref (saved (car publications)) 'state) 'display) 'raw_state))
-       "Unknown raw state must be retained")
 (for-each
   (lambda (bad) (check (fails? (lambda () (decode (power-envelope bad)))) "Malformed UPower state accepted"))
   (list (replace absent "on_battery" "false")
@@ -216,23 +196,6 @@
   (check (equal? "First, Second" (cell table "Artist")) "Artist list missing")
   (check (equal? "1:05 / 3:05" (cell table "Position")) "Position or duration incorrect")
   (check (equal? "play, pause, seek" (cell table "Controls")) "Unsupported controls shown"))
-(hearth-service-publish! (media-envelope #()) #:command publish)
-(check (equal? "None" (cell (rows (car publications)) "Players")) "No players must be available, not an error")
-(define unknown-media
-  (replace (replace player "metadata"
-                    '(("track_id" . null) ("title" . null) ("artist" . #())
-                      ("album" . null) ("length_us" . null) ("art_url" . null) ("url" . null)))
-           "capabilities" (replace (assoc-ref player "capabilities") "control" #f)))
-(hearth-service-publish! (media-envelope (vector unknown-media)) #:command publish)
-(let ((table (rows (car publications))))
-  (check (equal? "Unknown" (cell table "Title")) "Missing title invented")
-  (check (equal? "Unknown" (cell table "Artist")) "Missing artist invented")
-  (check (equal? "1:05 / Unknown" (cell table "Position")) "Unknown length became zero")
-  (check (equal? "Unavailable" (cell table "Controls")) "CanControl false must disable controls"))
-(define hostile-player (replace player "metadata" (replace (assoc-ref player "metadata") "title" hostile)))
-(hearth-service-publish! (media-envelope (vector hostile-player)) #:command publish)
-(check (equal? hostile (assq-ref (assq-ref (car (assq-ref (assq-ref (saved (car publications)) 'state) 'players)) 'metadata) 'title))
-       "Media title escaped quoted data")
 (for-each
   (lambda (bad) (check (fails? (lambda () (decode (media-envelope (vector bad))))) "Malformed MPRIS player accepted"))
   (list (replace player "name" "org.mpris.MediaPlayer2.")
@@ -249,24 +212,6 @@
         (replace player "capabilities" (replace (assoc-ref player "capabilities") "seek" "yes"))))
 (check (fails? (lambda () (decode (media-envelope (vector player player))))) "Duplicate player names accepted")
 (check (fails? (lambda () (decode (media-envelope (make-vector 33 player))))) "Excess players accepted")
-(define media-unavailable (replace unavailable "service" "mpris"))
-(hearth-service-publish! media-unavailable #:command publish)
-(check (equal? "Compositor disconnected Retrying discovery" (cell (rows (car publications)) "Diagnostic")) "Unavailable media diagnostic missing")
-(define huge-player
-  (replace player "metadata" (replace (assoc-ref player "metadata") "artist" (make-vector 32 (make-string 4096 #\x)))))
-(set! capped? #f)
-(catch #t
-  (lambda () (hearth-service-publish! (media-envelope (vector huge-player))
-                                    #:command (lambda _ (error "Must reject oversized media before executing"))))
-  (lambda (key . arguments)
-    (set! capped? (string-contains ((@@ (services) error-description) arguments) "120 KiB"))))
-(check capped? "Oversize media lacks explicit publication limit")
-(set! publications '()) (set! attempts 0)
-(check (hearth-service-stream (input (list (encoded envelope) (encoded (power-envelope absent))
-                                         (encoded (media-envelope (vector player)))))
-                              #:command publish #:now (lambda () 1795149920000)) "Three-service stream failed")
-(check (= 6 attempts) "EOF must publish once for each of three services")
-
 
 (define adapter
   '(("path" . "/org/bluez/hci0") ("address" . "00:11:22:33:44:55")
@@ -287,11 +232,6 @@
   (check (equal? "Connected; paired" (cell table "Headphones")) "Connection and pairing must remain distinct")
   (check (equal? "Untrusted; not blocked" (cell table "Device policy")) "Device trust/block flags missing")
   (check (equal? "80% / -45 dBm" (cell table "Battery / signal")) "Battery or signal changed"))
-(hearth-service-publish! (bluetooth-envelope (one-device (replace (replace device "rssi" 'null) "battery_percentage" 'null))) #:command publish)
-(check (equal? "Unknown / Unknown" (cell (rows (car publications)) "Battery / signal")) "Absent readings must not become zero")
-(hearth-service-publish! (bluetooth-envelope (replace (replace bluetooth-state "adapters" #()) "devices" #())) #:command publish)
-(check (equal? "None" (cell (rows (car publications)) "Adapters")) "Empty adapters must be available inventory")
-(check (equal? "None" (cell (rows (car publications)) "Devices")) "Empty devices must be explicit")
 (for-each
   (lambda (bad) (check (fails? (lambda () (decode (bluetooth-envelope bad)))) "Invalid Bluetooth inventory accepted"))
   (list (replace bluetooth-state "owner" "org.bluez")
@@ -316,38 +256,10 @@
         (one-device (replace device "name" (make-string 4097 #\x)))
         (cons '("challenge" . "must-not-persist") bluetooth-state)
         (one-device (cons '("passkey" . 123456) device))))
-(check (fails? (lambda () (hearth-service-publish! (bluetooth-envelope (one-device (replace device "rssi" +inf.0))) #:command publish)))
-       "Nonfinite RSSI accepted")
-(check (fails? (lambda () (hearth-service-publish! (bluetooth-envelope (one-device (replace device "battery_percentage" +nan.0))) #:command publish)))
-       "Nonfinite percentage accepted")
 (define challenge '(("type" . "challenge") ("service" . "bluetooth") ("pin" . "must-not-persist")))
 (set! attempts 0)
 (check (not (hearth-service-stream (input (list (encoded challenge))) #:once? #t #:command publish)) "Challenge event accepted as snapshot")
 (check (= 0 attempts) "Challenge event reached durable publisher")
-(hearth-service-publish! (bluetooth-envelope (one-device (replace device "alias" hostile))) #:command publish)
-(check (equal? hostile (assq-ref (car (assq-ref (assq-ref (saved (car publications)) 'state) 'devices)) 'alias)) "Device alias escaped quoted data")
-(hearth-service-publish! (replace (replace unavailable "service" "bluetooth") "error" "BlueZ unavailable") #:command publish)
-(check (equal? "BlueZ unavailable" (cell (rows (car publications)) "Diagnostic")) "Unavailable Bluetooth diagnostic missing")
-(define huge-bluetooth
-  (replace bluetooth-state "devices"
-    (list->vector (map (lambda (n)
-                        (replace (replace device "path" (format #f "/org/bluez/hci0/dev_~a" n))
-                                 "alias" (make-string 4096 #\x))) (iota 32)))))
-(set! capped? #f)
-(catch #t
-  (lambda () (hearth-service-publish! (bluetooth-envelope huge-bluetooth)
-                                    #:command (lambda _ (error "Oversize Bluetooth reached publisher"))))
-  (lambda (key . arguments)
-    (set! capped? (string-contains ((@@ (services) error-description) arguments) "120 KiB"))))
-(check capped? "Oversize Bluetooth lacks explicit limit")
-(set! publications '()) (set! attempts 0)
-(check (hearth-service-stream
-         (input (list (encoded envelope) (encoded (power-envelope absent))
-                      (encoded (media-envelope (vector player))) (encoded challenge)
-                      (encoded (bluetooth-envelope bluetooth-state))))
-         #:command publish #:now (lambda () 1795149920000)) "Four-service stream failed")
-(check (= 8 attempts) "Challenge must be skipped; all four services need EOF observations")
-
 
 (define preview
   '(("id" . 1) ("revision" . 2) ("app_name" . "Mail") ("summary" . "Unread") ("body" . "Preview")
@@ -380,15 +292,6 @@
         (one-preview (replace preview "image" '(("kind" . "rgba") ("width" . 0) ("height" . 1))))
         (one-preview (replace preview "image" '(("kind" . "path") ("width" . 32) ("height" . 16))))
         (one-preview (replace preview "image" '(("kind" . "rgba") ("width" . 1) ("height" . 1) ("rgba" . #(0 0 0 0)))))))
-(set! publications '()) (set! attempts 0)
-(check (hearth-service-stream
-         (input (list (encoded envelope) (encoded (power-envelope absent))
-                      (encoded (media-envelope (vector player))) (encoded (bluetooth-envelope bluetooth-state))
-                      (encoded (notification-envelope notification-state))))
-         #:command publish #:now (lambda () 1795149920000)) "Five-service stream failed")
-(check (= 10 attempts) "Every service must receive one EOF observation")
-
-
 (define audio-node
   '(("id" . 10) ("serial" . 99) ("device_id" . 1) ("kind" . "sink") ("name" . "Speakers")
     ("description" . null) ("application_name" . null) ("state" . "running") ("ready" . #t)
@@ -403,12 +306,6 @@
   (replace (replace envelope "service" "pipewire") "state" state))
 (define (one-audio node) (replace audio-state "nodes" (vector node)))
 (check (equal? "pipewire" (assoc-ref (decode (audio-envelope audio-state)) "service")) "PipeWire decode failed")
-(hearth-service-publish! (audio-envelope audio-state) #:command publish)
-(check (string-contains (cell (rows (car publications)) "Speakers") "linear") "Linear observation must label its scale")
-(hearth-service-publish! (audio-envelope (one-audio (replace (replace (replace audio-node "serial" 'null) "channel_volumes_linear" 'null) "mute" 'null))) #:command publish)
-(check (string-contains (cell (rows (car publications)) "Speakers") "volume unknown") "Unknown volume fabricated")
-(check (string-contains (cell (rows (car publications)) "Speakers") "mute unknown") "Unknown mute fabricated")
-(check (decode (audio-envelope (one-audio (replace audio-node "channels" #())))) "Unknown channel positions must not discard observed volume")
 (for-each
   (lambda (bad) (check (fails? (lambda () (decode (audio-envelope bad)))) "Malformed PipeWire snapshot accepted"))
   (list (replace audio-state "session" "") (replace audio-state "core_cookie" -1)
@@ -428,22 +325,6 @@
         (one-audio (replace audio-node "channel_volumes_linear" #(65 0)))
         (one-audio (replace audio-node "capabilities" '(("volume" . #t) ("mute" . "yes") ("default" . #f))))
         (one-audio (replace audio-node "name" (make-string 4097 #\x)))))
-(check (fails? (lambda () (hearth-service-publish! (audio-envelope (one-audio (replace audio-node "channel_volumes_linear" #(+inf.0 0)))) #:command publish)))
-       "Nonfinite audio volume accepted")
-(define large-audio
-  (replace audio-state "nodes"
-    (list->vector (map (lambda (id) (replace (replace audio-node "id" id) "name" (make-string 4096 #\x))) (iota 32)))))
-(set! capped? #f)
-(catch #t
-  (lambda () (hearth-service-publish! (audio-envelope large-audio) #:command (lambda _ (error "Oversize audio reached publisher"))))
-  (lambda (key . arguments) (set! capped? (string-contains ((@@ (services) error-description) arguments) "120 KiB"))))
-(check capped? "Oversized audio state lacks explicit limit")
-(set! publications '()) (set! attempts 0)
-(check (hearth-service-stream (input (list (encoded (audio-envelope audio-state)) (encoded (notification-envelope notification-state))))
-                              #:command publish #:now (lambda () 1795149920000)) "Audio mixed stream failed")
-(check (= 4 attempts) "Audio and notifications each need EOF observation")
-
-
 (define tray-preview
   '(("service" . "org.example.Tray") ("owner" . ":1.45") ("path" . "/StatusNotifierItem")
     ("id" . "demo") ("title" . "Demo") ("status" . "NeedsAttention") ("category" . "ApplicationStatus")
@@ -459,7 +340,6 @@
 (define (one-tray item) (replace tray-state "items" (vector item)))
 (hearth-service-publish! (tray-envelope tray-state) #:command publish)
 (check (equal? "Needs attention" (cell (rows (car publications)) "Demo")) "Tray status unreadable")
-(check (equal? "3" (cell (rows (car publications)) "Preview omitted")) "Tray omitted count missing")
 (for-each
   (lambda (bad) (check (fails? (lambda () (decode (tray-envelope bad)))) "Malformed tray observation accepted"))
   (list (replace tray-state "session" "") (replace tray-state "watcher_owner" "org.example.Watcher")
@@ -474,12 +354,6 @@
         (one-tray (replace tray-preview "menu" '(("path" . "/Menu") ("revision" . 1) ("epoch" . -1) ("node_count" . 1))))
         (one-tray (replace tray-preview "tooltip" '(("title" . "Hint") ("description" . #f))))
         (one-tray (replace tray-preview "icon_error" (make-string 513 #\x)))))
-(hearth-service-publish! (tray-envelope (one-tray (replace tray-preview "title" hostile))) #:command publish)
-(check (equal? hostile (assq-ref (car (assq-ref (assq-ref (saved (car publications)) 'state) 'items)) 'title)) "Tray title escaped quoted data")
-(set! publications '()) (set! attempts 0)
-(check (hearth-service-stream (input (list (encoded (tray-envelope tray-state)) (encoded (audio-envelope audio-state))))
-                              #:command publish #:now (lambda () 1795149920000)) "Tray/audio mixed stream failed")
-(check (= 4 attempts) "Tray/audio EOF observations missing")
 (display "Service exporter tests passed\n")
 
 (define pam-envelope

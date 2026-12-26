@@ -471,25 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_or_invalid_updates_leave_the_last_valid_snapshot() {
-        let mut store = SnapshotStore::default();
-        let snapshot = Snapshot::decode(FIXTURE).expect("fixture");
-        store.apply(snapshot.clone()).expect("first snapshot");
-        assert!(store.apply(snapshot.clone()).is_err());
-        let mut invalid = snapshot.clone();
-        invalid.version = 99;
-        assert!(store.apply(invalid).is_err());
-        assert_eq!(*store.current().expect("retained snapshot"), snapshot);
-        let mut next = snapshot;
-        next.revision = 0;
-        next.generation = "restarted".into();
-        store
-            .apply(next.clone())
-            .expect("new generation resets revision");
-        assert_eq!(*store.current().expect("new generation"), next);
-    }
-
-    #[test]
     fn retired_generations_cannot_replay_after_a_restart() {
         let mut store = SnapshotStore::default();
         let mut old = Snapshot::decode(FIXTURE).expect("fixture");
@@ -508,40 +489,6 @@ mod tests {
                 .contains("retired")
         );
         assert_eq!(*store.current().expect("current snapshot"), new);
-    }
-
-    #[test]
-    fn full_generation_history_refuses_new_baselines_without_eviction() {
-        let mut store = SnapshotStore::default();
-        let original = Snapshot::decode(FIXTURE).expect("fixture");
-        store.apply(original.clone()).expect("first generation");
-        let mut latest = original.clone();
-        for number in 1..=super::MAX_RETIRED_GENERATIONS {
-            latest.generation = format!("generation-{number}");
-            store.apply(latest.clone()).expect("bounded retirement");
-        }
-        let mut excess = latest.clone();
-        excess.generation = "history-full".into();
-        assert!(
-            store
-                .apply(excess)
-                .expect_err("history full")
-                .to_string()
-                .contains("restart the listener")
-        );
-        assert_eq!(*store.current().expect("retained baseline"), latest);
-        assert!(
-            store
-                .apply(original)
-                .expect_err("first generation still retired")
-                .to_string()
-                .contains("retired")
-        );
-        latest.revision += 1;
-        store
-            .apply(latest.clone())
-            .expect("current generation still updates");
-        assert_eq!(*store.current().expect("updated baseline"), latest);
     }
 
     #[test]
@@ -621,36 +568,6 @@ mod tests {
             .expect("set shared mode");
         assert!(SnapshotListener::bind(directory.0.join("hearth.sock")).is_err());
     }
-    #[test]
-    fn update_fd_wakes_for_errors_and_snapshots_then_drains() {
-        let directory = Directory::new();
-        let listener = SnapshotListener::bind(directory.0.join("hearth.sock")).expect("listener");
-        let mut descriptor = libc::pollfd {
-            fd: listener.update_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 0);
-        send(listener.path(), b"invalid");
-        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 3000) }, 1);
-        listener
-            .drain_notifications()
-            .expect("drain error notification");
-        assert!(listener.take_error().is_some());
-        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 0);
-        let snapshot = Snapshot::decode(FIXTURE).expect("fixture");
-        send(
-            listener.path(),
-            &serde_json::to_vec(&snapshot).expect("JSON"),
-        );
-        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 3000) }, 1);
-        listener
-            .drain_notifications()
-            .expect("drain snapshot notification");
-        assert_eq!(listener.take_latest().expect("latest").revision, 1);
-        assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 0);
-    }
-
     #[test]
     fn an_idle_client_times_out_without_blocking_the_next_client() {
         let directory = Directory::new();

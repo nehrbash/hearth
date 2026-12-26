@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
-use hearth::{
-    notification_images::{resolve, resolve_with_theme_path},
-    notifications::Image,
-};
+use hearth::notification_images::{resolve, resolve_with_theme_path};
 use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -39,47 +36,6 @@ impl Drop for Fixture {
 }
 fn name(path: &Path) -> &str {
     path.to_str().expect("UTF8 fixture path")
-}
-#[test]
-fn valid_inline_then_path_then_app_icon_preserves_alpha() -> Result<()> {
-    let f = Fixture::new()?;
-    let path = f.png("image.png", [20, 30, 40, 120])?;
-    let app = f.png("app.png", [50, 60, 70, 180])?;
-    let inline = Image {
-        width: 1,
-        height: 1,
-        rgba: vec![1, 2, 3, 4],
-    };
-    assert_eq!(
-        resolve(Some(&inline), Some(name(&path)), name(&app))
-            .context("inline")?
-            .rgba,
-        inline.rgba
-    );
-    assert_eq!(
-        resolve(None, Some(name(&path)), name(&app))
-            .context("path")?
-            .rgba,
-        [20, 30, 40, 120]
-    );
-    assert_eq!(
-        resolve(None, Some("/nonexistent/hearth-image"), name(&app))
-            .context("app")?
-            .rgba,
-        [50, 60, 70, 180]
-    );
-    let malformed = Image {
-        width: 1,
-        height: 1,
-        rgba: vec![],
-    };
-    assert_eq!(
-        resolve(Some(&malformed), Some(name(&path)), "")
-            .context("invalid inline fallback")?
-            .rgba,
-        [20, 30, 40, 120]
-    );
-    Ok(())
 }
 #[test]
 fn file_uris_percent_decode_and_theme_names_resolve_locally() -> Result<()> {

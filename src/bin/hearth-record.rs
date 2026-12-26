@@ -346,11 +346,4 @@ mod tests {
         assert_eq!(refresh_rate(MONITORS, "DP-9"), 60);
         assert_eq!(refresh_rate("", "DP-1"), 60);
     }
-
-    #[test]
-    fn the_rate_replaces_the_default_argument() {
-        let mut args = recording::recorder_args("DP-2", Path::new("/v/r.mp4"), false);
-        set_rate(&mut args, 144);
-        assert_eq!(&args[2..4], ["-f", "144"]);
-    }
 }

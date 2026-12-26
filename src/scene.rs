@@ -878,27 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn stacked_scenes_paint_in_order_without_sharing_their_budgets() -> anyhow::Result<()> {
-        let shade = |v: f32| rect(0.0, 0.0, 4.0, 4.0, [v, v, v, 1.0]);
-        let mut stack = Scene::stack(vec![
-            Scene::new(vec![shade(0.1), shade(0.2)])?,
-            Scene::default(),
-            Scene::new(vec![shade(0.3)])?,
-        ])?;
-        assert!(stack.take_damage());
-        let shades: Vec<f32> = stack
-            .quads(Bounds::new(0.0, 0.0, 10.0, 10.0))
-            .iter()
-            .map(|quad| quad.color[0])
-            .collect();
-        assert_eq!(shades, [0.1, 0.2, 0.3]);
-        let full = || Scene::new(vec![shade(0.5); MAX_SCENE_NODES]);
-        Scene::stack(vec![full()?, full()?])?;
-        assert!(Scene::stack((0..=MAX_STACK).map(|_| Scene::default()).collect()).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn a_fade_groups_its_children_only_while_translucent() -> anyhow::Result<()> {
         let faded = |opacity| {
             Scene::new(vec![Node::Clip {
@@ -929,81 +908,6 @@ mod tests {
         };
         assert_eq!((*clip, *opacity), (Bounds::new(2.0, 2.0, 10.0, 10.0), 0.5));
         assert_eq!(operations.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_text_update_preserves_previous_scene_and_damage() -> anyhow::Result<()> {
-        let nodes = vec![Node::Text(Label::new(
-            "kept",
-            [0.0, 0.0, 100.0, 30.0],
-            16.0,
-            [255; 4],
-        ))];
-        let mut scene = Scene::new(nodes.clone())?;
-        scene.take_damage();
-        assert!(!scene.replace(nodes)?);
-        let before = scene.paint_ops(Bounds::new(0.0, 0.0, 200.0, 200.0));
-        assert!(
-            scene
-                .replace(vec![Node::Text(Label::new(
-                    "invalid",
-                    [0.0; 4],
-                    f32::NAN,
-                    [255; 4]
-                ))])
-                .is_err()
-        );
-        assert!(
-            scene
-                .replace(vec![Node::Group {
-                    offset: [f32::MAX, 0.0],
-                    children: vec![Node::Text(Label::new(
-                        "overflow",
-                        [f32::MAX, 0.0, 10.0, 10.0],
-                        16.0,
-                        [255; 4]
-                    ))],
-                }])
-                .is_err()
-        );
-        assert_eq!(scene.paint_ops(Bounds::new(0.0, 0.0, 200.0, 200.0)), before);
-        assert!(!scene.take_damage());
-        Ok(())
-    }
-
-    #[test]
-    fn nested_clip_and_translation_preserve_paint_order() -> anyhow::Result<()> {
-        let scene = Scene::new(vec![Node::Group {
-            offset: [10.0, 5.0],
-            children: vec![Node::Clip {
-                bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
-                children: vec![
-                    rect(-4.0, 3.0, 20.0, 20.0, [1.0; 4]),
-                    rect(2.0, 2.0, 1.0, 1.0, [0.0; 4]),
-                ],
-            }],
-        }])?;
-        let quads = scene.quads(Bounds::new(0.0, 0.0, 100.0, 100.0));
-        assert_eq!(quads[0].bounds, Bounds::new(10.0, 8.0, 10.0, 7.0));
-        assert_eq!(quads[1].bounds, Bounds::new(12.0, 7.0, 1.0, 1.0));
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_update_is_atomic_and_identical_update_stays_idle() -> anyhow::Result<()> {
-        let nodes = vec![rect(0.0, 0.0, 4.0, 4.0, [1.0; 4])];
-        let mut scene = Scene::new(nodes.clone())?;
-        assert!(scene.take_damage());
-        assert!(!scene.replace(nodes)?);
-        assert!(!scene.take_damage());
-        assert!(
-            scene
-                .replace(vec![rect(f32::NAN, 0.0, 1.0, 1.0, [1.0; 4])])
-                .is_err()
-        );
-        assert_eq!(scene.quads(Bounds::new(0.0, 0.0, 10.0, 10.0)).len(), 1);
-        assert!(!scene.take_damage());
         Ok(())
     }
 

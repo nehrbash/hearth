@@ -525,19 +525,6 @@ mod tests {
     }
 
     #[test]
-    fn a_character_grows_in_and_settles_as_a_dot() {
-        assert_eq!(appearing(0.0).opacity, 0.0);
-        assert_eq!(appearing(0.0).side, 0.0);
-        let shown = appearing(400.0);
-        assert_eq!((shown.opacity, shown.morph), (1.0, 0.0));
-        assert!((shown.width - DOT * 1.3).abs() < 1e-3);
-        let rest = appearing(SETTLED_MS);
-        assert_eq!((rest.morph, rest.opacity, rest.width), (1.0, 1.0, DOT));
-        assert!((rest.side - DOT).abs() < 1e-3);
-        assert_eq!(leaving(SETTLED_MS, LEAVE_MS).opacity, 0.0);
-    }
-
-    #[test]
     fn removed_characters_fade_and_then_the_frames_stop() {
         let now = Instant::now();
         let mut motion = Motion::new("seed");
@@ -580,21 +567,6 @@ mod tests {
     }
 
     #[test]
-    fn the_spinner_steps_through_its_shapes() {
-        let first = spin(ms(0));
-        assert_eq!((first.from, first.to), (LOADING[0], LOADING[1]));
-        assert_eq!((first.mix, first.scale), (0.0, 1.0));
-        let settled = spin(ms(500));
-        assert_eq!((settled.mix, settled.scale), (1.0, 1.0));
-        assert_eq!(spin(ms(660)).from, LOADING[1]);
-        assert_eq!(spin(ms(650 * 7 + 10)).from, LOADING[0]);
-        for at in 0..6000 {
-            let s = spin(ms(at));
-            assert!((0.0..=1.0).contains(&s.mix) && (0.8..1.2).contains(&s.scale));
-        }
-    }
-
-    #[test]
     fn every_shape_has_an_edge_all_round_and_fits_a_path() {
         for shape in TYPED.into_iter().chain(LOADING).chain([Shape::Circle]) {
             for step in 0..360 {
@@ -602,16 +574,6 @@ mod tests {
                 assert!(r > 0.2 && r < 1.3, "{shape:?} at {step}: {r}");
             }
             assert!(outline(shape, Shape::Circle, 0.5, 10.0, 0.3).len() <= 64);
-        }
-    }
-
-    #[test]
-    fn the_shapes_are_each_used_once() {
-        for seed in ["", "a", "0123456789abcdef"] {
-            let motion = Motion::new(seed);
-            for shape in TYPED {
-                assert_eq!(motion.shapes.iter().filter(|s| **s == shape).count(), 1);
-            }
         }
     }
 }

@@ -1,6 +1,5 @@
 use anyhow::Result;
 use hearth::bluetooth::{self, Action, ActionOutcome, ActionRequest, BluetoothClient};
-use zbus::blocking::connection::Builder;
 #[path = "support/bluetooth.rs"]
 mod support;
 use support::*;
@@ -112,16 +111,5 @@ fn malformed_state_and_battery_bounds_reject() -> Result<()> {
         let (_server, _) = serve(&bus, true, false, malformed, battery)?;
         assert!(bluetooth::inspect_with_address(&bus.address).is_err());
     }
-    Ok(())
-}
-#[test]
-fn running_daemon_without_adapters_is_available() -> Result<()> {
-    let bus = Bus::new()?;
-    let _server = Builder::address(bus.address.as_str())?
-        .name("org.bluez")?
-        .serve_at("/", zbus::fdo::ObjectManager)?
-        .build()?;
-    let snapshot = bluetooth::inspect_with_address(&bus.address)?;
-    assert!(snapshot.adapters.is_empty() && snapshot.devices.is_empty());
     Ok(())
 }

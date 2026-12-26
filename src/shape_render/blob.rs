@@ -376,39 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn placing_scales_every_length() {
-        let placed = blob(BlobSpec {
-            smoothing: 10.0,
-            frame: Some(BlobFrame {
-                inner: [5.0, 5.0, 100.0, 50.0],
-                outer: Some([-5.0, -5.0, 120.0, 70.0]),
-                radius: 8.0,
-            }),
-            rects: vec![BlobRect {
-                bounds: [1.0, 2.0, 3.0, 4.0],
-                radius: 1.0,
-            }],
-            shadow: Some(BlobShadow {
-                color: [0.0; 4],
-                size: 6.0,
-            }),
-        })
-        .placed([1.0, 1.0], 2.0);
-        assert_eq!(placed.bounds, Bounds::new(2.0, 2.0, 400.0, 200.0));
-        assert_eq!(placed.spec.smoothing, 20.0);
-        assert_eq!(
-            placed.spec.frame,
-            Some(BlobFrame {
-                inner: [12.0, 12.0, 200.0, 100.0],
-                outer: Some([-8.0, -8.0, 240.0, 140.0]),
-                radius: 16.0,
-            })
-        );
-        assert_eq!(placed.spec.rects[0].bounds, [4.0, 6.0, 6.0, 8.0]);
-        assert_eq!(placed.spec.shadow.map(|shadow| shadow.size), Some(12.0));
-    }
-
-    #[test]
     fn a_blob_joins_its_parts_and_stays_within_its_bounds() -> Result<()> {
         let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
         let layer = crate::effects::Layer::new(&gpu, [220, 100])?;

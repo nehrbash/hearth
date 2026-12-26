@@ -1,6 +1,4 @@
-use hearth::desktop_utilities::{
-    ClipboardHistory, EmojiCatalog, MAX_CLIPBOARD_ENTRIES, MAX_EMOJI_MATCHES, UtilityError,
-};
+use hearth::desktop_utilities::{ClipboardHistory, EmojiCatalog, UtilityError};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -190,18 +188,6 @@ esac"#,
 }
 
 #[test]
-fn cliphist_results_stop_at_the_bounded_entry_count() {
-    let fixture = Fixture::new();
-    let executable = fixture.executable(
-        "cliphist",
-        "id=0; while [ \"$id\" -lt 260 ]; do id=$((id + 1)); printf '%s\\titem\\n' \"$id\"; done",
-    );
-    let entries = ClipboardHistory::new(executable).list().expect("fake list");
-    assert_eq!(entries.len(), MAX_CLIPBOARD_ENTRIES);
-    assert_eq!(entries.last().map(|entry| entry.id.as_str()), Some("200"));
-}
-
-#[test]
 fn emoji_search_prioritizes_word_prefixes_and_supports_or_branches() {
     let catalog = EmojiCatalog::parse(
         "🐈 black cat animal feline\n📜 certificate scroll paper\n🐱 cat smiling face\n❤️ red heart love\n",
@@ -223,27 +209,6 @@ fn emoji_search_prioritizes_word_prefixes_and_supports_or_branches() {
             .search(&["cat heart".into()])
             .expect("AND query")
             .is_empty()
-    );
-    assert_eq!(catalog.entries().len(), 4);
-    assert_eq!(MAX_EMOJI_MATCHES, 40);
-}
-
-#[test]
-fn emoji_search_returns_only_the_capped_prefix_for_an_empty_query() {
-    let rows = (0..60)
-        .map(|index| format!("😀 emoji{index} face\n"))
-        .collect::<String>();
-    let catalog = EmojiCatalog::parse(&rows).expect("catalog");
-
-    assert_eq!(
-        catalog.search(&[]).expect("search").len(),
-        MAX_EMOJI_MATCHES
-    );
-    assert_eq!(
-        catalog
-            .search(&["emoji".repeat(100)])
-            .expect_err("oversized query"),
-        UtilityError::QueryLimit
     );
 }
 

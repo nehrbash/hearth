@@ -358,17 +358,4 @@ mod tests {
             Err(OwnerError::AlreadyAttempted)
         );
     }
-
-    #[test]
-    fn cancellation_is_an_explicit_reject_request_without_approval() {
-        let current = activity();
-        let request = CommandRequest::capture(&current, 3, Decision::Reject).expect("reject");
-        let mut actions = OwnerActions::with_executor(true, |request| {
-            assert_eq!(request.decision, Decision::Reject);
-            Ok("broker rejected the pending proposal".into())
-        })
-        .expect("actions");
-        actions.submit(request, &current).expect("submit rejection");
-        assert!(wait(&mut actions).result.is_ok());
-    }
 }

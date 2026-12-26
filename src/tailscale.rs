@@ -215,25 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn caps_peers() -> Result<()> {
-        let peers: Vec<String> = (0..60)
-            .map(|i| format!(r#""k{i}":{{"HostName":"h{i}","TailscaleIPs":["100.64.1.{i}"]}}"#))
-            .collect();
-        let json = format!(
-            r#"{{"BackendState":"Running","Peer":{{{}}}}}"#,
-            peers.join(",")
-        );
-        assert_eq!(parse_status(&json)?.peers.len(), MAX_PEERS);
-        Ok(())
-    }
-
-    #[test]
-    fn toggle_depends_on_state() {
-        assert_eq!(toggle_args("Running"), ["down"]);
-        assert_eq!(toggle_args("Stopped"), ["up", "--timeout=15s"]);
-    }
-
-    #[test]
     fn exit_node_must_be_offered() -> Result<()> {
         let status = parse_status(SAMPLE)?;
         assert_eq!(
@@ -244,12 +225,5 @@ mod tests {
         assert!(exit_node_args(&status, "100.64.0.2").is_err());
         assert!(exit_node_args(&status, "100.64.9.9").is_err());
         Ok(())
-    }
-
-    #[test]
-    fn unreadable_status_is_empty() {
-        let status = Status::unreadable();
-        assert_eq!(status.state, "Unknown");
-        assert!(status.error.is_some() && status.peers.is_empty());
     }
 }

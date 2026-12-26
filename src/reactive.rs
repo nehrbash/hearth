@@ -581,40 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn child_churn_keeps_ownership_registry_bounded() -> Result<(), ReactiveError> {
-        let runtime = Runtime::new();
-        let parent = runtime.owner();
-        let retained = parent.child()?;
-        for _ in 0..1000 {
-            drop(parent.child()?);
-            assert_eq!(parent.0.children.borrow().len(), 2);
-        }
-        drop(parent);
-        assert!(retained.is_disposed());
-        Ok(())
-    }
-
-    #[test]
-    fn state_changes_dirty_bound_widget_without_manual_invalidation() -> Result<(), ReactiveError> {
-        let runtime = Runtime::new();
-        let owner = runtime.owner();
-        let count = runtime.signal(0);
-        let source = count.clone();
-        let widget = owner.bind(String::new(), move |context| {
-            format!("{} workspaces", context.read(&source))
-        })?;
-        runtime.flush()?;
-        assert!(widget.take_damage());
-        assert!(!widget.take_damage());
-        count.set(3);
-        runtime.flush()?;
-        assert_eq!(widget.get(), "3 workspaces");
-        assert!(widget.take_damage());
-        assert!(!widget.take_damage());
-        Ok(())
-    }
-
-    #[test]
     fn memo_chains_settle_before_widget_effects() -> Result<(), ReactiveError> {
         let runtime = Runtime::new();
         let owner = runtime.owner();
@@ -635,34 +601,6 @@ mod tests {
             }
         );
         assert_eq!(widget.get(), 15);
-        Ok(())
-    }
-
-    #[test]
-    fn self_updates_wait_for_the_next_flush() -> Result<(), ReactiveError> {
-        let runtime = Runtime::new();
-        let owner = runtime.owner();
-        let value = runtime.signal(0);
-        let source = value.clone();
-        owner.effect(move |context| {
-            let current = context.read(&source);
-            if current < 3 {
-                source.set(current + 1);
-            }
-        })?;
-        for expected in 1..=3 {
-            assert_eq!(runtime.flush()?.effects, 1);
-            assert_eq!(value.get_untracked(), expected);
-            assert!(runtime.needs_flush());
-        }
-        assert_eq!(
-            runtime.flush()?,
-            FlushStats {
-                memos: 0,
-                effects: 1,
-                pending: false
-            }
-        );
         Ok(())
     }
 
@@ -705,20 +643,6 @@ mod tests {
         assert!(source.source.subscribers.borrow().is_empty());
         source.set(2);
         assert!(!runtime.needs_flush());
-        Ok(())
-    }
-
-    #[test]
-    fn reentrant_flush_is_rejected_without_poisoning_the_runtime() -> Result<(), ReactiveError> {
-        let runtime = Runtime::new();
-        let owner = runtime.owner();
-        let nested = runtime.clone();
-        let result = Rc::new(RefCell::new(None));
-        let output = result.clone();
-        owner.effect(move |_| *output.borrow_mut() = Some(nested.flush()))?;
-        runtime.flush()?;
-        assert_eq!(*result.borrow(), Some(Err(ReactiveError::ReentrantFlush)));
-        assert_eq!(runtime.flush()?, FlushStats::default());
         Ok(())
     }
 

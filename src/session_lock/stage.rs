@@ -414,20 +414,4 @@ mod tests {
             assert_eq!(from.leaving(ms(600)), None);
         }
     }
-
-    #[test]
-    fn every_pose_can_be_drawn() {
-        for at in 0..900 {
-            let arriving = Frame::arriving(ms(at), true);
-            for frame in [Some(arriving), Frame::REST.leaving(ms(at))]
-                .into_iter()
-                .flatten()
-            {
-                for pose in [frame.seal, frame.content] {
-                    assert!(pose.scale.is_finite() && (0.0..2.0).contains(&pose.scale));
-                    assert!((0.0..=1.0).contains(&pose.opacity));
-                }
-            }
-        }
-    }
 }

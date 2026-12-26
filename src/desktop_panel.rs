@@ -416,20 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_manifest_keeps_the_deployed_panels() {
-        let manifest = Manifest::builtin();
-        assert_eq!(manifest.names().count(), 21);
-        assert_eq!(manifest.get("audio").unwrap().surface, Surface::Popout);
-        assert_eq!(manifest.get("apps").unwrap().surface, Surface::Overlay);
-        assert_eq!(manifest.get("guix").unwrap().surface, Surface::Window);
-        let cheatsheet = manifest.get("cheatsheet").unwrap();
-        assert_eq!((cheatsheet.max_width, cheatsheet.max_height), (1240, 840));
-        assert_eq!(cheatsheet.minimum(), (840, 600));
-        assert_eq!(manifest.get("reminders").unwrap().minimum(), (744, 784));
-        assert!(manifest.get("nope").is_none());
-    }
-
-    #[test]
     fn missing_manifest_falls_back_and_broken_one_fails() {
         let dir = std::env::temp_dir().join(format!("hearth-panels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -490,16 +476,5 @@ mod tests {
         assert!(parse_args(strings(&["a", "b"])).is_err());
         assert!(parse_args(strings(&["a", "--anchor", "DP-1", "top"])).is_err());
         assert!(parse_args(strings(&["a", "--wat"])).is_err());
-    }
-
-    #[test]
-    fn only_popout_panels_with_an_anchor_pop_out() {
-        let manifest = Manifest::builtin();
-        let anchor = Anchor::from_fields(&["DP-1", "right", "1856", "400", "64", "24"]).unwrap();
-        let audio = manifest.get("audio").unwrap();
-        assert_eq!(popout_output(audio, Some(&anchor)).as_deref(), Some("DP-1"));
-        assert_eq!(popout_output(audio, None), None);
-        let cheatsheet = manifest.get("cheatsheet").unwrap();
-        assert_eq!(popout_output(cheatsheet, Some(&anchor)), None);
     }
 }

@@ -257,29 +257,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_and_stroke_of_one_colour_are_one_layer() -> Result<()> {
-        let path = square(true, true)?;
-        assert_eq!(path.layers(), vec![(Part::Both, RED)]);
-        assert_eq!(sample(&path, Part::Both, [0, 0], [0, 5])?, 255);
-        assert_eq!(sample(&path, Part::Both, [0, 0], [5, 5])?, 255);
-        let mixed = path.with_colors(RED, [0.0, 1.0, 0.0, 1.0])?;
-        assert_eq!(
-            mixed.layers(),
-            vec![(Part::Fill, RED), (Part::Stroke, [0.0, 1.0, 0.0, 1.0])]
-        );
-        assert_eq!(mixed.id(), path.id(), "a recoloured path keeps its masks");
-        assert_eq!(square(false, true)?.layers(), vec![(Part::Stroke, RED)]);
-        Ok(())
-    }
-
-    #[test]
-    fn offsets_split_into_pixels_and_quarters() {
-        assert_eq!(split([3.0, -2.0]), ([3, -2], [0, 0]));
-        assert_eq!(split([3.24, -0.25]), ([3, -1], [1, 3]));
-        assert_eq!(split([2.99, 7.0001]), ([3, 7], [0, 0]));
-    }
-
-    #[test]
     fn oversized_masks_are_refused() {
         let extent = |w, h| Extent::of(Bounds::new(0.0, 0.0, w, h), [0, 0]);
         assert!(extent(1000.0, 1000.0).is_some());

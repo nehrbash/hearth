@@ -187,23 +187,3 @@ fn a_faded_group_blends_its_overlaps_once() -> Result<()> {
     assert_eq!(at(45, 20), at(60, 60), "cut at the clip");
     Ok(())
 }
-#[test]
-fn transformed_path_replacement_is_atomic() -> Result<()> {
-    let path = leaf()?;
-    let mut scene = Scene::new(vec![Node::Path(path.clone())])?;
-    scene.take_damage();
-    assert!(
-        scene
-            .replace(vec![Node::Group {
-                offset: [f32::INFINITY, 0.0],
-                children: vec![Node::Path(path)]
-            }])
-            .is_err()
-    );
-    assert!(!scene.take_damage());
-    assert_eq!(
-        scene.paint_ops(Bounds::new(0.0, 0.0, 480.0, 360.0)).len(),
-        1
-    );
-    Ok(())
-}

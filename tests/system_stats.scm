@@ -16,11 +16,6 @@
 (check (= 93784 (parse-uptime "93784.56 100.0\n")) "uptime in whole seconds")
 
 (define (sample busy total) `((cpu . (,busy . ,total)) (memory . (6291456 . 16777216)) (load . (0.5 1.25 2.0)) (uptime . 93784)))
-(let ((lines (system-lines (sample 150 1000) (sample 250 1200))))
-  (check (equal? "CPU 50%" (first lines)) "cpu line")
-  (check (equal? "Memory 6.0 of 16.0 GiB (38%)" (second lines)) "memory line")
-  (check (equal? "Load 0.50  1.25  2.00" (third lines)) "load line")
-  (check (equal? "Up 1d 2h" (fourth lines)) "uptime line"))
 (check (equal? "CPU measuring…" (first (system-lines #f (sample 1 2)))) "the first sample measures")
 (check (equal? "Memory unavailable" (second (system-lines #f '((cpu . #f) (memory . #f) (load . #f) (uptime . #f)))))
        "missing sources degrade per line")

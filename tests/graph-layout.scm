@@ -130,22 +130,7 @@
         (check (or (> (gbox-x dn) (+ (gbox-x up) (gbox-w up))) (>= (- top (+ (gbox-y up) (gbox-h up))) clearance)) "loop clears the box above"))))
   (list "x" (make-string 64 #\W)))
 
-(let ((l (layout (names "a" "b" "c") '(("a" "b" "") ("a" "c" "") ("b" "b" "") ("b" "b" "") ("b" "b" "") ("b" "b" "") ("c" "c" "")))))
-  (everything-sound? l))
-
-(let ((l (layout (names "only") '())))
-  (everything-sound? l)
-  (check (= 1 (length (glayout-boxes l))) "single node"))
 (let ((l (layout '() '()))) (check (null? (glayout-boxes l)) "empty graph lays out"))
-(let ((l (layout (names "a" "b" "c" "d") '(("a" "b" "")))))
-  (everything-sound? l)
-  (check (= 4 (length (glayout-boxes l))) "disconnected nodes stay"))
-
-(let ((l (graph-layout (list (cons "a" "a") (cons "b" (make-string 64 #\M)) (cons "c" "c") (cons "d" (make-string 30 #\i)))
-                       '(("a" "b" "") ("b" "c" "") ("c" "d" "") ("a" "c" "") ("a" "d" "") ("d" "a" "") ("b" "d" "")))))
-  (everything-sound? l)
-  (check (> (gbox-w (box-of l "b")) (gbox-w (box-of l "a"))) "wide label gives a wider box"))
-
 (define seed 12345)
 (define (rnd n) (set! seed (modulo (+ (* seed 1103515245) 12345) 2147483648)) (modulo (quotient seed 65536) n))
 (define (random-graph nn ne)

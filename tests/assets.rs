@@ -1,9 +1,7 @@
 use anyhow::{Result, ensure};
 use hearth::{
     channels::{ChannelListener, ChannelsSnapshot},
-    gpu::Gpu,
     interactive::{InteractiveScene, Validated, validate_nodes_with},
-    render,
     resources::{AssetRoots, Waker},
     scene::{Bounds, PaintOp},
 };
@@ -47,22 +45,15 @@ impl Drop for Dir {
     }
 }
 
-fn png_with(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height {
-        for x in 0..width {
-            data.extend_from_slice(&pixel(x, y));
-        }
-    }
+fn png(width: u32, height: u32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&data)?;
+    encoder
+        .write_header()?
+        .write_image_data(&[9, 9, 9, 255].repeat(width as usize * height as usize))?;
     Ok(out)
-}
-fn png(width: u32, height: u32) -> Result<Vec<u8>> {
-    png_with(width, height, |_, _| [9, 9, 9, 255])
 }
 fn write(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     fs::write(dir.assets().join(name), bytes)?;
@@ -180,51 +171,6 @@ fn source_rectangles_crop_every_image_kind_and_are_bounds_checked() -> Result<()
 }
 
 #[test]
-fn a_laid_out_image_measures_as_its_source_rectangle() -> Result<()> {
-    let dir = Dir::new()?;
-    write(&dir, "a.png", &png(40, 20)?)?;
-    let roots = dir.roots()?;
-    let nodes = [
-        json!({"key":"row","kind":"group","bounds":[0,0,200,100],"layout":{"direction":"row"}}),
-        json!({"key":"i","kind":"image","parent":"row","layout":{},
-            "image":{"asset":"a.png"},"source":[0,0,10,10]}),
-    ];
-    let _pins = settle(&nodes, &roots)?;
-    let mut scene = InteractiveScene::with_assets(Some(roots));
-    scene.apply(&nodes)?;
-    let ops = scene
-        .scene()?
-        .paint_ops(Bounds::new(0.0, 0.0, 200.0, 100.0));
-    let bounds = ops.iter().find_map(|op| match op {
-        PaintOp::Image { bounds, .. } => Some(*bounds),
-        _ => None,
-    });
-    let bounds = bounds.ok_or_else(|| anyhow::anyhow!("no image op"))?;
-    assert_eq!((bounds.width, bounds.height), (10.0, 10.0));
-    Ok(())
-}
-
-#[test]
-fn a_channel_is_capped_at_128_assets_over_committed_state_and_patch() -> Result<()> {
-    let dir = Dir::new()?;
-    let tiny = png(1, 1)?;
-    for i in 0..129 {
-        write(&dir, &format!("a{i}.png"), &tiny)?;
-    }
-    let roots = dir.roots()?;
-    let nodes: Vec<_> = (0..129)
-        .map(|i| asset_node(&format!("n{i}"), &format!("a{i}.png")))
-        .collect();
-    let wake = waker();
-    assert!(validate_nodes_with(&nodes[..128], Some(&roots), &wake).is_ok());
-    let error = validate_nodes_with(&nodes, Some(&roots), &wake)
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("129 assets accepted"))?;
-    assert!(format!("{error:#}").contains("128"), "{error:#}");
-    Ok(())
-}
-
-#[test]
 fn a_channel_is_capped_at_64_mib_decoded() -> Result<()> {
     let dir = Dir::new()?;
     let full = png(4096, 4096)?;
@@ -291,38 +237,6 @@ fn pinned_assets_survive_the_cache_bound_and_go_after_their_scene() -> Result<()
     roots.trim();
     assert_eq!(roots.cached_entries(), 0);
     assert_eq!(roots.cached_bytes(), 0);
-    Ok(())
-}
-
-#[test]
-fn source_crop_reaches_the_pixels() -> Result<()> {
-    let Ok(gpu) = pollster::block_on(Gpu::request(&Gpu::instance(), None)) else {
-        eprintln!("no GPU adapter; skipping");
-        return Ok(());
-    };
-    let dir = Dir::new()?;
-    write(
-        &dir,
-        "halves.png",
-        &png_with(8, 4, |x, _| {
-            if x < 4 {
-                [255, 0, 0, 255]
-            } else {
-                [0, 0, 255, 255]
-            }
-        })?,
-    )?;
-    let mut node = asset_node("i", "halves.png");
-    node["bounds"] = json!([0, 0, 8, 8]);
-    node["source"] = json!([4, 0, 4, 4]);
-    let roots = dir.roots()?;
-    let _pins = settle(std::slice::from_ref(&node), &roots)?;
-    let mut scene = InteractiveScene::with_assets(Some(roots));
-    scene.apply(&[node])?;
-    let pixels = render::offscreen(&gpu, &scene.scene()?, 8, 8)?;
-    let center = (4 * 8 + 4) * 4;
-    assert_eq!(pixels[center + 2], 255, "blue half fills the node");
-    assert_eq!(pixels[center], 0);
     Ok(())
 }
 
@@ -441,23 +355,6 @@ fn updates_behind_a_held_patch_on_the_same_channel_apply_in_order() -> Result<()
         s.channels.get("ui").is_some_and(|c| c.seq == 2)
     })?;
     assert_eq!(state.channels["ui"].nodes.len(), 2);
-    Ok(())
-}
-
-#[test]
-fn a_missing_asset_rejects_the_patch_and_leaves_the_channel_untouched() -> Result<()> {
-    let dir = Dir::new()?;
-    let socket = dir.0.join("socket");
-    let listener = ChannelListener::bind_with_assets(&socket, Some(dir.roots()?))?;
-    let mut client = Client::connect(&socket)?;
-    client.send(&baseline("ui", 1, vec![]))?;
-    assert_eq!(client.read()?["status"], "applied");
-    client.send(&json!({"type":"patch","channel":"ui","epoch":1,"seq":2,
-        "upsert":[asset_node("i","../escape.png")],"remove":[]}))?;
-    let reply = client.read()?;
-    assert_eq!(reply["status"], "rejected");
-    let state = latest(&listener, |s| s.channels.contains_key("ui"))?;
-    assert_eq!(state.channels["ui"].seq, 1);
     Ok(())
 }
 

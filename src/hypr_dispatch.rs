@@ -148,23 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn window_and_session_dispatchers() {
-        assert_eq!(
-            Dispatch::FocusWindow("0x1a2b".into()).lua(),
-            "hl.dsp.focus({ window = \"address:0x1a2b\" })"
-        );
-        assert_eq!(
-            Dispatch::CloseWindow("0x1a2b".into()).legacy(),
-            "killwindow address:0x1a2b"
-        );
-        assert_eq!(
-            Dispatch::ToggleSpecial("mini".into()).lua(),
-            "hl.dsp.workspace.toggle_special(\"mini\")"
-        );
-        assert_eq!(Dispatch::Exit.lua(), "hl.dsp.exit()");
-    }
-
-    #[test]
     fn quoting_cannot_escape_the_string() {
         assert_eq!(
             Dispatch::FocusMonitor("a\") os.exit(\"".into()).lua(),

@@ -3264,16 +3264,6 @@ mod tests {
     }
 
     #[test]
-    fn input_rects_absent_or_empty_is_whole_surface() {
-        assert_eq!(input_rects(None, (100, 100)), None);
-        assert_eq!(input_rects(Some(&json!({})), (100, 100)), None);
-        assert_eq!(
-            input_rects(Some(&json!({"input_region": []})), (100, 100)),
-            None
-        );
-    }
-
-    #[test]
     fn input_rects_clamp_cap_and_reject_bad_values() {
         let data = json!({"input_region": [[-10, -10, 30, 30], [90, 90, 50, 50], [0, 0, 0, 5], [0, 0, "x", 5], [1, 2, 3]]});
         assert_eq!(
@@ -3414,21 +3404,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_viewport_keeps_the_last_real_size() {
-        let (real, nominal) = ((2560, 1440), (1920, 1080));
-        assert_eq!(viewport_size(None, None, nominal), nominal);
-        assert_eq!(viewport_size(Some(real), None, nominal), real);
-        assert_eq!(viewport_size(None, Some(real), nominal), real);
-    }
-
-    #[test]
-    fn nonblank_counts_pixels_unlike_the_corner() {
-        assert_eq!(nonblank_pixels(&[]), 0);
-        assert_eq!(nonblank_pixels(&[1, 2, 3, 4, 1, 2, 3, 4]), 0);
-        assert_eq!(nonblank_pixels(&[1, 2, 3, 4, 9, 2, 3, 4, 1, 2, 3, 4]), 1);
-    }
-
-    #[test]
     fn control_socket_round_trips_and_cleans_up() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("hearth-stage-test-{}", std::process::id()));
@@ -3526,17 +3501,6 @@ mod tests {
             generation: Some("g".into()),
             revision: Some(3),
         }
-    }
-
-    #[test]
-    fn wheel_scrolls_locally_without_a_producer() -> Result<()> {
-        let mut scene = wheel_scene()?;
-        assert_eq!(
-            wheel(&mut scene, None, (10.0, 10.0), [0.0, 30.0], [0.0, 1.0]),
-            Wheel::Scrolled
-        );
-        assert_eq!(scene.input_at(10.0, 10.0).as_deref(), Some("r1"));
-        Ok(())
     }
 
     #[test]

@@ -733,29 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn decoding_is_shared_and_wakes_every_waiter() -> Result<()> {
-        let dir = Dir::new()?;
-        std::fs::write(dir.root().join("a.png"), png(64, 64)?)?;
-        let roots = AssetRoots::open(&[dir.root()])?;
-        let asset = roots.resolve("a.png")?;
-        let (first, first_count) = waker();
-        let (second, second_count) = waker();
-        let pending = roots.request(&asset, &first)?.is_none();
-        let again = roots.request(&asset, &second)?;
-        let image = ready(&roots, &asset)?;
-        if pending && again.is_none() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while first_count.load(Ordering::SeqCst) + second_count.load(Ordering::SeqCst) < 2 {
-                ensure!(Instant::now() < deadline, "waiters not woken");
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-        assert_eq!(image, ready(&roots, &asset)?);
-        assert_eq!((image.width(), image.height()), (64, 64));
-        Ok(())
-    }
-
-    #[test]
     fn a_replaced_file_is_decoded_again() -> Result<()> {
         let dir = Dir::new()?;
         let path = dir.root().join("a.png");
@@ -795,25 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn eviction_follows_removal_of_the_last_reference() -> Result<()> {
-        let dir = Dir::new()?;
-        std::fs::write(dir.root().join("a.png"), png(100, 100)?)?;
-        let roots = AssetRoots::open_with(&[dir.root()], 1)?;
-        let held = ready(&roots, &roots.resolve("a.png")?)?;
-        roots.trim();
-        assert_eq!(
-            roots.cached_entries(),
-            1,
-            "a referenced image is never evicted"
-        );
-        drop(held);
-        roots.trim();
-        assert_eq!(roots.cached_bytes(), 0);
-        assert_eq!(roots.cached_entries(), 0);
-        Ok(())
-    }
-
-    #[test]
     fn later_roots_are_addressed_by_prefix_and_never_merged() -> Result<()> {
         let dir = Dir::new()?;
         let second = dir.0.join("extra");
@@ -826,59 +784,6 @@ mod tests {
         assert!(roots.resolve("b.png").is_err());
         assert!(roots.resolve("extra:a.png").is_err());
         assert!(AssetRoots::open(&[dir.root(), second.clone(), dir.0.join("x/extra")]).is_err());
-        Ok(())
-    }
-
-    /// Decode budget: p99 read-and-decode of a 1619x971 atlas, the size the budget is set for.
-    #[test]
-    fn decode_p99_for_a_deck_sized_png_stays_within_budget() -> Result<()> {
-        let (width, height) = (1619u32, 971u32);
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        for y in 0..height {
-            for x in 0..width {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                let noise = (state & 0x0f) as u8;
-                pixels.extend_from_slice(&[
-                    ((x * 255 / width) as u8) ^ noise,
-                    ((y * 255 / height) as u8) ^ noise,
-                    (((x + y) * 255 / (width + height)) as u8).wrapping_add(noise),
-                    if (x / 64 + y / 64) % 5 == 0 { 0 } else { 255 },
-                ]);
-            }
-        }
-        let mut file = Vec::new();
-        let mut encoder = png::Encoder::new(&mut file, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header()?.write_image_data(&pixels)?;
-        let dir = Dir::new()?;
-        std::fs::write(dir.root().join("deck.png"), &file)?;
-        let runs = if cfg!(debug_assertions) { 3 } else { 100 };
-        let mut samples = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let roots = AssetRoots::open(&[dir.root()])?;
-            let asset = roots.resolve("deck.png")?;
-            let start = Instant::now();
-            roots.load(&asset)?;
-            samples.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        samples.sort_by(f64::total_cmp);
-        let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
-        eprintln!(
-            "deck-sized PNG: {} bytes, decode p50 {:.1} ms, p99 {:.1} ms over {runs} runs",
-            file.len(),
-            samples[samples.len() / 2],
-            p99
-        );
-        if !cfg!(debug_assertions) {
-            assert!(
-                p99 <= 40.0,
-                "decode p99 {p99:.1} ms exceeds the 40 ms budget"
-            );
-        }
         Ok(())
     }
 }

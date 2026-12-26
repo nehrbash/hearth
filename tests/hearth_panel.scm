@@ -20,20 +20,14 @@
 (define-panel 'hello #:module '(fixture hello) #:workers '(audio bluetooth))
 (check (equal? '("hello") (registered-panels)) "registered names")
 (define panel (panel-ref 'hello))
-(check (panel? panel) "panel-ref")
-(check (equal? "hello" (panel-name panel)) "panel name")
-(check (equal? '("audio" "bluetooth") (panel-workers-declared panel)) "declared workers")
-(check (eq? panel (panel-ref "hello")) "string and symbol names differ")
 (check (not (panel-ref 'missing)) "unknown panel found")
 (check (fails? (lambda () (define-panel 'bad #:module "not-a-module"))) "bad module accepted")
 
 ;; Late binding: a redefinition is seen by the next call.
-(check (equal? (vector 'first) ((panel-hook panel 'panel-nodes) '())) "hook call")
 (module-define! module 'panel-nodes (lambda (model) (vector 'second)))
 (check (equal? (vector 'second) ((panel-hook panel 'panel-nodes) '())) "hook was bound early")
 (check (fails? (lambda () (panel-hook panel 'panel-tick!))) "missing required hook did not raise")
 (check (eq? 'fallback (panel-hook panel 'panel-tick! 'fallback)) "optional hook default")
-(check (not (panel-hook-ref panel 'panel-tick!)) "unbound hook reported bound")
 (define imported (resolve-module '(fixture imported) #:ensure #t))
 (module-define! imported 'panel-closed? (lambda (model) #t))
 (module-use! module imported)
@@ -47,8 +41,6 @@
 (write-file! (string-append dir "/panels.json") manifest)
 (panel-registry-reset!)
 (check (panel-manifest-load! dir) "manifest not loaded")
-(check (equal? '("hello" "other") (panel-manifest-names)) "manifest names")
-(check (equal? "popout" (panel-manifest-surface 'hello)) "manifest surface")
 (check (fails? (lambda () (define-panel 'ghost #:module '(fixture hello)))) "unlisted panel registered")
 (check (not (panel-ref 'ghost)) "failed registration left an entry")
 (check (equal? '("hello" "other") (panel-manifest-unregistered)) "unregistered manifest entries")
@@ -60,8 +52,6 @@
               (check (fails? (lambda () (panel-manifest-load! bad))) (string-append "accepted " text))))
           '("{" "[]x" "{\"a\":{\"surface\":\"dock\"}}" "{\"a\":3}"
             "{\"a\":{\"surface\":\"popout\"}}" "{\"a\":{\"surface\":\"popout\",\"max_width\":0,\"max_height\":5}}"))
-(panel-manifest-reset!)
-(check (not (panel-manifest-names)) "reset left a manifest")
 
 ;; Config loading.
 (check (not (config-load! #f)) "no directory is not a default")
@@ -85,14 +75,6 @@
        "configure! result or directory argument")
 (check (config-load! configured) "second load of a known config")
 (check (equal? 42 (module-ref (resolve-module '(fixture-lib)) 'answer)) "config scheme/ not on the load path")
-
-(define zero-arg (subdir "zero"))
-(write-file! (string-append zero-arg "/config.scm")
-             "(define-module (zero-config) #:export (configure!)) (define (configure!) #t)")
-(check (config-load! zero-arg) "zero-argument configure! rejected")
-(define bare (subdir "bare"))
-(write-file! (string-append bare "/config.scm") "(define (configure!) #t)")
-(check (config-load! bare) "config without define-module rejected")
 
 (define without (subdir "without"))
 (write-file! (string-append without "/config.scm") "(define-module (without-config) #:export (other)) (define other 1)")

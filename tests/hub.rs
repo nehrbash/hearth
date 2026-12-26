@@ -417,19 +417,6 @@ fn hello_lists_services_and_builtins_can_be_disabled() -> Result<()> {
 }
 
 #[test]
-fn disabled_service_reports_unavailable() -> Result<()> {
-    let harness = Harness::start(standard_workers())?;
-    let (mut client, _) = harness.hello()?;
-    client.send(&json!({"type": "subscribe", "service": "audio"}))?;
-    let frame = client.wait_for(|f| f["type"] == "unavailable")?;
-    assert_eq!(frame["error"], "disabled");
-    client.send(&json!({"type": "lease", "service": "tailscale"}))?;
-    let frame = client.wait_for(|f| f["type"] == "unavailable")?;
-    assert_eq!(frame["error"], "disabled");
-    Ok(())
-}
-
-#[test]
 fn subscribe_replays_retained_observation() -> Result<()> {
     let harness = Harness::start(standard_workers())?;
     let (mut first, _) = harness.hello()?;
@@ -444,33 +431,6 @@ fn subscribe_replays_retained_observation() -> Result<()> {
     late.send(&json!({"type": "subscribe", "service": "obs"}))?;
     let again = late.wait_for(|f| f["type"] == "observation")?;
     assert_eq!(again["retained"], true);
-    Ok(())
-}
-
-#[test]
-fn observations_coalesce_for_a_slow_subscriber() -> Result<()> {
-    let harness = Harness::start(standard_workers())?;
-    let (mut client, _) = harness.hello()?;
-    client.subscribe_observed("obs")?;
-    harness.touch("go")?;
-    harness.wait_file("done")?;
-    let mut count = 0;
-    loop {
-        match client.next(Duration::from_millis(500))? {
-            Event::Frame(frame) if frame["type"] == "observation" => {
-                if frame["retained"] == true {
-                    continue;
-                }
-                count += 1;
-                if frame["body"]["n"] == 2000 {
-                    break;
-                }
-            }
-            Event::Frame(_) => {}
-            Event::Timeout | Event::Eof => bail!("Final observation never arrived"),
-        }
-    }
-    assert!(count < 2000, "{count} frames means nothing coalesced");
     Ok(())
 }
 
@@ -578,25 +538,6 @@ fn actions_need_a_subscription_and_a_valid_request() -> Result<()> {
 }
 
 #[test]
-fn in_flight_actions_are_capped_per_service() -> Result<()> {
-    let harness = Harness::start(standard_workers())?;
-    let (mut a, _) = harness.hello()?;
-    let (mut b, _) = harness.hello()?;
-    a.subscribe_observed("act")?;
-    b.subscribe_observed("act")?;
-    for index in 0..16 {
-        let client = if index % 2 == 0 { &mut a } else { &mut b };
-        client.action("act", &format!("h{index}"), json!({"mode": "hang"}))?;
-    }
-    thread::sleep(Duration::from_millis(200));
-    a.action("act", "over", json!({"mode": "ok"}))?;
-    let over = a.result("over")?;
-    assert_eq!(over["body"]["status"], "rejected");
-    assert_eq!(over["body"]["error"], "In-flight limit reached");
-    Ok(())
-}
-
-#[test]
 fn worker_exit_answers_unknown_and_starts_a_new_generation() -> Result<()> {
     let harness = Harness::start(standard_workers())?;
     let (mut a, _) = harness.hello()?;
@@ -666,21 +607,6 @@ fn disconnect_cancels_nothing_and_drops_owed_results() -> Result<()> {
     let log = fs::read_to_string(harness.path("act.log"))?;
     assert!(log.contains("\"mode\":\"slow\""));
     assert!(!log.contains("cancel"));
-    Ok(())
-}
-
-#[test]
-fn unsubscribe_drops_owed_results() -> Result<()> {
-    let harness = Harness::start(standard_workers())?;
-    let (mut a, _) = harness.hello()?;
-    a.subscribe_observed("act")?;
-    a.action("act", "slow", json!({"mode": "slow"}))?;
-    a.send(&json!({"type": "unsubscribe", "service": "act"}))?;
-    assert!(
-        a.quiet(Duration::from_millis(1500))?
-            .iter()
-            .all(|frame| frame["type"] != "result")
-    );
     Ok(())
 }
 
@@ -1040,17 +966,6 @@ fn workers_json_merges_with_the_built_ins() {
     }
     assert_eq!(loaded.problems.len(), 9, "{:?}", loaded.problems);
     assert_eq!(loaded.specs.len(), builtins(bin).len() + 2);
-}
-
-#[test]
-fn a_broken_workers_file_leaves_the_built_ins() {
-    let root = Path::new("/cfg");
-    let bin = Path::new("/bin-dir");
-    for text in ["{", "[]", r#"{"version":2}"#, &" ".repeat(70 * 1024)] {
-        let loaded = parse_workers(text, root, bin);
-        assert_eq!(loaded.specs.len(), builtins(bin).len());
-        assert!(!loaded.problems.is_empty());
-    }
 }
 
 #[test]

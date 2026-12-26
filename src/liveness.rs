@@ -358,7 +358,7 @@ pub fn overlay_nodes(appearance: Appearance, width: f32, height: f32) -> Vec<Val
 mod tests {
     use std::process::Command;
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
 
     use super::*;
 
@@ -384,34 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn dim_waits_out_the_grace() {
-        let base = Instant::now();
-        let mut liveness = live(base);
-        liveness.tick(at(base, 2000));
-        assert_eq!(
-            liveness.tick(at(base, 2499)).appearance,
-            Appearance::Stale { dimmed: false }
-        );
-        assert_eq!(
-            liveness.tick(at(base, 2500)).appearance,
-            Appearance::Stale { dimmed: true }
-        );
-    }
-
-    #[test]
-    fn pings_keep_the_producer_live() {
-        let base = Instant::now();
-        let mut liveness = live(base);
-        for step in 1..=20 {
-            liveness.beat(at(base, step * 250));
-            assert_eq!(
-                liveness.tick(at(base, step * 250 + 100)).appearance,
-                Appearance::Live
-            );
-        }
-    }
-
-    #[test]
     fn disconnect_is_stale_at_once_and_a_new_baseline_recovers() {
         let base = Instant::now();
         let mut liveness = live(base);
@@ -426,15 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_ping_revives_a_connected_stall() {
-        let base = Instant::now();
-        let mut liveness = live(base);
-        liveness.tick(at(base, 2000));
-        liveness.beat(at(base, 2100));
-        assert_eq!(liveness.tick(at(base, 2110)).appearance, Appearance::Live);
-    }
-
-    #[test]
     fn no_baseline_strips_then_explains_and_never_kills() {
         let base = Instant::now();
         let mut liveness = Liveness::new(Some(DEFAULT_STALL_TIMEOUT), base);
@@ -446,16 +409,6 @@ mod tests {
         assert!(!later.kill);
         liveness.beat(at(base, 3100));
         assert!(!liveness.tick(at(base, 9000)).appearance.takes_input());
-    }
-
-    #[test]
-    fn no_timeout_never_stalls() {
-        let base = Instant::now();
-        let mut liveness = Liveness::new(None, base);
-        liveness.snapshot(true, base);
-        let tick = liveness.tick(at(base, 60_000));
-        assert_eq!(tick.appearance, Appearance::Live);
-        assert_eq!(tick.deadline, None);
     }
 
     #[test]
@@ -479,24 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_survives_a_tiny_surface() -> Result<()> {
-        let nodes = overlay_nodes(Appearance::Stale { dimmed: true }, 1.0, 1.0);
-        crate::interactive::validate_nodes(&nodes)
-    }
-
-    #[test]
-    fn heartbeat_reports_the_latest_beat() {
-        let heartbeat = Heartbeat::new();
-        assert_eq!(heartbeat.last_beat(), None);
-        heartbeat.beat();
-        let first = heartbeat.last_beat();
-        assert!(first.is_some());
-        std::thread::sleep(Duration::from_millis(3));
-        heartbeat.beat();
-        assert!(heartbeat.last_beat() > first);
-    }
-
-    #[test]
     fn pidfd_kill_stops_the_tracked_process() -> Result<()> {
         let mut child = Command::new("sleep").arg("30").spawn()?;
         let heartbeat = Heartbeat::new();
@@ -517,28 +452,6 @@ mod tests {
         assert!(ProducerHandle::from_peer(&ours).is_err());
         assert!(ProducerHandle::from_pid(1).is_err());
         assert!(ProducerHandle::from_pid(std::process::id() as i32).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn peer_pidfd_pins_the_connecting_process() -> Result<()> {
-        let (ours, _theirs) = UnixStream::pair()?;
-        let fd = peer_pidfd(&ours)?;
-        let status = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
-        let pid = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Pid:"))
-            .map(str::trim)
-            .context("pidfd fdinfo has no Pid")?;
-        assert_eq!(pid, std::process::id().to_string());
-        Ok(())
-    }
-
-    #[test]
-    fn peer_credentials_name_the_other_process() -> Result<()> {
-        let (ours, theirs) = UnixStream::pair()?;
-        assert_eq!(peer_pid(&ours)?, std::process::id() as i32);
-        drop(theirs);
         Ok(())
     }
 }

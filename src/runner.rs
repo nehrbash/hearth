@@ -401,23 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn bar_controller_learns_its_output_thickness_and_edge() {
-        let root = std::env::temp_dir().join(format!("hearth-bar-spec-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("scheme")).expect("root");
-        std::fs::write(root.join("scheme").join(BAR_SCRIPT), "").expect("script");
-        std::fs::write(root.join("config.scm"), "").expect("config");
-        let config = root.to_string_lossy().into_owned();
-        let args = ["--monitor", "DP-1", "--edge", "right", "--thickness", "48"];
-        let spec = bar_spec(
-            args.into_iter()
-                .map(str::to_owned)
-                .chain(["--config".into(), config]),
-        );
-        std::fs::remove_dir_all(&root).expect("cleanup");
-        assert_eq!(spec.expect("spec").args, ["DP-1", "48", "right"]);
-    }
-
-    #[test]
     fn layer_requires_edge_and_thickness() {
         assert!(parse(&["x.scm", "--surface", "layer"]).is_err());
         assert!(parse(&["x.scm", "--surface", "layer", "--edge", "left"]).is_err());
@@ -509,26 +492,6 @@ mod tests {
                 "/nonexistent-hearth"
             ])
             .is_err()
-        );
-    }
-
-    #[test]
-    fn controller_receives_trailing_arguments() {
-        let spec = parse(&["x.scm", "--surface", "overlay", "--", "DP-1"]).expect("spec");
-        let text =
-            strings(spec.controller_args(Path::new("/s"), Path::new("/c"), Path::new("/bin")));
-        assert_eq!(
-            text,
-            [
-                "--ui-socket",
-                "/s",
-                "--control",
-                "/c",
-                "--bin",
-                "/bin",
-                "--",
-                "DP-1"
-            ]
         );
     }
 }

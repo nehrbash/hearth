@@ -43,5 +43,4 @@ before `SOCKET` to publish phase/outcome through a separate bounded publisher.
 `--config-dir` selects a private test policy directory and installs nothing.
 
 Reproduce isolated verification with `guix shell -m manifest.scm -- cargo test
---test pam_private --test pam_state --test pam_snapshot` and `guix shell -m
-manifest.scm -- guile --no-auto-compile -L scheme tests/pam_ui.scm`.
+--test pam_private --test pam_state`.

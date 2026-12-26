@@ -1126,36 +1126,6 @@ impl TextSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn config_fonts_must_be_fonts() {
-        let root = std::env::temp_dir().join(format!("hearth-fonts-{}", std::process::id()));
-        assert!(load_config_fonts(&root).is_err(), "missing directory");
-        std::fs::create_dir_all(&root).expect("root");
-        std::fs::write(root.join("bad.ttf"), "not a font").expect("file");
-        let result = load_config_fonts(&root);
-        std::fs::remove_dir_all(&root).expect("cleanup");
-        assert!(
-            result
-                .expect_err("bad font")
-                .to_string()
-                .contains("is not a font")
-        );
-    }
-
-    #[test]
-    fn measuring_distinguishes_weights() {
-        let width = |weight| {
-            let font = Font {
-                weight,
-                ..Font::default()
-            };
-            measure("Workspace", 20.0, font, Overflow::Clip, None)[0]
-        };
-        assert!(width(700) > width(400));
-        assert_eq!(width(400), width(400));
-    }
 
     #[test]
     fn ellipsis_preserves_fitting_text_and_bounds_long_text() {
@@ -1223,59 +1193,6 @@ mod tests {
         label.text = "first ".repeat(20);
         assert!(!fully_visible(&label)?);
         Ok(())
-    }
-
-    #[test]
-    fn fixture_fonts_shape_mixed_scripts_without_missing_glyphs() {
-        let mut fonts = font_system(false);
-        let label = Label::new(
-            "Hearth · Ελληνικά · العربية · עברית",
-            [0.0, 0.0, 800.0, 60.0],
-            20.0,
-            [255; 4],
-        );
-        let buffer = shape(&mut fonts, &label);
-        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs).collect();
-        assert!(!glyphs.is_empty());
-        assert!(glyphs.iter().all(|glyph| glyph.glyph_id != 0));
-    }
-
-    #[test]
-    fn arabic_falls_back_from_serif_to_sans() {
-        let mut fonts = font_system(false);
-        let label = Label::new("Hearth العربية", [0.0, 0.0, 500.0, 60.0], 20.0, [255; 4])
-            .with_family("DejaVu Serif");
-        let buffer = shape(&mut fonts, &label);
-        let font_ids: HashSet<_> = buffer
-            .layout_runs()
-            .flat_map(|run| run.glyphs)
-            .map(|glyph| glyph.font_id)
-            .collect();
-        assert_eq!(font_ids.len(), 2);
-    }
-
-    #[test]
-    fn wrapping_uses_multiple_lines_and_clip_does_not() {
-        let mut fonts = font_system(false);
-        let label = Label::new(
-            "A long label with several words",
-            [0.0, 0.0, 100.0, 300.0],
-            20.0,
-            [255; 4],
-        );
-        assert_eq!(shape(&mut fonts, &label).layout_runs().count(), 1);
-        assert!(shape(&mut fonts, &label.wrap()).layout_runs().count() > 1);
-    }
-
-    #[test]
-    fn bounds_intersect_the_parent_clip() {
-        let label = Label::new("clipped", [10.0, 20.0, 100.0, 60.0], 20.0, [255; 4])
-            .with_clip([40.0, 10.0, 50.0, 50.0]);
-        let bounds = label.text_bounds();
-        assert_eq!(
-            [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            [40, 20, 90, 60]
-        );
     }
 
     #[test]

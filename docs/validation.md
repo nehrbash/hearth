@@ -17,8 +17,6 @@ read-only views and performed no service actions. The ordinary-window fixture
 also preserved its scene across suspend/resume and closed cleanly.
 
 Dashboard workspace and task fixtures were inspected at 720×760, scale 1.
-Their shared synthetic envelopes are in `tests/dashboard-fixtures.scm`; generate
-nodes with `tests/dashboard_fixture.scm` and render with `hearth stage snapshot`.
 The task countdown follows the Emacs snapshot timestamp without changing its
 phase. These renders establish layout coverage, not complete Burl visual parity.
 
@@ -32,8 +30,8 @@ Scheme suites use a fresh `XDG_CACHE_HOME` and disable automatic compilation in
 fixture subprocesses. `--no-auto-compile` alone still permits old cached record
 accessors, and compilation inside a timed fixture obscures the behavior it tests.
 
-Clipboard and emoji fixtures were inspected at 720×760, scale 1; generate them
-with `tests/launcher_fixture.scm`. The synthetic clipboard view also presented
+Clipboard and emoji fixtures were inspected at 720×760, scale 1.
+The synthetic clipboard view also presented
 and closed on the compositor. The clipboard backend was replaced with a fixture;
 no real clipboard contents or history were changed.
 

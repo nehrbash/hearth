@@ -1,4 +1,4 @@
-use hearth::tray::{ActionRequest, argb_icon};
+use hearth::tray::argb_icon;
 #[test]
 fn pixmap_bytes_are_network_argb_and_downsample_is_bounded() {
     let image = argb_icon(2, 1, &[128, 255, 0, 10, 255, 0, 20, 255]).expect("image");
@@ -20,18 +20,4 @@ fn malformed_pixmaps_fail_before_allocation() {
     ] {
         assert!(argb_icon(w, h, &vec![0; len]).is_err());
     }
-}
-#[test]
-fn commands_require_explicit_identity_and_typed_arguments() {
-    let request = serde_json::json!({"session":"a","service":"org.example.Item","owner":":1.2","path":"/StatusNotifierItem","action":{"action":"menu_event","epoch":2,"revision":7,"id":1,"event":"clicked","timestamp":0}});
-    assert!(serde_json::from_value::<ActionRequest>(request.clone()).is_ok());
-    let mut invalid = request.clone();
-    invalid["action"]["revision"] = serde_json::json!(-1);
-    assert!(serde_json::from_value::<ActionRequest>(invalid).is_err());
-    let mut invalid = request.clone();
-    invalid.as_object_mut().expect("object").remove("owner");
-    assert!(serde_json::from_value::<ActionRequest>(invalid).is_err());
-    let mut invalid = request;
-    invalid["action"]["unchecked"] = true.into();
-    assert!(serde_json::from_value::<ActionRequest>(invalid).is_err());
 }

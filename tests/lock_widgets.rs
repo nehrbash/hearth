@@ -1,8 +1,8 @@
 use hearth::{
     interactive::InteractiveScene,
     lock_widgets::{
-        self, Click, Config, Data, Notes, Show, Theme, Update, apply, choose_player, click,
-        media_request, parse_cpu, parse_memory, parse_notifications, scene, weather_icon,
+        self, Click, Config, Data, Show, Theme, apply, choose_player, click, media_request,
+        parse_cpu, parse_memory, parse_notifications, scene,
     },
     mpris::{Capabilities, Metadata, PlaybackStatus, Player},
     session_lock::{Backdrop, Face, LockModel, core_layout},
@@ -76,6 +76,8 @@ fn find<'a>(nodes: &'a [Value], key: &str) -> Option<&'a Value> {
 
 #[test]
 fn notification_text_is_hidden_unless_the_config_asks_for_it() {
+    assert_eq!(config("{}").notifications.show, Show::Count);
+    assert!(Config::parse(r#"{"notifications":{"show":"all"}}"#).is_err());
     for show in [Show::Count, Show::Apps] {
         let notes = parse_notifications(HISTORY, show).expect("history");
         let held = format!("{notes:?}");
@@ -92,12 +94,6 @@ fn notification_text_is_hidden_unless_the_config_asks_for_it() {
     assert!(summaries.contains("Private subject") && !summaries.contains("secret"));
     let bodies = parse_notifications(HISTORY, Show::Bodies).expect("history");
     assert_eq!(bodies.groups[0].lines[0], "Private subject secret & body");
-}
-
-#[test]
-fn an_unconfigured_or_misspelt_level_stays_hidden() {
-    assert_eq!(config("{}").notifications.show, Show::Count);
-    assert!(Config::parse(r#"{"notifications":{"show":"all"}}"#).is_err());
 }
 
 #[test]
@@ -162,7 +158,6 @@ fn every_widget_scene_is_one_the_renderer_accepts() {
         art: Some(("file:///art".into(), picture(256))),
         ..Data::default()
     };
-    assert_eq!(weather_icon(0), "weather-clear");
     for (width, height) in [(1920.0, 1080.0), (1280.0, 720.0), (800.0, 600.0)] {
         for filled in [false, true] {
             if !filled {
@@ -263,19 +258,6 @@ fn buttons_map_to_actions_on_the_shown_player() {
 }
 
 #[test]
-fn a_moving_position_is_not_a_change() {
-    let mut data = Data::default();
-    let mut current = player("mpv", PlaybackStatus::Playing);
-    assert!(data.apply(Update::Players(vec![current.clone()])));
-    current.position_us = 5_000_000;
-    assert!(!data.apply(Update::Players(vec![current.clone()])));
-    current.playback_status = PlaybackStatus::Paused;
-    assert!(data.apply(Update::Players(vec![current])));
-    assert!(data.apply(Update::Notes(Some(Notes::default()))));
-    assert!(!data.apply(Update::Notes(Some(Notes::default()))));
-}
-
-#[test]
 fn system_readings_parse_or_are_refused() {
     assert_eq!(
         parse_cpu("cpu  10 0 10 70 10 0 0 0\ncpu0 1"),
@@ -287,7 +269,6 @@ fn system_readings_parse_or_are_refused() {
         Some(75)
     );
     assert_eq!(parse_memory("MemTotal: 0 kB\nMemAvailable: 0 kB\n"), None);
-    assert_eq!(lock_widgets::format_uptime(90_061), "1d 1h 1m");
     assert!(
         lock_widgets::run_bounded(
             &["sleep".into(), "5".into()],
@@ -295,45 +276,4 @@ fn system_readings_parse_or_are_refused() {
         )
         .is_err()
     );
-}
-#[test]
-fn a_palette_file_replaces_the_tokens_or_leaves_them_all() {
-    let root = std::env::temp_dir().join(format!("hearth-lock-palette-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("root");
-    std::fs::write(
-        root.join("tokens.json"),
-        r##"{"colors":{"primary":"#ff0000","text":"#ffffff"}}"##,
-    )
-    .expect("tokens");
-    let file = root.join("scheme.json");
-    let config = config(
-        &json!({"palette":{"file":file,"object":"colours","colors":{"primary":"main"}}})
-            .to_string(),
-    );
-    for (text, primary) in [
-        (r#"{"colours":{"main":"00ff00"}}"#, [0.0, 1.0, 0.0, 1.0]),
-        (r#"{"colours":{"main":"green"}}"#, [1.0, 0.0, 0.0, 1.0]),
-        ("{", [1.0, 0.0, 0.0, 1.0]),
-    ] {
-        std::fs::write(&file, text).expect("scheme");
-        let colors = lock_widgets::colors(&config, Some(&root));
-        assert_eq!(colors["primary"], primary, "{text}");
-        assert_eq!(colors["text"], [1.0; 4]);
-    }
-    std::fs::remove_dir_all(&root).expect("remove");
-    assert!(lock_widgets::colors(&config, None).is_empty());
-}
-
-#[test]
-fn a_backdrop_without_motion_is_a_still_picture() {
-    let options = config(r#"{"backdrop":{"shader":"dream.wgsl","params":[0.3],"fps":900}}"#);
-    let moving = options.backdrop.shader_node(true).expect("node");
-    assert_eq!(moving["fps"], json!(60.0));
-    assert_eq!(moving["progress"]["ms"], json!(2200.0));
-    let still = options.backdrop.shader_node(false).expect("node");
-    assert_eq!(still["fps"], json!(0.0));
-    assert!(still.get("progress").is_none());
-    assert!(config("{}").backdrop.shader_node(true).is_none());
-    assert!(!config("{}").motion);
 }

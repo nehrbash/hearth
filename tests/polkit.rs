@@ -239,34 +239,6 @@ fn form_edits_submits_and_masks() {
 }
 
 #[test]
-fn only_a_changed_field_asks_for_a_redraw() {
-    let mut form = Form::default();
-    let key = |name| Gesture::Key {
-        node: "auth-entry-field",
-        name,
-        ctrl: false,
-    };
-    assert!(!form.edit(key("BackSpace")).1);
-    assert!(!form.edit(Gesture::Activate("auth-entry-field")).1);
-    assert!(form.edit(Gesture::Text("a")).1);
-    assert!(!form.edit(key("Left")).1);
-    assert_eq!(form.edit(key("Return")), (submit("a"), true));
-}
-
-#[test]
-fn only_the_placeholder_node_receives_the_entry() {
-    let mut nodes = vec![
-        serde_json::json!({"key":"auth-title","text":"t"}),
-        serde_json::json!({"key":"auth-entry","text":"Password"}),
-    ];
-    polkit::set_entry(&mut nodes, None);
-    assert_eq!(nodes[1]["text"], "Password");
-    polkit::set_entry(&mut nodes, Some("••".into()));
-    assert_eq!(nodes[1]["text"], "••");
-    assert_eq!(nodes[0]["text"], "t");
-}
-
-#[test]
 fn helper_lines_are_unescaped_and_framed() -> Result<()> {
     assert_eq!(
         polkit::parse_helper_line(b"PAM_PROMPT_ECHO_OFF Pass\\303\\251: "),

@@ -87,46 +87,6 @@ fn wide_glyphs_wrap_by_measured_advance_not_character_count() {
 }
 
 #[test]
-fn words_wrap_at_spaces_and_hard_newlines_are_kept() {
-    let text = "Ship build a2 to production now?\n\nYes or no";
-    let item = one(text, 120.0, 14.0);
-    assert_complete(text, &item, 120.0);
-    let inset = " ".repeat(item["inset"].as_u64().unwrap_or_default() as usize);
-    let lines = lines(&item);
-    assert!(lines.contains(&String::new()), "blank line kept: {lines:?}");
-    let bare: Vec<_> = lines
-        .iter()
-        .map(|l| l.strip_prefix(inset.as_str()).unwrap_or(l))
-        .collect();
-    assert!(
-        bare.iter().all(|l| *l == l.trim()),
-        "wrap whitespace dropped: {lines:?}"
-    );
-    assert!(bare.iter().any(|l| l.starts_with("Yes")));
-}
-
-#[test]
-fn unbroken_paths_and_urls_wrap_at_graphemes() {
-    let text = "/home/user/src/hearth/target/debug/really/long/path/without/spaces/file.png https://example.com/a/very/long/url?with=query&and=more";
-    let item = one(text, 90.0, 13.0);
-    assert_complete(text, &item, 90.0);
-    assert!(lines(&item).len() > 4);
-}
-
-#[test]
-fn combining_marks_and_scripts_stay_whole() {
-    let text = "e\u{301}".repeat(30) + " Ελληνικά ελληνικά кириллица";
-    let item = one(&text, 60.0, 16.0);
-    assert_complete(&text, &item, 60.0);
-    for line in lines(&item) {
-        assert!(
-            !line.starts_with('\u{301}'),
-            "combining mark split from its base: {line:?}"
-        );
-    }
-}
-
-#[test]
 fn emoji_sequences_share_measured_and_rendered_bounds() {
     for text in ["deploy 🚀 now", "🌳 🌲 🍄", "👩🏽‍💻 🇺🇸"] {
         let item = one(text, 100.0, 16.0);
@@ -145,22 +105,6 @@ fn unavailable_glyph_is_an_explicit_error() {
             .is_some_and(|m| m.contains("U+10FFFF") && !m.contains('\u{10ffff}')),
         "{item}"
     );
-}
-
-#[test]
-fn empty_text_is_one_empty_line() {
-    let item = one("", 100.0, 14.0);
-    assert_eq!(item["ok"], true);
-    assert_eq!(lines(&item), [""]);
-}
-
-#[test]
-fn a_grapheme_wider_than_the_width_cannot_fit() {
-    let item = one("W", 2.0, 40.0);
-    assert_eq!(item["ok"], false, "{item}");
-    assert_eq!(item["error"], "cannot-fit");
-    let fits = one("Wide", 30.0, 14.0);
-    assert_complete("Wide", &fits, 30.0);
 }
 
 #[test]

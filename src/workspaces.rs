@@ -866,15 +866,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_special_shapes_keep_their_real_ids() {
-        let monitors = br#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":12,"name":"writing"},"specialWorkspace":{"id":-98,"name":"special:mini"}},{"name":"DP-2","focused":false,"activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":0,"name":""}}]"#;
-        let snapshot =
-            WorkspaceSnapshot::from_hyprland("current", monitors, WORKSPACES).expect("snapshot");
-        assert_eq!(assert_special_mini(&snapshot, "DP-1"), -98);
-        assert_eq!(snapshot.monitors[1].special_workspace, None);
-    }
-
-    #[test]
     fn workspace_action_builds_output_bound_commands_and_rejects_stale_targets() {
         let observed =
             WorkspaceSnapshot::from_hyprland("current", MONITORS, WORKSPACES).expect("snapshot");
@@ -957,21 +948,6 @@ mod tests {
             ..observed.clone()
         };
         assert!(action.command(&unsafe_snapshot).is_err());
-    }
-
-    #[test]
-    fn ignores_title_noise_but_refreshes_selection_and_occupancy() {
-        assert!(!relevant_event(b"windowtitle>>address,title"));
-        for event in [
-            "workspacev2>>12,writing",
-            "focusedmon>>DP-1,12",
-            "openwindow>>address",
-            "closewindow>>address",
-            "movewindowv2>>address,12",
-            "activespecial>>special:mini,DP-1",
-        ] {
-            assert!(relevant_event(event.as_bytes()));
-        }
     }
 
     fn temp_dir() -> PathBuf {

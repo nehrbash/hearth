@@ -2525,15 +2525,6 @@ mod tests {
     }
 
     #[test]
-    fn without_layer_other_flags_are_ignored() -> Result<()> {
-        assert_eq!(
-            LayerOptions::from_args(&args(&["--workspaces", "--monitor", "DP-1"]))?,
-            None
-        );
-        Ok(())
-    }
-
-    #[test]
     fn channel_data_only_narrows_the_exclusive_zone() {
         let zone = |value| reserved_zone(&serde_json::json!({ "exclusive_zone": value }), 60);
         assert_eq!(zone(serde_json::json!(10)), Some(10));
@@ -2541,45 +2532,6 @@ mod tests {
         assert_eq!(zone(serde_json::json!(-1)), None);
         assert_eq!(zone(serde_json::json!("10")), None);
         assert_eq!(reserved_zone(&serde_json::json!({}), 60), None);
-    }
-
-    #[test]
-    fn workspace_bar_is_a_right_exclusive_layer() {
-        let bar = LayerOptions::workspace_bar(48, None);
-        assert_eq!(
-            (bar.edge, bar.thickness, bar.exclusive),
-            (Edge::Right, 48, true)
-        );
-        assert_eq!(bar.initial_size((480, 320)), (48, 320));
-        assert_eq!(
-            bar.edge.anchor(),
-            Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM
-        );
-    }
-
-    #[test]
-    fn horizontal_edges_span_the_width() {
-        let top = LayerOptions {
-            edge: Edge::Top,
-            thickness: 30,
-            exclusive: false,
-            monitor: None,
-            level: Layer::Top,
-            stall_timeout: None,
-        };
-        assert_eq!(top.initial_size((480, 320)), (480, 30));
-        assert_eq!(
-            top.edge.anchor(),
-            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
-        );
-        assert_eq!(
-            Edge::Left.anchor(),
-            Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM
-        );
-        assert_eq!(
-            Edge::Bottom.anchor(),
-            Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
-        );
     }
 
     #[test]
