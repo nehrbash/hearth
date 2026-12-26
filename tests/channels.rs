@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hearth::channels::{ChannelListener, ChannelsSnapshot};
+use hearth::channels::{ChannelListener, ChannelSnapshot, ChannelsSnapshot};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -290,6 +290,56 @@ fn superseded_advisory_input_is_dropped_but_stale_activation_is_rejected() -> Re
             .is_some_and(|error| error.contains("Stale or disconnected renderer event"))
     );
     Ok(())
+}
+
+#[test]
+fn a_late_click_counts_only_on_an_unchanged_target_of_a_channel_that_asks() -> Result<()> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("socket");
+    let listener = ChannelListener::bind(&path)?;
+    let mut client = Client::connect(&path)?;
+    let label = |text: &str| {
+        json!({"key":"label","parent":"button","kind":"text","text":text,"font_size":12,
+            "color":[1,1,1,1],"bounds":[0,0,20,20]})
+    };
+    let mut states = Vec::new();
+    for (seq, text) in [(1, "Open"), (2, "Open"), (3, "Close")] {
+        client.send(
+            json!({"type":"baseline","channel":"panel","epoch":1,"seq":seq,
+            "data":{"late_gestures":true},"nodes":[
+                {"key":"button","kind":"group","input":true,"input_rect":[0,0,20,20]},
+                label(text)]}),
+        )?;
+        let ack = client.read()?;
+        assert_eq!(ack["status"], "applied", "{ack}");
+        let state = latest(&listener, |state| {
+            state
+                .channels
+                .get("panel")
+                .is_some_and(|panel| panel.seq == seq)
+        })?;
+        states.push(state.channels["panel"].clone());
+        if seq == 2 {
+            assert!(click(&listener, &states[0]));
+            let late = client.read()?;
+            assert_eq!(
+                (&late["event"], &late["seq"]),
+                (&json!("activate"), &json!(2))
+            );
+            assert!(late.get("_target").is_none());
+        }
+    }
+    assert!(click(&listener, &states[1]) && click(&listener, &states[2]));
+    assert_eq!(client.read()?["seq"], 3, "only the current click arrives");
+    assert!(
+        listener
+            .take_error()
+            .is_some_and(|error| error.contains("Stale"))
+    );
+    Ok(())
+}
+fn click(listener: &ChannelListener, state: &ChannelSnapshot) -> bool {
+    listener.send_input_event(state, "button", "activate", (2.0, 3.0), &json!({}))
 }
 
 #[test]

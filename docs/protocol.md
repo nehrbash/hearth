@@ -210,8 +210,12 @@ Only the owning producer receives node-key events:
 Events are `hover_enter`, `hover_leave`, `press`, `release`, `activate`, and
 `cancel`. A `--layer` surface also sends `context` when the secondary button is
 released over an input node (capability `context`). Coordinates are surface
-coordinates. Input must match the channel's
-current epoch and sequence; stale or disconnected input is rejected. Disconnect
+coordinates. Input must match the channel's current epoch and sequence, with two
+exceptions. Keys and focus changes may lag. With `late_gestures: true` in the
+channel data so may a pointer gesture whose target shows the same text, or
+without text the same image, as when it was made; it is delivered with the
+current sequence. Leave it out where a click approves something shown elsewhere
+in the scene. Other stale or disconnected input is rejected. Disconnect
 revokes routing and publishes `connected:false` while retaining the last state.
 Reconnection does not replay queued input.
 

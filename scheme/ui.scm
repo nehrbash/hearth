@@ -6,6 +6,7 @@
   #:use-module ((srfi srfi-43) #:select (vector-for-each))
   #:export (make-ui-client ui-connect! ui-close! ui-patch! ui-sync! ui-diff ui-in-flight? ui-inspect! ui-subscribe!
             ui-receive ui-send! ui-capabilities ui-nodes ui-data ui-session-id ui-epoch ui-seq ui-applied-seq ui-channel ui-port
+            ui-target-unchanged?
             ui-field ui-reader ui-read-json ui-write-json!))
 
 (define limit 1048576)
@@ -45,6 +46,31 @@
   (require (and (string? path) (string? channel) (> (string-length channel) 0) (vector? nodes)) "Invalid UI client arguments")
   (%make-ui path channel nodes data nodes data '() 0 0 0 #f #f '() #f))
 (define (ui-port client) (and (ui-wire client) (wire-port (ui-wire client))))
+
+;; What the pointer pointed at under KEY: the words below it, else its images. The rule is
+;; that of `pointer_target` in src/channels.rs.
+(define (pointer-target nodes key)
+  (let ((all (vector->list nodes)))
+    (define (below keys)
+      (let ((found (filter (lambda (node) (member (ui-field node "parent") keys)) all)))
+        (if (null? found) '()
+            (append found (below (map (lambda (node) (ui-field node "key")) found))))))
+    (let ((node (find (lambda (node) (equal? (ui-field node "key") key)) all)))
+      (and node
+           (let* ((family (cons node (below (list key))))
+                  (parts (lambda (name)
+                           (filter-map (lambda (node)
+                                         (let ((value (ui-field node name)))
+                                           (and value (cons (ui-field node "key") value))))
+                                       family)))
+                  (words (parts "text")))
+             (if (null? words) (cons 'image (parts "image")) words))))))
+
+;; Whether KEY still means what it did in the scene the renderer last applied, so that a
+;; click made before the newest patch counts.
+(define (ui-target-unchanged? client key)
+  (let ((target (pointer-target (ui-committed-nodes client) key)))
+    (and target (equal? target (pointer-target (ui-nodes client) key)))))
 (define (ready? port write? deadline)
   (let* ((left (max 0 (- deadline (monotonic-us))))
          (ready (select (if write? '() (list port)) (if write? (list port) '()) '()

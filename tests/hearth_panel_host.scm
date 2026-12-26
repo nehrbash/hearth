@@ -327,6 +327,15 @@
        (format #f "hosted panel input: ~s" hosted-input))
 
 (check (fails? (lambda () (run-panel "nope" #:socket socket-path #:install-signals? #f))) "unknown panel ran")
+
+(let* ((scene (lambda (label)
+                (vector '((key . "row") (kind . "group") (input . #t))
+                        `((key . "row-label") (parent . "row") (kind . "text") (text . ,label)))))
+       (client (make-ui-client "/nonexistent" "desktop" (scene "one") '())))
+  (check (ui-target-unchanged? client "row") "an unchanged target")
+  (check (not (ui-target-unchanged? client "gone")) "a missing target")
+  ((@@ (ui) set-ui-nodes!) client (scene "two"))
+  (check (not (ui-target-unchanged? client "row")) "a relabelled target"))
 (check (fails? (lambda () (run-panel "hello" #:install-signals? #f))) "missing socket accepted")
 (system* "rm" "-rf" root)
 (display "hearth panel host ok\n")

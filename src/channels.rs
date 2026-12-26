@@ -308,6 +308,7 @@ impl ChannelListener {
                     | "release"
                     | "activate"
                     | "cancel"
+                    | "context"
                     | "focus"
                     | "blur"
                     | "text"
@@ -353,6 +354,9 @@ impl ChannelListener {
             "key":key,"event":event,"x":position.0,"y":position.1,"_connection":snapshot.connection_id});
         if let Some(object) = message.as_object_mut() {
             object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if GESTURES.contains(&event) && takes_late_gestures(snapshot) {
+                object.insert("_target".into(), pointer_target(&snapshot.nodes, key));
+            }
         }
         self.send(message)
     }
@@ -407,6 +411,43 @@ impl Drop for ChannelListener {
         {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+const GESTURES: [&str; 6] = ["press", "release", "activate", "cancel", "drag", "context"];
+
+/// Opt-in, because a button's own words do not say what an approval would approve.
+fn takes_late_gestures(snapshot: &ChannelSnapshot) -> bool {
+    snapshot
+        .data
+        .as_ref()
+        .is_some_and(|data| data["late_gestures"] == true)
+}
+
+/// What the pointer points at under `key`: the words below it, else its images; null
+/// without such a node. `pointer-target` in scheme/ui.scm follows the same rule.
+fn pointer_target(nodes: &[Value], key: &str) -> Value {
+    let Some(node) = nodes.iter().find(|node| node["key"] == key) else {
+        return Value::Null;
+    };
+    let mut family = vec![node];
+    let mut next = 0;
+    while next < family.len() {
+        let parent = &family[next]["key"];
+        family.extend(nodes.iter().filter(|node| node["parent"] == *parent));
+        next += 1;
+    }
+    let parts = |name: &str| {
+        family
+            .iter()
+            .filter(|node| !node[name].is_null())
+            .map(|node| json!([node["key"], node[name]]))
+            .collect::<Vec<_>>()
+    };
+    let words = parts("text");
+    if words.is_empty() {
+        json!({"images": parts("image")})
+    } else {
+        json!(words)
     }
 }
 /// A graph node id in an event, or null.
@@ -883,8 +924,19 @@ fn run(
                             .and_then(Value::as_u64)
                             .is_none_or(|connection| Some(connection) == stored.owner)
                 } else {
+                    let current = seq == Some(stored.snapshot.seq)
+                        || seq.is_some_and(|seq| seq < stored.snapshot.seq)
+                            && event.get("_target").is_some_and(|target| {
+                                !target.is_null()
+                                    && takes_late_gestures(&stored.snapshot)
+                                    && *target
+                                        == pointer_target(
+                                            &stored.snapshot.nodes,
+                                            event["key"].as_str().unwrap_or_default(),
+                                        )
+                            });
                     same_epoch
-                        && seq == Some(stored.snapshot.seq)
+                        && current
                         && event
                             .get("_connection")
                             .and_then(Value::as_u64)
@@ -912,6 +964,9 @@ fn run(
                 }
                 if let Some(object) = event.as_object_mut() {
                     object.remove("_connection");
+                    if object.remove("_target").is_some() {
+                        object.insert("seq".into(), json!(target.snapshot.seq));
+                    }
                 }
                 if let Err(e) = client.queue(event, None) {
                     dead.insert(client.id);

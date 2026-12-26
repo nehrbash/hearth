@@ -433,6 +433,7 @@
       specs)
     workers))
 
+(define gestures '("press" "release" "activate" "cancel" "drag" "context"))
 (define host-wait-ms 5000)
 (define release-wait-ms 400)
 
@@ -460,6 +461,7 @@
     (define (nodes) ((hook 'panel-nodes) model))
     (define (data)
       (let* ((data ((hook 'panel-data (lambda (model) '())) model))
+             (data (acons 'late_gestures #t data))
              (data (if hover? (acons 'input_region "nodes" data) data)))
         (if (and hosted? (not (assq 'reveal data)))
             (acons 'reveal (panel-reveal (and (not overlay?) anchor) merge) data)
@@ -573,7 +575,10 @@
                             (equal? (field message "epoch") (ui-epoch connection))
                             (let ((seq (field message "seq")))
                               (or (and (equal? seq (ui-applied-seq connection))
-                                       (equal? seq (ui-seq connection)))
+                                       (or (equal? seq (ui-seq connection))
+                                           (and (member (field message "event") gestures)
+                                                (ui-target-unchanged? connection
+                                                                      (field message "key")))))
                                   (and (exact-integer? seq) (positive? seq) (<= seq (ui-seq connection))
                                        (safe-callback
                                          (lambda () ((hook 'panel-input-stale? noop) model message)))))))

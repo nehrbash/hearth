@@ -1184,14 +1184,12 @@ impl App {
         }
         if let (Some(listener), Some(state)) = (&self.channel_listener, &self.channel_state) {
             for input in inputs {
-                if !listener.send_input(
-                    &state.channel,
-                    state.epoch,
-                    state.seq,
+                if !listener.send_input_event(
+                    state,
                     &input.key,
                     &input.event,
-                    position.0,
-                    position.1,
+                    position,
+                    &serde_json::json!({}),
                 ) {
                     eprintln!("input delivery unavailable for {}", input.key);
                 }
@@ -1219,15 +1217,7 @@ impl App {
             return;
         };
         if state.connected
-            && !listener.send_input(
-                &state.channel,
-                state.epoch,
-                state.seq,
-                &key,
-                "context",
-                position.0,
-                position.1,
-            )
+            && !listener.send_input_event(state, &key, "context", position, &serde_json::json!({}))
         {
             eprintln!("input delivery unavailable for {key}");
         }
