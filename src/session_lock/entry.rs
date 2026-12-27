@@ -7,7 +7,8 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::{
-    f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU},
+    f32::consts::{PI, TAU},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -24,8 +25,6 @@ const LEAVE_MS: f32 = 200.0;
 const SHRINK_MS: f32 = 500.0;
 /// Removed characters still drawn; clearing a long entry must stay within the path budget.
 const GHOSTS: usize = 24;
-/// Outline points of a shape; a path takes at most 64 commands.
-const SAMPLES: usize = 48;
 const SPINNER_SIDE: f32 = 24.0;
 const STEP_MS: f32 = 650.0;
 const TURN_MS: f32 = 4666.0;
@@ -34,202 +33,63 @@ const BUMP: f32 = 0.14;
 const STIFFNESS: f32 = 180.0;
 const DAMPING: f32 = 0.6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Shape {
-    Circle,
-    Slanted,
-    Arch,
-    Fan,
-    Arrow,
-    SemiCircle,
-    Triangle,
-    Diamond,
-    ClamShell,
-    Pentagon,
-    Gem,
-    Sunny,
-    VerySunny,
-    Cookie4,
-    Cookie9,
-    Ghostish,
-    SoftBurst,
-    Pill,
-    Oval,
+/// Morphs of the table that turn a typed shape into the circle; the rest are the spinner's
+/// steps in order.
+const TYPED: usize = 15;
+
+/// One shape turning into another, as matched curves in a unit box.
+struct Morph {
+    start: [[f32; 2]; 2],
+    /// Two controls and the end point, in both shapes.
+    curves: Vec<[[[f32; 2]; 3]; 2]>,
 }
 
-const TYPED: [Shape; 15] = [
-    Shape::Slanted,
-    Shape::Arch,
-    Shape::Fan,
-    Shape::Arrow,
-    Shape::SemiCircle,
-    Shape::Triangle,
-    Shape::Diamond,
-    Shape::ClamShell,
-    Shape::Pentagon,
-    Shape::Gem,
-    Shape::Sunny,
-    Shape::VerySunny,
-    Shape::Cookie4,
-    Shape::Ghostish,
-    Shape::SoftBurst,
-];
+static MORPHS: LazyLock<Vec<Morph>> = LazyLock::new(|| parse_morphs(include_str!("morphs.txt")));
 
-const LOADING: [Shape; 7] = [
-    Shape::SoftBurst,
-    Shape::Cookie9,
-    Shape::Pentagon,
-    Shape::Pill,
-    Shape::Sunny,
-    Shape::Cookie4,
-    Shape::Oval,
-];
-
-/// The distance from the middle to the edge of a polygon around it, along `angle`.
-fn polygon(points: &[[f32; 2]], angle: f32) -> f32 {
-    let (sin, cos) = angle.sin_cos();
-    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .filter_map(|(a, b)| {
-            let edge = [b[0] - a[0], b[1] - a[1]];
-            let denominator = cross([cos, sin], edge);
-            if denominator.abs() < 1e-6 {
-                return None;
-            }
-            let along = cross(*a, [cos, sin]) / denominator;
-            let distance = cross(*a, edge) / denominator;
-            ((-1e-4..=1.0001).contains(&along) && distance > 0.0).then_some(distance)
-        })
-        .fold(0.0, f32::max)
-}
-
-/// The radius of `shape` along `angle`, clockwise from the right, in half sides.
-fn radius(shape: Shape, angle: f32) -> f32 {
-    let lobes = |count: f32, depth: f32, turn: f32| {
-        1.0 - depth * (1.0 - (count * (angle - turn)).cos()) / 2.0
-    };
-    // Tilted by an eighth turn.
-    let ellipse = |minor: f32| {
-        let (sin, cos) = (angle + FRAC_PI_4).sin_cos();
-        minor / (minor * cos).hypot(sin)
-    };
-    match shape {
-        Shape::Circle => 1.0,
-        Shape::Slanted => polygon(
-            &[[-0.45, -0.7], [0.85, -0.7], [0.45, 0.7], [-0.85, 0.7]],
-            angle,
-        ),
-        Shape::Arch => polygon(
-            &[
-                [-0.75, 0.75],
-                [-0.75, -0.2],
-                [-0.53, -0.65],
-                [0.0, -0.9],
-                [0.53, -0.65],
-                [0.75, -0.2],
-                [0.75, 0.75],
-            ],
-            angle,
-        ),
-        Shape::Fan => polygon(
-            &[
-                [-0.75, 0.75],
-                [-0.75, -0.75],
-                [-0.2, -0.68],
-                [0.3, -0.4],
-                [0.65, 0.1],
-                [0.75, 0.75],
-            ],
-            angle,
-        ),
-        Shape::Arrow => polygon(
-            &[[0.0, -0.95], [0.95, 0.8], [0.0, 0.35], [-0.95, 0.8]],
-            angle,
-        ),
-        Shape::SemiCircle => polygon(
-            &[
-                [-0.95, 0.4],
-                [-0.82, -0.1],
-                [-0.48, -0.45],
-                [0.0, -0.58],
-                [0.48, -0.45],
-                [0.82, -0.1],
-                [0.95, 0.4],
-            ],
-            angle,
-        ),
-        Shape::Triangle => polygon(&[[0.0, -1.0], [0.87, 0.7], [-0.87, 0.7]], angle),
-        Shape::Diamond => polygon(&[[0.0, -1.0], [0.75, 0.0], [0.0, 1.0], [-0.75, 0.0]], angle),
-        Shape::ClamShell => polygon(
-            &[
-                [-0.6, 0.7],
-                [-0.95, 0.0],
-                [-0.6, -0.7],
-                [0.6, -0.7],
-                [0.95, 0.0],
-                [0.6, 0.7],
-            ],
-            angle,
-        ),
-        Shape::Pentagon => {
-            let side = TAU / 5.0;
-            (side / 2.0).cos() / ((angle + FRAC_PI_2).rem_euclid(side) - side / 2.0).cos()
+fn parse_morphs(table: &str) -> Vec<Morph> {
+    let mut morphs: Vec<Morph> = Vec::new();
+    for line in table.lines().filter(|line| !line.starts_with('#')) {
+        let values: Vec<f32> = line
+            .split_whitespace()
+            .filter_map(|value| value.parse::<f32>().ok())
+            .map(|value| value / 1000.0)
+            .collect();
+        if values.is_empty() {
+            morphs.push(Morph {
+                start: [[0.5; 2]; 2],
+                curves: Vec::new(),
+            });
+        } else if let (Some(morph), &[a, b, c, d, e, f, g, h, i, j, k, l]) =
+            (morphs.last_mut(), &values[..])
+        {
+            let curve = [[[a, b], [c, d], [e, f]], [[g, h], [i, j], [k, l]]];
+            // The outline is closed: it starts where its last curve ends.
+            morph.start = curve.map(|points| points[2]);
+            morph.curves.push(curve);
         }
-        Shape::Gem => polygon(
-            &[
-                [0.0, -1.0],
-                [0.85, -0.45],
-                [0.7, 0.65],
-                [0.0, 1.0],
-                [-0.7, 0.65],
-                [-0.85, -0.45],
-            ],
-            angle,
-        ),
-        Shape::Ghostish => polygon(
-            &[
-                [-0.75, 0.9],
-                [-0.75, -0.2],
-                [-0.5, -0.75],
-                [0.0, -0.95],
-                [0.5, -0.75],
-                [0.75, -0.2],
-                [0.75, 0.9],
-                [0.38, 0.65],
-                [0.0, 0.9],
-                [-0.38, 0.65],
-            ],
-            angle,
-        ),
-        Shape::Sunny => lobes(8.0, 0.2, 0.0),
-        Shape::VerySunny => lobes(8.0, 0.35, 0.0),
-        Shape::Cookie4 => lobes(4.0, 0.25, FRAC_PI_4),
-        Shape::Cookie9 => lobes(9.0, 0.15, -FRAC_PI_2),
-        Shape::SoftBurst => lobes(10.0, 0.25, 0.0),
-        Shape::Pill => ellipse(0.6),
-        Shape::Oval => ellipse(0.75),
     }
+    morphs
 }
 
-/// Path commands for `from` turned `mix` of the way into `to`, around `[half, half]`.
-fn outline(from: Shape, to: Shape, mix: f32, half: f32, turn: f32) -> Vec<Value> {
-    let step = TAU / SAMPLES as f32;
-    let edge = |angle: f32| {
-        let a = radius(from, angle);
-        a + (radius(to, angle) - a) * mix
+/// Path commands for `morph` at `mix` of the way, around `[half, half]`.
+fn outline(morph: usize, mix: f32, half: f32, turn: f32) -> Vec<Value> {
+    let Some(morph) = MORPHS.get(morph) else {
+        return Vec::new();
     };
-    let mut commands: Vec<Value> = (0..SAMPLES)
-        .map(|index| {
-            let angle = step * index as f32;
-            // Averaging with the neighbours rounds the corners.
-            let r = (edge(angle - step) + 2.0 * edge(angle) + edge(angle + step)) / 4.0 * half;
-            let (sin, cos) = (angle + turn).sin_cos();
-            let tag = if index == 0 { "M" } else { "L" };
-            json!([tag, half + cos * r, half + sin * r])
-        })
-        .collect();
+    let (sin, cos) = turn.sin_cos();
+    let place = |from: [f32; 2], to: [f32; 2]| {
+        let [x, y] = [0, 1].map(|axis| {
+            let at = from[axis] + (to[axis] - from[axis]) * mix;
+            (at - 0.5) * 2.0 * half
+        });
+        [half + cos * x - sin * y, half + sin * x + cos * y]
+    };
+    let [x, y] = place(morph.start[0], morph.start[1]);
+    let mut commands = vec![json!(["M", x, y])];
+    commands.extend(morph.curves.iter().map(|[from, to]| {
+        let [a, b, c] = [0, 1, 2].map(|point| place(from[point], to[point]));
+        json!(["C", a[0], a[1], b[0], b[1], c[0], c[1]])
+    }));
     commands.push(json!(["Z"]));
     commands
 }
@@ -285,8 +145,7 @@ fn leaving(age: f32, gone: f32) -> Pose {
 
 #[derive(Debug, PartialEq)]
 struct Spin {
-    from: Shape,
-    to: Shape,
+    morph: usize,
     mix: f32,
     turn: f32,
     scale: f32,
@@ -313,10 +172,9 @@ fn spin(elapsed: Duration) -> Spin {
             fade * natural * natural / damped * sin,
         )
     };
-    let at = step as usize % LOADING.len();
+    let steps = MORPHS.len().saturating_sub(TYPED).max(1);
     Spin {
-        from: LOADING[at],
-        to: LOADING[(at + 1) % LOADING.len()],
+        morph: TYPED + step as usize % steps,
         mix: position.min(1.0),
         turn: (TAU * ms / TURN_MS + STEP_TURN * (step + position)) % TAU,
         scale: 1.0 + velocity * BUMP / fastest,
@@ -335,7 +193,7 @@ pub(super) struct Motion {
     ghosts: Vec<Ghost>,
     checking: Option<Instant>,
     moving: bool,
-    shapes: [Shape; 15],
+    shapes: [usize; TYPED],
 }
 
 fn since(then: Instant, now: Instant) -> f32 {
@@ -348,7 +206,7 @@ impl Motion {
         let mut state = seed.bytes().fold(0x9e37_79b9_u32, |state, byte| {
             (state ^ u32::from(byte)).wrapping_mul(0x0100_0193)
         });
-        let mut shapes = TYPED;
+        let mut shapes = std::array::from_fn(|index| index);
         for index in (1..shapes.len()).rev() {
             state ^= state << 13;
             state ^= state >> 17;
@@ -433,7 +291,7 @@ impl Motion {
                 [fx + 24.0, fy + fh / 2.0],
                 half,
                 accent,
-                outline(spin.from, spin.to, spin.mix, half, spin.turn),
+                outline(spin.morph, spin.mix, half, spin.turn),
             ));
         }
         // What does not fit stays out; the newest characters are the ones shown.
@@ -501,7 +359,7 @@ impl Motion {
                     [middle, y],
                     half,
                     color,
-                    outline(shape, Shape::Circle, pose.morph, half, 0.0),
+                    outline(shape, pose.morph, half, 0.0),
                 ));
             }
         }
@@ -567,13 +425,18 @@ mod tests {
     }
 
     #[test]
-    fn every_shape_has_an_edge_all_round_and_fits_a_path() {
-        for shape in TYPED.into_iter().chain(LOADING).chain([Shape::Circle]) {
-            for step in 0..360 {
-                let r = radius(shape, (step as f32).to_radians());
-                assert!(r > 0.2 && r < 1.3, "{shape:?} at {step}: {r}");
+    fn every_morph_is_closed_and_fits_a_path() {
+        assert_eq!(MORPHS.len(), TYPED + 7);
+        for (index, morph) in MORPHS.iter().enumerate() {
+            assert!(morph.curves.len() > 8, "morph {index} is cut short");
+            for mix in [0.0, 0.5, 1.0] {
+                assert!(outline(index, mix, 10.0, 0.3).len() <= 64);
             }
-            assert!(outline(shape, Shape::Circle, 0.5, 10.0, 0.3).len() <= 64);
+            let mut points = morph.curves.iter().flatten().flatten().flatten();
+            assert!(
+                points.all(|at| (-0.2..=1.2).contains(at)),
+                "morph {index} leaves its box"
+            );
         }
     }
 }
