@@ -418,7 +418,9 @@ impl Drop for ChannelListener {
         }
     }
 }
-const GESTURES: [&str; 6] = ["press", "release", "activate", "cancel", "drag", "context"];
+const GESTURES: [&str; 3] = ["press", "activate", "context"];
+/// These continue a press that was accepted, and usually cause the redraw they outrun.
+const CONTINUATIONS: [&str; 3] = ["drag", "release", "cancel"];
 
 /// Opt-in, because a button's own words do not say what an approval would approve.
 fn takes_late_gestures(snapshot: &ChannelSnapshot) -> bool {
@@ -426,6 +428,18 @@ fn takes_late_gestures(snapshot: &ChannelSnapshot) -> bool {
         .data
         .as_ref()
         .is_some_and(|data| data["late_gestures"] == true)
+}
+
+fn continues_press(event: &Value) -> bool {
+    event["type"] == "input"
+        && event["event"]
+            .as_str()
+            .is_some_and(|name| CONTINUATIONS.contains(&name))
+}
+
+/// The pointer and the focus often leave a node because it or its producer went away.
+fn left_behind(event: &Value) -> bool {
+    matches!(event["event"].as_str(), Some("hover_leave" | "blur"))
 }
 
 /// What the pointer points at under `key`: the words below it, else its images; null
@@ -898,7 +912,7 @@ fn run(
                         && seq.is_some_and(|seq| seq <= stored.snapshot.seq)
                         && event["_connection"].as_u64() == stored.owner
                 } else if event["type"] == "input"
-                    && matches!(
+                    && (matches!(
                         event["event"].as_str(),
                         Some(
                             "text"
@@ -909,7 +923,7 @@ fn run(
                                 | "hover_leave"
                                 | "scroll"
                         )
-                    )
+                    ) || continues_press(&event))
                 {
                     // Each is reported once and outruns the redraw it causes; the key is still
                     // checked below.
@@ -950,12 +964,12 @@ fn run(
                         .iter()
                         .any(|node| node.get("key") == event.get("key"))
                 {
-                    // The pointer and the focus often leave a node because it went away.
-                    if !matches!(event["event"].as_str(), Some("hover_leave" | "blur")) {
+                    if !left_behind(&event) {
                         error(mailbox, &notify, "Input key no longer exists".into());
                     }
                     continue;
                 }
+                let continued = continues_press(&event);
                 if event["type"] == "presented" && event.get("_connection").is_none() {
                     event["validation_us"] = json!(target.snapshot.validation_us);
                     event["change_to_presented_ms"] =
@@ -963,7 +977,7 @@ fn run(
                 }
                 if let Some(object) = event.as_object_mut() {
                     object.remove("_connection");
-                    if object.remove("_target").is_some() {
+                    if object.remove("_target").is_some() || continued {
                         object.insert("seq".into(), json!(target.snapshot.seq));
                     }
                 }
@@ -971,11 +985,17 @@ fn run(
                     dead.insert(client.id);
                     error(mailbox, &notify, e.to_string());
                 }
-            } else {
+            } else if !left_behind(&event) {
                 error(
                     mailbox,
                     &notify,
-                    format!("Stale or disconnected renderer event for channel {channel}"),
+                    format!(
+                        "Stale or disconnected renderer event {} for channel {channel}",
+                        event["event"]
+                            .as_str()
+                            .or(event["type"].as_str())
+                            .unwrap_or_default()
+                    ),
                 );
             }
         }

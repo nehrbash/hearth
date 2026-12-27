@@ -312,6 +312,11 @@ fn typing_and_hover_against_an_older_scene_are_delivered() -> Result<()> {
         assert!(listener.send_input_event(&old, "button", event, (0.0, 0.0), &json!({})));
         assert_eq!(client.read()?["event"], event);
     }
+    for event in ["drag", "release", "cancel"] {
+        assert!(listener.send_input_event(&old, "button", event, (0.0, 0.0), &json!({})));
+        let late = client.read()?;
+        assert_eq!((&late["event"], &late["seq"]), (&json!(event), &json!(2)));
+    }
     Ok(())
 }
 

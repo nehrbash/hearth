@@ -195,7 +195,12 @@ impl Instance {
             instance: String,
             wl_socket: String,
         }
-        let instances: Vec<Record> = serde_json::from_slice(bytes)?;
+        // hyprctl prints a lone "]" when no compositor runs.
+        let instances: Vec<Record> = if bytes.trim_ascii() == b"]" {
+            Vec::new()
+        } else {
+            serde_json::from_slice(bytes).context("Cannot read the compositor list")?
+        };
         let matches: Vec<_> = instances
             .into_iter()
             .filter(|i| {

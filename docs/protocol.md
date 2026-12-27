@@ -214,7 +214,8 @@ coordinates; `within` gives them as fractions of the node's width and height,
 outside 0 to 1 once a drag leaves it (capability `within`). Input must match the
 channel's current epoch and sequence, with two
 exceptions. Keys, focus changes, hover changes and wheel steps may lag as long as
-their node exists. With `late_gestures: true` in the
+their node exists, and so may `drag`, `release` and `cancel`, which continue an
+accepted press and are delivered with the current sequence. With `late_gestures: true` in the
 channel data so may a pointer gesture whose target shows the same text, or
 without text the same image, as when it was made; it is delivered with the
 current sequence. Leave it out where a click approves something shown elsewhere

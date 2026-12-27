@@ -435,7 +435,9 @@
 
 ;; Reported once and naming only a key, so one from an older scene still counts.
 (define lasting-events '("hover_enter" "hover_leave" "scroll"))
-(define gestures '("press" "release" "activate" "cancel" "drag" "context"))
+(define gestures '("press" "activate" "context"))
+;; These continue a press that was accepted, and usually cause the redraw they outrun.
+(define continuations '("drag" "release" "cancel"))
 (define host-wait-ms 5000)
 (define release-wait-ms 400)
 
@@ -578,6 +580,7 @@
                             (let ((seq (field message "seq")))
                               (or (and (equal? seq (ui-applied-seq connection))
                                        (or (equal? seq (ui-seq connection))
+                                           (member (field message "event") continuations)
                                            (and (member (field message "event") gestures)
                                                 (ui-target-unchanged? connection
                                                                       (field message "key")))))
