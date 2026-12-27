@@ -47,6 +47,7 @@ use crate::{
     bar_status::BarStatus,
     gpu::Gpu,
     liveness::{self, Appearance, Heartbeat, Liveness},
+    output_scale::{OutputScaling, ScaleHandler, SurfaceScale},
     owner::{CommandRequest, OwnerActions},
     owner_panel::{self, OwnerButton},
     panel::{self, Panel},
@@ -568,6 +569,11 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     }
+    let buffer = if channel_mode {
+        OutputScaling::bind(&globals, &qh).attach(layer.wl_surface(), &qh)
+    } else {
+        SurfaceScale::whole()
+    };
     if let Some(geometry) = &geometry {
         let region = Region::new(&compositor)?;
         layer
@@ -649,7 +655,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         transparent,
         blends,
         reserved: None,
-        scale: 1,
+        scale: 1.0,
         liveness: layer_mode
             .then(|| options.layer.as_ref().and_then(|layer| layer.stall_timeout))
             .map(|timeout| Liveness::new(timeout, Instant::now())),
@@ -684,6 +690,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         panel_children: Vec::new(),
         clock_refresh: next_clock_refresh(),
         surface,
+        buffer,
         layer,
         _connection: conn.clone(),
         gpu,
@@ -873,8 +880,8 @@ struct App {
     blends: bool,
     /// The exclusive zone the channel's data asks for, when narrower than the surface.
     reserved: Option<u32>,
-    /// Integer buffer scale of a channel layer; every other view draws at 1.
-    scale: u32,
+    /// Buffer scale of a channel layer; every other view draws at 1.
+    scale: f32,
     liveness: Option<Liveness>,
     heartbeat: Arc<Heartbeat>,
     appearance: Appearance,
@@ -910,6 +917,7 @@ struct App {
     pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
     view: panel::View,
     surface: wgpu::Surface<'static>,
+    buffer: SurfaceScale,
     layer: LayerSurface,
     _connection: Connection,
     gpu_instance: wgpu::Instance,
@@ -1073,10 +1081,8 @@ impl App {
     }
 
     fn logical_size(&self) -> (u32, u32) {
-        (
-            self.config.width / self.scale,
-            self.config.height / self.scale,
-        )
+        let side = |pixels: u32| (pixels as f32 / self.scale).round() as u32;
+        (side(self.config.width), side(self.config.height))
     }
 
     fn send_viewport(&self) {
@@ -1090,9 +1096,9 @@ impl App {
 
     /// Sizes the buffer for a LOGICAL surface at the current scale.
     fn resize_buffer(&mut self, logical: (u32, u32)) {
-        self.config.width = logical.0 * self.scale;
-        self.config.height = logical.1 * self.scale;
-        self.layer.wl_surface().set_buffer_scale(self.scale as i32);
+        (self.config.width, self.config.height) =
+            self.buffer
+                .apply(self.layer.wl_surface(), logical, self.scale);
         self.surface.configure(&self.gpu.device, &self.config);
     }
 
@@ -1765,15 +1771,13 @@ impl App {
     }
 }
 
-impl CompositorHandler for App {
-    fn scale_factor_changed(
+impl ScaleHandler for App {
+    fn preferred_scale(
         &mut self,
-        _: &Connection,
         qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
-        scale: i32,
+        scale: f32,
     ) {
-        let scale = scale.clamp(1, 8) as u32;
         if self.channel_listener.is_none()
             || surface != self.layer.wl_surface()
             || scale == self.scale
@@ -1790,6 +1794,20 @@ impl CompositorHandler for App {
             self.resize_buffer(logical);
             self.send_viewport();
             self.draw(qh);
+        }
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        scale: i32,
+    ) {
+        if !self.buffer.exact() {
+            self.preferred_scale(qh, surface, scale.clamp(1, 8) as f32);
         }
     }
     fn transform_changed(
@@ -1948,6 +1966,7 @@ delegate_layer!(App);
 delegate_output!(App);
 delegate_registry!(App);
 delegate_shm!(App);
+crate::delegate_output_scaling!(App);
 
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {

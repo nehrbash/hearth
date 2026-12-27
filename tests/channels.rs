@@ -233,7 +233,7 @@ fn input_is_accepted_while_scenes_are_being_published() -> Result<()> {
     let mut refused = 0;
     while !publisher.is_finished() {
         for _ in 0..50 {
-            refused += u32::from(!listener.send_viewport(&state, (10, 10), 1, true));
+            refused += u32::from(!listener.send_viewport(&state, (10, 10), 1.0, true));
         }
         while client.read()?["type"] != "viewport" {}
         for _ in 1..50 {

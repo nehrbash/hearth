@@ -365,8 +365,8 @@ fn duration() -> u32 {
 const MAX_PATH_COMMANDS: usize = 64;
 const MAX_SCENE_PATH_COMMANDS: usize = 4096;
 const MAX_PATH_COORDINATE: f64 = 1_000_000.0;
-/// Buffer scales `set_scale` can select; mesh size is not monotonic in scale, so each is checked.
-const SCALES: std::ops::RangeInclusive<u32> = 1..=8;
+/// Buffer scales in use; mesh size is not monotonic in scale, so each is checked.
+const SCALES: [f32; 12] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 /// Scene nodes one path expands to: Group, Clip and Path.
 const PATH_SCENE_NODES: usize = 3;
 const STATS_CACHE_ENTRIES: usize = 2048;
@@ -574,7 +574,7 @@ fn mesh_stats(shape: &PathShape) -> Result<MeshStats> {
     let mut stats = (0, 0);
     for scale in SCALES {
         let path = shape
-            .build(scale as f32, [1.0; 4])
+            .build(scale, [1.0; 4])
             .map_err(|error| anyhow::anyhow!("at scale {scale}: {error:#}"))?;
         stats = (
             stats.0.max(path.vertices().len()),
@@ -1469,6 +1469,30 @@ impl Retained {
         }
         Ok(())
     }
+    /// Leaves the hover colour showing on a node the pointer has already passed, so a fast
+    /// sweep is seen; the next retarget fades it.
+    fn brush(&mut self) -> Result<()> {
+        let (rest, ..) = style(&self.definition, false, false, false);
+        let (lit, ..) = style(&self.definition, true, false, false);
+        let ms = self
+            .definition
+            .transitions
+            .color
+            .unwrap_or(self.definition.transition_ms);
+        let shown = self.color.value().0;
+        let (mut along, mut span) = (0.0, 0.0);
+        for i in 0..4 {
+            let reach = f64::from(lit[i] - rest[i]);
+            along += (shown[i] - f64::from(rest[i])) * reach;
+            span += reach * reach;
+        }
+        if ms > 0 && span > 0.0 && along < BRUSHED * span {
+            self.color = Prop::new(Rgba(std::array::from_fn(|i| {
+                f64::from(rest[i]) + BRUSHED * f64::from(lit[i] - rest[i])
+            })))?;
+        }
+        Ok(())
+    }
     /// Starts the glide to a place `by` away from the one the node had.
     fn slide_from(&mut self, by: [f32; 2]) -> Result<()> {
         let ms = self.definition.transitions.place.unwrap_or(0);
@@ -1649,6 +1673,8 @@ pub struct InteractiveScene {
     focus: Option<String>,
     focus_enabled: bool,
     scale: f32,
+    /// Where the pointer last moved to, while it is over the scene.
+    pointer_at: Option<[f32; 2]>,
     dirty: bool,
     assets: Option<Arc<AssetRoots>>,
     graphs: BTreeMap<String, Graph>,
@@ -1674,6 +1700,11 @@ struct Program {
 
 /// The frame interval while only idle sway or a shader clock is running.
 const IDLE_FPS: f32 = 30.0;
+/// How much of its hover colour a node the pointer swept over shows at least.
+const BRUSHED: f64 = 0.6;
+/// Spacing of the points looked at along a sweep, in logical pixels, and their most.
+const SWEEP_STEP: f32 = 8.0;
+const SWEEP_POINTS: f32 = 48.0;
 impl InteractiveScene {
     pub fn new() -> Self {
         Self::default()
@@ -2347,9 +2378,9 @@ impl InteractiveScene {
             .find(|node| Some(node.definition.key.as_str()) == self.focused())
             .map_or(InputRole::Generic, |node| node.definition.input_role)
     }
-    /// Integer buffer scale; `scene` emits physical-pixel geometry, hit testing stays logical.
-    pub fn set_scale(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 8) as f32;
+    /// Buffer scale; `scene` emits physical-pixel geometry, hit testing stays logical.
+    pub fn set_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(1.0, 8.0);
         if scale != self.scale() {
             self.scale = scale;
             self.ghosts.clear();
@@ -3040,6 +3071,32 @@ impl InteractiveScene {
         }
         hit
     }
+    /// Brushes what lies between two pointer positions: a compositor or a slow frame may
+    /// skip whole rows. The node under the pointer now is left to fade in.
+    fn sweep(&mut self, from: [f32; 2], to: [f32; 2], hit: Option<&str>) -> Result<()> {
+        let points = ((to[0] - from[0]).hypot(to[1] - from[1]) / SWEEP_STEP).min(SWEEP_POINTS);
+        let mut crossed: Vec<String> = self.hover.clone().into_iter().collect();
+        for i in 1..points as usize {
+            let share = i as f32 / points;
+            let at = [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * share);
+            if let (Some(key), _) = self.press_target(at[0], at[1])
+                && !crossed.contains(&key)
+            {
+                crossed.push(key);
+            }
+        }
+        for node in &mut self.nodes {
+            let key = &node.definition.key;
+            if Some(key.as_str()) != hit
+                && Some(key) != self.focus.as_ref()
+                && crossed.contains(key)
+            {
+                node.brush()?;
+                self.dirty = true;
+            }
+        }
+        Ok(())
+    }
     pub fn pointer(&mut self, kind: PointerKind, x: f32, y: f32) -> Vec<InputEvent> {
         if matches!(kind, PointerKind::Move | PointerKind::Release) {
             self.move_carried([x, y]);
@@ -3054,6 +3111,20 @@ impl InteractiveScene {
         }
         let held = self.pressed.clone();
         let over = self.hover.clone();
+        let from = match kind {
+            PointerKind::Leave => self.pointer_at.take(),
+            _ => self.pointer_at.replace([x, y]),
+        };
+        let mut swept = false;
+        if kind == PointerKind::Move
+            && held.is_none()
+            && let Some(from) = from
+            && (hit != over || (from[0] - x).hypot(from[1] - y) > 2.0 * SWEEP_STEP)
+        {
+            let result = self.sweep(from, [x, y], hit.as_deref());
+            debug_assert!(result.is_ok());
+            swept = true;
+        }
         let mut events = Vec::new();
         let mut focus_target: Option<Option<String>> = None;
         let carrying = self
@@ -3120,7 +3191,7 @@ impl InteractiveScene {
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
         }
-        if self.hover != over || self.pressed != held {
+        if swept || self.hover != over || self.pressed != held {
             let result = self.retarget_states();
             debug_assert!(result.is_ok());
         }
@@ -3305,7 +3376,7 @@ mod tests {
         validate_nodes(&ok)?;
         let mut scene = InteractiveScene::new();
         scene.apply(&ok)?;
-        scene.set_scale(8);
+        scene.set_scale(8.0);
         scene.scene()?;
         let mut over = ok.clone();
         over.push(giant(50));
@@ -3331,17 +3402,19 @@ mod tests {
     #[test]
     fn mesh_counts_take_the_maximum_over_every_supported_scale() -> Result<()> {
         let shape: PathShape = serde_json::from_value(nonmonotone())?;
-        let count = |scale: u32| {
-            let path = shape.build(scale as f32, [1.0; 4]).expect("builds");
+        let count = |scale: f32| {
+            let path = shape.build(scale, [1.0; 4]).expect("builds");
             (path.vertices().len(), path.indices().len())
         };
-        let top = count(*SCALES.end());
+        let top = count(SCALES[SCALES.len() - 1]);
         assert!(
-            SCALES.clone().any(|s| count(s).0 > top.0),
+            SCALES.iter().any(|s| count(*s).0 > top.0),
             "fixture must be non-monotonic: {:?}",
-            SCALES.map(count).collect::<Vec<_>>()
+            SCALES.map(count)
         );
-        let expected = SCALES.fold((0, 0), |m, s| (m.0.max(count(s).0), m.1.max(count(s).1)));
+        let expected = SCALES
+            .into_iter()
+            .fold((0, 0), |m, s| (m.0.max(count(s).0), m.1.max(count(s).1)));
         assert_eq!(mesh_stats(&shape)?, expected);
         assert!(expected.0 > top.0 && expected.1 > top.1);
         Ok(())
@@ -3568,7 +3641,7 @@ mod tests {
             mesh(&scene, "a").same_mesh(&first),
             "moving the node moves a group, not the mesh"
         );
-        scene.set_scale(2);
+        scene.set_scale(2.0);
         let scaled = mesh(&scene, "a");
         assert!(!scaled.same_mesh(&first), "scale changes the mesh");
         assert!(mesh(&scene, "a").same_mesh(&scaled));
@@ -4297,7 +4370,7 @@ mod tests {
         assert!(!scene.take_damage(), "the same rects change nothing");
         nodes[0]["smoothing"] = json!(10);
         scene.apply(&nodes)?;
-        scene.set_scale(2);
+        scene.set_scale(2.0);
         let blob = blob_of(&scene.scene()?).expect("blob");
         assert_eq!(blob.spec.smoothing, 20.0);
         let rects: Vec<_> = blob.spec.rects.iter().map(|rect| rect.bounds).collect();
@@ -4318,6 +4391,34 @@ mod tests {
         assert!(reason(&nodes).contains("bounds must be positive"));
         Ok(())
     }
+    #[test]
+    fn rows_a_fast_pointer_jumps_over_still_show_their_hover() -> Result<()> {
+        let rows: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({"key":format!("row{i}"),"kind":"rect","bounds":[0,i * 40,200,40],
+                    "color":[0,0,0,1],"input":true,"transition_ms":100,
+                    "states":{"hover":{"color":[1,1,1,1]}}})
+            })
+            .collect();
+        let mut scene = InteractiveScene::new();
+        scene.apply(&rows)?;
+        let lit = |scene: &InteractiveScene| -> Vec<bool> {
+            let level = |node: &Retained| node.color.value().0[0];
+            scene.nodes.iter().map(|node| level(node) > 0.5).collect()
+        };
+        scene.pointer(PointerKind::Move, 100.0, 20.0);
+        let events = scene.pointer(PointerKind::Move, 100.0, 180.0);
+        assert_eq!(lit(&scene), [true, true, true, true, false, false]);
+        assert_eq!(events.len(), 2, "crossed rows send nothing: {events:?}");
+        scene.advance(Seconds::new(0.2)?);
+        assert_eq!(lit(&scene), [false, false, false, false, true, false]);
+        scene.pointer(PointerKind::Leave, 0.0, 0.0);
+        scene.advance(Seconds::new(0.2)?);
+        scene.pointer(PointerKind::Move, 100.0, 20.0);
+        assert_eq!(lit(&scene), [false; 6], "no trail from where it left");
+        Ok(())
+    }
+
     #[test]
     fn an_offset_scene_moves_under_a_fixed_clip_and_fades_as_one() -> Result<()> {
         use crate::scene::PaintOp;

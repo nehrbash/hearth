@@ -372,10 +372,10 @@ impl ChannelListener {
         &self,
         snapshot: &ChannelSnapshot,
         size: (u32, u32),
-        scale: u32,
+        scale: f32,
         visible: bool,
     ) -> bool {
-        if !snapshot.connected || size.0 == 0 || size.1 == 0 || scale == 0 {
+        if !snapshot.connected || size.0 == 0 || size.1 == 0 || scale <= 0.0 {
             return false;
         }
         self.send(json!({"type":"viewport","channel":snapshot.channel,"epoch":snapshot.epoch,"seq":snapshot.seq,

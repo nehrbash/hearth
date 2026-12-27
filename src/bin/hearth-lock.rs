@@ -8,6 +8,7 @@ use hearth::{
     gpu::Gpu,
     interactive::{InteractiveScene, PointerKind},
     lock_widgets::{self, Click, Config, Data, FingerprintOptions, Theme, Update},
+    output_scale::{OutputScaling, ScaleHandler, SurfaceScale},
     pam::{self, Policy, Supervisor},
     render::Renderer,
     resources::{AssetRef, AssetRoots, Waker},
@@ -73,6 +74,7 @@ const DISPLAY_WAIT: i32 = 16;
 // The GPU surface must drop before the lock surface that backs it.
 struct View {
     gpu_surface: wgpu::Surface<'static>,
+    buffer: SurfaceScale,
     lock_surface: SessionLockSurface,
     output: wl_output::WlOutput,
     config: wgpu::SurfaceConfiguration,
@@ -84,7 +86,7 @@ struct View {
     behind: bool,
     seal: Option<InteractiveScene>,
     logical: (u32, u32),
-    scale: u32,
+    scale: f32,
     configured: bool,
     /// The backdrop and seal no longer match the output or what was loaded.
     stale: bool,
@@ -114,6 +116,7 @@ struct Locker {
     since: Option<Instant>,
     template: wgpu::SurfaceConfiguration,
     compositor: CompositorState,
+    scaling: OutputScaling,
     outputs: OutputState,
     registry: RegistryState,
     seats: SeatState,
@@ -171,16 +174,18 @@ impl Locker {
         let scale = self
             .outputs
             .info(&output)
-            .map_or(1, |info| info.scale_factor.max(1) as u32);
+            .map_or(1.0, |info| info.scale_factor.max(1) as f32);
         let scene = || {
             let mut scene = InteractiveScene::with_assets(self.roots.clone());
             scene.set_scale(scale);
             scene
         };
+        let buffer = self.scaling.attach(lock_surface.wl_surface(), qh);
         let (content, backdrop, seal) = (scene(), scene(), scene());
         let live = scene();
         self.views.push(View {
             gpu_surface,
+            buffer,
             lock_surface,
             output,
             config: self.template.clone(),
@@ -826,13 +831,49 @@ impl SessionLockHandler for Locker {
             .find(|v| v.lock_surface.wl_surface() == surface.wl_surface())
         {
             view.logical = configure.new_size;
-            view.config.width = configure.new_size.0.max(1) * view.scale;
-            view.config.height = configure.new_size.1.max(1) * view.scale;
-            view.lock_surface
-                .wl_surface()
-                .set_buffer_scale(view.scale as i32);
+            view.size_buffer();
             view.gpu_surface.configure(device, &view.config);
             view.configured = true;
+            view.stale = true;
+            view.awaiting = false;
+        }
+        self.dirty = true;
+    }
+}
+
+impl View {
+    fn size_buffer(&mut self) {
+        let logical = (self.logical.0.max(1), self.logical.1.max(1));
+        (self.config.width, self.config.height) =
+            self.buffer
+                .apply(self.lock_surface.wl_surface(), logical, self.scale);
+    }
+}
+
+impl ScaleHandler for Locker {
+    fn preferred_scale(
+        &mut self,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        scale: f32,
+    ) {
+        let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|v| v.lock_surface.wl_surface() == surface && v.scale != scale)
+        else {
+            return;
+        };
+        view.scale = scale;
+        for scene in [&mut view.scene, &mut view.backdrop, &mut view.live]
+            .into_iter()
+            .chain(&mut view.seal)
+        {
+            scene.set_scale(scale);
+        }
+        if view.configured {
+            view.size_buffer();
+            view.gpu_surface.configure(&self.gpu.device, &view.config);
             view.stale = true;
             view.awaiting = false;
         }
@@ -1105,6 +1146,7 @@ delegate_seat!(Locker);
 delegate_keyboard!(Locker);
 delegate_pointer!(Locker);
 delegate_shm!(Locker);
+hearth::delegate_output_scaling!(Locker);
 delegate_session_lock!(Locker);
 delegate_registry!(Locker);
 
@@ -1319,6 +1361,7 @@ fn run() -> Result<()> {
         since: None,
         template,
         compositor,
+        scaling: OutputScaling::bind(&globals, &qh),
         outputs: OutputState::new(&globals, &qh),
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),

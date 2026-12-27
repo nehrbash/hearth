@@ -27,7 +27,7 @@ use std::{
 /// Distinct assets one channel may reference, committed tree plus pending patch.
 pub const MAX_CHANNEL_ASSETS: usize = 128;
 /// Decoded RGBA one channel may reference across all image kinds.
-pub const MAX_CHANNEL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CHANNEL_BYTES: usize = 96 * 1024 * 1024;
 /// Renderer-wide bound on cached decoded images that no scene references.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 

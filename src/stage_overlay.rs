@@ -77,6 +77,7 @@ use crate::{
     interactive::{
         InputEvent, InputRole, InteractiveScene, PointerKind, Validated, validate_nodes_with,
     },
+    output_scale::{OutputScaling, ScaleHandler, SurfaceScale, logical_limit, physical},
     render::{self, Renderer},
     resources::{AssetRoots, Waker},
     wayland::Shutdown,
@@ -315,11 +316,11 @@ impl CropRequest {
 pub fn crop_report(
     pixels: &[u8],
     logical: (u32, u32),
-    scale: u32,
+    scale: f32,
     crops: &[CropRequest],
     frame: &Value,
 ) -> Vec<Value> {
-    let (width, height) = (logical.0 * scale, logical.1 * scale);
+    let (width, height) = physical(logical, scale);
     crops
         .iter()
         .map(|crop| {
@@ -329,7 +330,7 @@ pub fn crop_report(
                 return json!({"zone":crop.zone,"rect":crop.rect,
                     "error":format!("rect lies outside the {}x{} logical viewport", logical.0, logical.1)});
             }
-            let s = scale as f32;
+            let s = scale;
             let physical = [
                 (x * s).floor() as u32,
                 (y * s).floor() as u32,
@@ -909,6 +910,7 @@ impl WaylandSurface for Surface {
 
 struct Visible {
     surface: wgpu::Surface<'static>,
+    buffer: SurfaceScale,
     role: Surface,
     config: wgpu::SurfaceConfiguration,
     configured: bool,
@@ -1025,10 +1027,10 @@ fn render_inspection(
     let height = report["size"][1]
         .as_u64()
         .context("Missing capture height")? as u32;
-    let scale = report["scale"].as_u64().context("Missing capture scale")? as u32;
+    let scale = report["scale"].as_f64().context("Missing capture scale")? as f32;
     let visible = report["visible"] == true;
     let frame = report["latest"].clone();
-    let (pixel_width, pixel_height) = (width * scale, height * scale);
+    let (pixel_width, pixel_height) = physical((width, height), scale);
     let pixels = render::offscreen(gpu, scene, pixel_width, pixel_height)?;
     let mut screenshot = json!({
         "source": "offscreen render of the retained scene at overlay size; not a compositor capture",
@@ -1111,7 +1113,8 @@ struct Stage {
     visible: Option<Visible>,
     suspended: Option<Suspended>,
     last_logical: Option<(u32, u32)>,
-    scale: u32,
+    scale: f32,
+    scaling: OutputScaling,
     channel_listener: ChannelListener,
     control: ControlServer,
     channel: String,
@@ -1503,6 +1506,7 @@ impl Stage {
                 Surface::Window(window)
             }
         };
+        let buffer = self.scaling.attach(role.wl_surface(), &self.qh);
         role.commit();
         let display = NonNull::new(self._connection.backend().display_ptr().cast())
             .context("Missing Wayland display")?;
@@ -1520,6 +1524,7 @@ impl Stage {
         };
         self.visible = Some(Visible {
             surface,
+            buffer,
             role,
             config: self.template.clone(),
             configured: false,
@@ -1631,7 +1636,10 @@ impl Stage {
         for view in &mut self.views {
             view.interactive.set_scale(self.scale);
         }
-        let limit = self.gpu.device.limits().max_texture_dimension_2d / self.scale;
+        let limit = logical_limit(
+            self.gpu.device.limits().max_texture_dimension_2d,
+            self.scale,
+        );
         if self
             .visible
             .as_ref()
@@ -1642,9 +1650,7 @@ impl Stage {
             return;
         }
         if let Some(visible) = &mut self.visible {
-            let _ = visible.role.set_buffer_scale(self.scale);
-            visible.config.width = visible.logical.0 * self.scale;
-            visible.config.height = visible.logical.1 * self.scale;
+            visible.size_buffer(self.scale);
             if visible.configured {
                 visible.surface.configure(&self.gpu.device, &visible.config);
             }
@@ -1661,15 +1667,16 @@ impl Stage {
         if size.1 > 0 {
             visible.logical.1 = size.1;
         }
-        let limit = self.gpu.device.limits().max_texture_dimension_2d / self.scale;
+        let limit = logical_limit(
+            self.gpu.device.limits().max_texture_dimension_2d,
+            self.scale,
+        );
         if visible.logical.0 > limit || visible.logical.1 > limit {
             self.record_error("Compositor surface dimensions exceed the GPU limit");
             self.hide();
             return;
         }
-        visible.config.width = visible.logical.0 * self.scale;
-        visible.config.height = visible.logical.1 * self.scale;
-        let _ = visible.role.set_buffer_scale(self.scale);
+        visible.size_buffer(self.scale);
         visible.surface.configure(&self.gpu.device, &visible.config);
         visible.configured = true;
         self.last_logical = Some(visible.logical);
@@ -2362,26 +2369,45 @@ impl Stage {
     }
 }
 
+impl Visible {
+    fn size_buffer(&mut self, scale: f32) {
+        (self.config.width, self.config.height) =
+            self.buffer
+                .apply(self.role.wl_surface(), self.logical, scale);
+    }
+}
+
+impl ScaleHandler for Stage {
+    fn preferred_scale(
+        &mut self,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        scale: f32,
+    ) {
+        if scale != self.scale
+            && self
+                .visible
+                .as_ref()
+                .is_some_and(|v| v.role.wl_surface() == surface)
+        {
+            self.scale = scale;
+            self.apply_scale();
+            self.send_viewport();
+            self.draw();
+        }
+    }
+}
+
 impl CompositorHandler for Stage {
     fn scale_factor_changed(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
         factor: i32,
     ) {
-        if self
-            .visible
-            .as_ref()
-            .is_some_and(|v| v.role.wl_surface() == surface)
-            && let Ok(scale) = u32::try_from(factor)
-            && scale >= 1
-            && scale != self.scale
-        {
-            self.scale = scale.min(8);
-            self.apply_scale();
-            self.send_viewport();
-            self.draw();
+        if self.visible.as_ref().is_some_and(|v| !v.buffer.exact()) {
+            self.preferred_scale(qh, surface, factor.clamp(1, 8) as f32);
         }
     }
     fn transform_changed(
@@ -2947,6 +2973,7 @@ delegate_seat!(Stage);
 delegate_pointer!(Stage);
 delegate_keyboard!(Stage);
 delegate_shm!(Stage);
+crate::delegate_output_scaling!(Stage);
 
 impl ShmHandler for Stage {
     fn shm_state(&mut self) -> &mut Shm {
@@ -2992,6 +3019,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
     }
     let shm = Shm::bind(&globals, &qh)?;
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    let scaling = OutputScaling::bind(&globals, &qh);
     let instance = Gpu::instance();
     // A role-less surface selects a presentation-capable adapter without mapping anything.
     let probe = compositor.create_surface(&qh);
@@ -3059,14 +3087,15 @@ pub fn run(options: StageOptions) -> Result<bool> {
         visible: None,
         suspended: None,
         last_logical: None,
-        scale: 1,
+        scale: 1.0,
+        scaling,
         channel_listener,
         control,
         channel: options.channel,
         monitor: options.monitor,
         transparent,
         host: options.host,
-        views: vec![View::new(0, String::new(), options.assets.clone(), 1)],
+        views: vec![View::new(0, String::new(), options.assets.clone(), 1.0)],
         assets: options.assets,
         at: 0,
         next_view: 1,
@@ -3204,7 +3233,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
 }
 
 /// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
-pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path) -> Result<Value> {
+pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: f32, path: &Path) -> Result<Value> {
     snapshot_scrolled(nodes, size, scale, &[], None, path)
 }
 
@@ -3213,13 +3242,15 @@ pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: u32, path: &Path
 pub fn snapshot_scrolled(
     nodes: &[Value],
     size: (u32, u32),
-    scale: u32,
+    scale: f32,
     scrolls: &[(String, f32)],
     assets: Option<Arc<AssetRoots>>,
     path: &Path,
 ) -> Result<Value> {
     ensure!(
-        (1..=4096).contains(&size.0) && (1..=4096).contains(&size.1) && (1..=4).contains(&scale),
+        (1..=4096).contains(&size.0)
+            && (1..=4096).contains(&size.1)
+            && (1.0..=4.0).contains(&scale),
         "Snapshot size must be 1..4096 and scale 1..4"
     );
     if let Some(roots) = assets.as_deref() {
@@ -3246,7 +3277,7 @@ pub fn snapshot_scrolled(
             "No scroll container {key} in the nodes"
         );
     }
-    let (width, height) = (size.0 * scale, size.1 * scale);
+    let (width, height) = physical(size, scale);
     let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
     let pixels = render::offscreen(&gpu, &scene.scene()?, width, height)?;
     write_png_private(path, width, height, &pixels)?;

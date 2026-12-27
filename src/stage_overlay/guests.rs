@@ -50,7 +50,7 @@ impl View {
         id: u64,
         channel: String,
         assets: Option<Arc<AssetRoots>>,
-        scale: u32,
+        scale: f32,
     ) -> Self {
         let mut interactive = InteractiveScene::with_assets(assets);
         interactive.enable_focus();
@@ -538,7 +538,7 @@ mod tests {
     use super::*;
 
     fn view(id: u64, region: Option<Vec<[i32; 4]>>) -> View {
-        let mut view = View::new(id, format!("guest-{id}"), None, 1);
+        let mut view = View::new(id, format!("guest-{id}"), None, 1.0);
         view.region = region;
         view.guest = (id > 0).then(|| Guest {
             reveal: None,

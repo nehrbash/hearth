@@ -364,7 +364,7 @@ fn focus_is_opt_in_follows_pointer_and_tab_order() -> Result<()> {
 #[test]
 fn hit_testing_stays_logical_while_rendering_scales() -> Result<()> {
     let mut scene = InteractiveScene::new();
-    scene.set_scale(2);
+    scene.set_scale(2.0);
     scene.apply(&form())?;
     let events = scene.pointer(PointerKind::Move, 30.0, 30.0);
     assert_eq!(events[0].key, "name");
@@ -462,16 +462,16 @@ fn keyboard_events_carry_generation_and_stale_ones_are_refused() -> Result<()> {
         &json!({"modifiers":["super"]})
     ));
 
-    assert!(listener.send_viewport(&state, (1920, 1080), 2, true));
+    assert!(listener.send_viewport(&state, (1920, 1080), 1.5, true));
     let viewport = producer.read()?;
     assert_eq!(viewport["type"], "viewport");
     assert_eq!(
         (
             viewport["width"].as_u64(),
-            viewport["scale"].as_u64(),
+            viewport["scale"].as_f64(),
             viewport["visible"].as_bool()
         ),
-        (Some(1920), Some(2), Some(true))
+        (Some(1920), Some(1.5), Some(true))
     );
     assert!(viewport.get("_connection").is_none());
 
@@ -502,7 +502,7 @@ fn keyboard_events_carry_generation_and_stale_ones_are_refused() -> Result<()> {
 fn offline_snapshot_renders_nonblank_png_at_scale() -> Result<()> {
     let directory = Directory::new("shot")?;
     let path = directory.0.join("stage.png");
-    let report = snapshot_nodes(&form(), (400, 240), 2, &path)?;
+    let report = snapshot_nodes(&form(), (400, 240), 2.0, &path)?;
     assert_eq!(
         (report["width"].as_u64(), report["height"].as_u64()),
         (Some(800), Some(480))
@@ -515,13 +515,13 @@ fn offline_snapshot_renders_nonblank_png_at_scale() -> Result<()> {
         0,
         "private file"
     );
-    snapshot_nodes(&form(), (400, 240), 1, &path)?;
+    snapshot_nodes(&form(), (400, 240), 1.0, &path)?;
     assert_eq!(
         render::read_png(&path)?.0,
         400,
         "existing screenshot is replaced"
     );
-    assert!(snapshot_nodes(&form(), (0, 240), 1, &path).is_err());
+    assert!(snapshot_nodes(&form(), (0, 240), 1.0, &path).is_err());
     Ok(())
 }
 
@@ -572,14 +572,14 @@ fn photographic_zone_crops_come_from_rendered_pixels_within_budget() -> Result<(
     let frame = json!({"channel":"stage","epoch":3,"seq":9});
     for scale in [1u32, 2] {
         let mut scene = InteractiveScene::new();
-        scene.set_scale(scale);
+        scene.set_scale(scale as f32);
         scene.apply(&nodes)?;
         let (width, height) = (logical.0 * scale, logical.1 * scale);
         let pixels = render::offscreen(&gpu, &scene.scene()?, width, height)?;
         let crops = crop_report(
             &pixels,
             logical,
-            scale,
+            scale as f32,
             &[
                 CropRequest {
                     zone: "photo".into(),

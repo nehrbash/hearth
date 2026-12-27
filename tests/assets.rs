@@ -171,28 +171,21 @@ fn source_rectangles_crop_every_image_kind_and_are_bounds_checked() -> Result<()
 }
 
 #[test]
-fn a_channel_is_capped_at_64_mib_decoded() -> Result<()> {
+fn a_channel_is_capped_at_96_mib_decoded() -> Result<()> {
     let dir = Dir::new()?;
-    let full = png(4096, 4096)?;
-    write(&dir, "one.png", &full)?;
-    write(&dir, "two.png", &full)?;
+    write(&dir, "one.png", &png(4096, 4096)?)?;
+    write(&dir, "half.png", &png(4096, 2048)?)?;
     write(&dir, "small.png", &png(1, 1)?)?;
     let roots = dir.roots()?;
     let wake = waker();
-    // One 4096x4096 image is exactly 64 MiB decoded; validation never decodes it.
-    assert!(
-        validate_nodes_with(&[asset_node("a", "one.png")], Some(&roots), &wake).is_ok(),
-        "a single full-size asset fits"
-    );
-    for nodes in [
-        vec![asset_node("a", "one.png"), asset_node("b", "two.png")],
-        vec![asset_node("a", "one.png"), asset_node("b", "small.png")],
-    ] {
-        let error = validate_nodes_with(&nodes, Some(&roots), &wake)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("over-cap channel accepted"))?;
-        assert!(format!("{error:#}").contains("budget"), "{error:#}");
-    }
+    // 64 and 32 MiB decoded, exactly the cap; validation never decodes them.
+    let mut nodes = vec![asset_node("a", "one.png"), asset_node("b", "half.png")];
+    assert!(validate_nodes_with(&nodes, Some(&roots), &wake).is_ok());
+    nodes.push(asset_node("c", "small.png"));
+    let error = validate_nodes_with(&nodes, Some(&roots), &wake)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("over-cap channel accepted"))?;
+    assert!(format!("{error:#}").contains("budget"), "{error:#}");
     let same_twice = [asset_node("a", "one.png"), asset_node("b", "one.png")];
     assert!(validate_nodes_with(&same_twice, Some(&roots), &wake).is_ok());
     Ok(())

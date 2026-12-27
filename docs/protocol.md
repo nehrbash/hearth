@@ -338,7 +338,7 @@ container's cross axis unless `self` says `stretch`. Color alpha sets opacity; R
 not tint pixels. Validation and decoding occur outside the frame loop. Unchanged pixel
 data reuses native texture identity.
 
-A channel's images together decode to at most 64 MiB and reference at most 128 distinct
+A channel's images together decode to at most 96 MiB and reference at most 128 distinct
 images, counted over its committed nodes plus the pending patch. Raw RGBA keeps its
 own 1 MiB budget and inline PNG its 8 MiB one inside that total; the 1 MiB JSON message
 limit still applies.

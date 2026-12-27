@@ -60,6 +60,7 @@ pub mod weather;
 pub mod bluetooth;
 pub mod bluetooth_agent;
 pub mod notifications;
+pub mod output_scale;
 
 pub mod audio;
 pub mod audio_pipewire;

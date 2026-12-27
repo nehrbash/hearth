@@ -69,7 +69,7 @@ fn toggle_wire_state_and_local_press_produce_distinct_frames() -> Result<()> {
 
 fn render(gpu: &Gpu, nodes: &[Value], scale: u32) -> Result<Vec<u8>> {
     let mut scene = InteractiveScene::new();
-    scene.set_scale(scale);
+    scene.set_scale(scale as f32);
     scene.apply(nodes)?;
     render::offscreen(gpu, &scene.scene()?, 400 * scale, 240 * scale)
 }

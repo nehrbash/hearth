@@ -19,7 +19,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     let action = args.next().context(STAGE_USAGE)?;
     let (mut socket, mut output, mut png) = (None::<PathBuf>, None::<String>, None::<String>);
-    let (mut size, mut scale) = ((1920, 1080), 1);
+    let (mut size, mut scale) = ((1920, 1080), 1.0);
     let mut positional = Vec::new();
     let mut inline = false;
     let mut crops = None::<Value>;
