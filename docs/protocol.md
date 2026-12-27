@@ -488,7 +488,7 @@ camera of the graph `camera_of`, `fps` (default 30) and `progress:{from,to,ms,ea
 file defines `@fragment fn fragment(input: VertexOut) -> @location(0) vec4<f32>` returning
 premultiplied linear colour; the renderer supplies `VertexOut{position, uv}`, the uniform
 `u{size, scale, time, age, progress, pad, camera, params}`, the sampler `samp` and the
-textures `image0`..`image3`.
+textures `image0`..`image3`. `size` is in physical pixels; `size / scale` is logical.
 
 ### Captured keys
 
