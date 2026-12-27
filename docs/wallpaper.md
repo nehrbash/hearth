@@ -67,9 +67,9 @@ every output, since one process serves them all.
 Selecting a still does not end video mode; whoever owns the settings file
 clears `path`.
 
-An output opts out with `enabled` false in the same object of
-`monitors/NAME/shell.json`, beside `FILE`. The player then names only the other
-outputs, and the opted-out one keeps the still.
+`enabled` false keeps the still. The same member of `monitors/NAME/shell.json`,
+beside `FILE`, overrides it for one output in either direction. The player then
+names only the outputs that show the video.
 
 ## Picker
 

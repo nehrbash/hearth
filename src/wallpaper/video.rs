@@ -44,12 +44,9 @@ impl Video {
 }
 
 /// The video named by the object at `pointer`, with members `path`, `output`
-/// (space-separated names, empty for all), `speed` and `enabled`.
-pub fn parse(document: &Value, pointer: &str, home: Option<&OsStr>) -> Option<Video> {
+/// (space-separated names, empty for all) and `speed`.
+fn parse(document: &Value, pointer: &str, home: Option<&OsStr>) -> Option<Video> {
     let object = document.pointer(pointer)?.as_object()?;
-    if object.get("enabled") == Some(&Value::Bool(false)) {
-        return None;
-    }
     let path = object.get("path")?.as_str()?;
     if path.is_empty() || path.chars().any(char::is_control) {
         return None;
@@ -89,11 +86,17 @@ pub fn parse(document: &Value, pointer: &str, home: Option<&OsStr>) -> Option<Vi
     })
 }
 
+/// The `enabled` member of the object at `pointer`, when it is a boolean.
+fn enabled(document: &Value, pointer: &str) -> Option<bool> {
+    document.pointer(pointer)?.get("enabled")?.as_bool()
+}
+
 /// The settings file, re-read on each poll.
 pub struct Source {
     file: PathBuf,
     pointer: String,
-    last: Option<Video>,
+    /// The video, and whether outputs show it by default.
+    last: Option<(Video, bool)>,
 }
 
 impl Source {
@@ -107,7 +110,7 @@ impl Source {
 
     /// A file caught half written keeps the previous answer; a missing one
     /// means no video.
-    pub fn poll(&mut self) -> Option<&Video> {
+    fn poll(&mut self) -> Option<&(Video, bool)> {
         let mut text = Vec::new();
         match fs::File::open(&self.file) {
             Ok(file) => {
@@ -115,7 +118,9 @@ impl Source {
                     && let Ok(document) = serde_json::from_slice(&text)
                 {
                     let home = std::env::var_os("HOME");
-                    self.last = parse(&document, &self.pointer, home.as_deref());
+                    let shown = enabled(&document, &self.pointer).unwrap_or(true);
+                    self.last = parse(&document, &self.pointer, home.as_deref())
+                        .map(|video| (video, shown));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.last = None,
@@ -124,51 +129,41 @@ impl Source {
         self.last.as_ref()
     }
 
-    /// [`Source::poll`] without the `connected` outputs whose own
-    /// `monitors/NAME/shell.json`, beside the settings file, has `enabled` false.
+    /// The video on those of the `connected` outputs that show it: `enabled` in an output's
+    /// own `monitors/NAME/shell.json`, beside the settings file, overrides the settings'.
     pub fn poll_for(&mut self, connected: &[String]) -> Option<Video> {
         let file = self.file.clone();
         let pointer = self.pointer.clone();
-        restrict(self.poll()?, connected, |output| {
-            opted_out(&file, &pointer, output)
+        let (video, shown) = self.poll()?;
+        restrict(video, connected, |output| {
+            output_choice(&file, &pointer, output).unwrap_or(*shown)
         })
     }
 }
 
-fn opted_out(settings: &Path, pointer: &str, output: &str) -> bool {
+fn output_choice(settings: &Path, pointer: &str, output: &str) -> Option<bool> {
     // The name becomes a path component.
     if matches!(output, "" | "." | "..") || output.contains('/') {
-        return false;
+        return None;
     }
-    let Some(directory) = settings.parent() else {
-        return false;
-    };
+    let directory = settings.parent()?;
     let mut text = Vec::new();
-    let read = fs::File::open(directory.join("monitors").join(output).join("shell.json"))
-        .and_then(|file| file.take(MAX_SETTINGS).read_to_end(&mut text));
-    read.is_ok()
-        && serde_json::from_slice::<Value>(&text).is_ok_and(|document| {
-            document
-                .pointer(pointer)
-                .and_then(|video| video.get("enabled"))
-                == Some(&Value::Bool(false))
-        })
+    fs::File::open(directory.join("monitors").join(output).join("shell.json"))
+        .and_then(|file| file.take(MAX_SETTINGS).read_to_end(&mut text))
+        .ok()?;
+    enabled(&serde_json::from_slice(&text).ok()?, pointer)
 }
 
-/// Names the remaining outputs only when one opts out, so that the player
+/// Names the remaining outputs only when one does without, so that the player
 /// otherwise keeps following every output.
-fn restrict(
-    video: &Video,
-    connected: &[String],
-    opted_out: impl Fn(&str) -> bool,
-) -> Option<Video> {
+fn restrict(video: &Video, connected: &[String], shown: impl Fn(&str) -> bool) -> Option<Video> {
     let covered: Vec<&String> = connected
         .iter()
         .filter(|name| video.covers(Some(name.as_str())))
         .collect();
     let mut kept: Vec<String> = covered
         .iter()
-        .filter(|name| !opted_out(name))
+        .filter(|name| shown(name))
         .map(|name| (*name).clone())
         .collect();
     if kept.len() == covered.len() {
@@ -427,7 +422,6 @@ mod tests {
         for none in [
             json!({"path": ""}),
             json!({"path": "v.mp4"}),
-            json!({"path": "/v.mp4", "enabled": false}),
             json!({"path": "/v.mp4", "output": "--fork"}),
         ] {
             assert_eq!(parsed(none.clone()), None, "{none}");
@@ -435,18 +429,28 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_opt_out_beside_the_settings() -> Result<()> {
+    fn an_output_overrides_whether_the_video_shows() -> Result<()> {
         let root = std::env::temp_dir().join(format!("hearth-optout-{}", std::process::id()));
-        let monitor = root.join("monitors/DP-1");
-        fs::create_dir_all(&monitor)?;
-        fs::write(
-            monitor.join("shell.json"),
-            r#"{"background":{"video":{"enabled":false}}}"#,
-        )?;
+        for (output, shown) in [("DP-1", false), ("DP-2", true)] {
+            let monitor = root.join("monitors").join(output);
+            fs::create_dir_all(&monitor)?;
+            fs::write(
+                monitor.join("shell.json"),
+                json!({"background": {"video": {"enabled": shown}}}).to_string(),
+            )?;
+        }
         let settings = root.join("shell.json");
-        assert!(opted_out(&settings, "/background/video", "DP-1"));
-        assert!(!opted_out(&settings, "/background/video", "DP-2"));
-        assert!(!opted_out(&settings, "/background/video", ".."));
+        let connected = ["DP-1", "DP-2", "DP-3", ".."].map(str::to_owned);
+        for (shown, expected) in [(true, &["..", "DP-2", "DP-3"][..]), (false, &["DP-2"][..])] {
+            fs::write(
+                &settings,
+                json!({"background": {"video": {"path": "/v.mp4", "enabled": shown}}}).to_string(),
+            )?;
+            let video = Source::new(settings.clone(), "/background/video".into())
+                .poll_for(&connected)
+                .context("no video")?;
+            assert_eq!(video.outputs, expected);
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }
