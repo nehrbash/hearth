@@ -131,6 +131,8 @@ pub enum Easing {
     InCubic,
     OutCubic,
     InOutCubic,
+    /// Runs past the target by a tenth of the way and settles back.
+    OutBack,
 }
 
 impl Easing {
@@ -145,6 +147,10 @@ impl Easing {
             Self::OutCubic => 1.0 - (1.0 - time).powi(3),
             Self::InOutCubic if time < 0.5 => 4.0 * time.powi(3),
             Self::InOutCubic => 1.0 - (2.0 - 2.0 * time).powi(3) / 2.0,
+            Self::OutBack => {
+                let back = time - 1.0;
+                1.0 + back * back * (2.701_58 * back + 1.701_58)
+            }
         }
     }
 }

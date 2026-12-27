@@ -49,6 +49,7 @@ const CAPABILITIES: &[&str] = &[
     "shapes",
     "key_capture",
     "transition_easing",
+    "motion",
     "within",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is

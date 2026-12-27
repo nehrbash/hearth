@@ -119,6 +119,7 @@ pub enum Curve {
     #[default]
     OutCubic,
     InOutCubic,
+    OutBack,
 }
 
 impl Curve {
@@ -130,6 +131,10 @@ impl Curve {
             Self::OutCubic => 1.0 - (1.0 - t).powi(3),
             Self::InOutCubic if t < 0.5 => 4.0 * t * t * t,
             Self::InOutCubic => 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0,
+            Self::OutBack => {
+                let back = t - 1.0;
+                1.0 + back * back * (2.701_58 * back + 1.701_58)
+            }
         }
     }
 }
