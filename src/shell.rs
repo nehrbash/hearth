@@ -165,6 +165,7 @@ impl Motion {
 /// The sockets of the host stage on one output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
+    pub output: String,
     pub socket: PathBuf,
     pub control: PathBuf,
     /// The surface's logical size, once a running host has told it.
@@ -204,6 +205,7 @@ impl Host {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
         let directory = PathBuf::from(runtime).join("hearth/shell").join(output);
         Ok(Self {
+            output: output.to_owned(),
             socket: directory.join("ui.sock"),
             control: directory.join("ctl.sock"),
             size: None,
@@ -224,18 +226,29 @@ impl Host {
             .filter(|&(width, height)| width > 0 && height > 0);
         Some(host)
     }
+
+    /// The running hosts, the focused output's first.
+    pub fn all() -> Vec<Self> {
+        let mut monitors = monitors();
+        monitors.sort_by_key(|(_, focused)| !focused);
+        monitors
+            .iter()
+            .filter_map(|(name, _)| Self::find(Some(name)))
+            .collect()
+    }
+}
+
+/// Each output's name and whether it is focused.
+fn monitors() -> Vec<(String, bool)> {
+    crate::workspaces::Instance::discover(None)
+        .and_then(|instance| instance.outputs())
+        .unwrap_or_default()
 }
 
 fn focused_output() -> Option<String> {
-    let state = crate::workspaces::Instance::discover(None)
-        .ok()?
-        .snapshot()
-        .ok()?;
-    state
-        .monitors
+    monitors()
         .into_iter()
-        .find(|monitor| monitor.focused)
-        .map(|monitor| monitor.name)
+        .find_map(|(name, focused)| focused.then_some(name))
 }
 
 /// The control socket of one hosted panel, so its clients need not know where it is drawn.

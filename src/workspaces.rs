@@ -250,6 +250,19 @@ impl Instance {
         Ok(after)
     }
 
+    /// Each output's name and whether it is focused, in one request: unlike `snapshot`
+    /// this holds while workspaces are changing.
+    pub fn outputs(&self) -> Result<Vec<(String, bool)>> {
+        #[derive(Deserialize)]
+        struct Output {
+            name: String,
+            focused: bool,
+        }
+        let bytes = request(&self.directory.join(".socket.sock"), b"j/monitors")?;
+        let outputs: Vec<Output> = serde_json::from_slice(&bytes)?;
+        Ok(outputs.into_iter().map(|o| (o.name, o.focused)).collect())
+    }
+
     pub fn active_client(&self) -> Result<Option<ActiveClient>> {
         let bytes = request(&self.directory.join(".socket.sock"), b"j/activewindow")?;
         decode_active_client(&bytes)

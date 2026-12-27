@@ -1,11 +1,12 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +22,9 @@ use crate::{
 use crate::config::PanelAlign;
 pub use crate::config::PanelSpec as PanelEntry;
 pub use crate::config::PanelSurface as Surface;
+
+/// How long a dismissed panel may take to animate out and stop its workers.
+const LEAVE_LIMIT: Duration = Duration::from_secs(6);
 
 /// The panel manifest: panel name to presentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +72,7 @@ impl Manifest {
                             min_height: (name == "cheatsheet").then_some(600),
                             hosted: false,
                             exclusive: true,
+                            every_output: false,
                         },
                     )
                 })
@@ -166,17 +171,28 @@ pub struct PanelArgs {
     pub config: Option<PathBuf>,
     /// Opened by hovering: takes input only over its card and never replaces an open panel.
     pub hover: bool,
+    pub query: Option<Query>,
 }
 
-/// Parses `NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]`.
+/// What to do about a panel that may be open, instead of opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    Status,
+    Close,
+}
+
+/// Parses `NAME [--anchor OUTPUT EDGE X Y W H [--hover] | --status | --close] [--config DIR]`.
 pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PanelArgs> {
     let mut name = None;
     let mut anchor = None;
     let mut config = None;
     let mut hover = false;
+    let mut query = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--hover" => hover = true,
+            "--status" => query = Some(Query::Status),
+            "--close" => query = Some(Query::Close),
             "--anchor" => {
                 let fields: Vec<String> = args.by_ref().take(6).collect();
                 let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
@@ -197,12 +213,17 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PanelArgs> {
         }
     }
     ensure!(!hover || anchor.is_some(), "--hover needs --anchor");
+    ensure!(
+        query.is_none() || anchor.is_none(),
+        "--status and --close take no --anchor"
+    );
     Ok(PanelArgs {
         name: name
-            .context("hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover]] [--config DIR]")?,
+            .context("hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover] | --status | --close] [--config DIR]")?,
         anchor,
         config,
         hover,
+        query,
     })
 }
 
@@ -215,16 +236,63 @@ pub fn popout_output(entry: &PanelEntry, anchor: Option<&Anchor>) -> Option<Stri
 
 pub fn run_from_args(args: impl Iterator<Item = String>) -> Result<()> {
     let args = parse_args(args)?;
-    run(&args.name, args.anchor.as_ref(), args.config, args.hover)
+    run(
+        &args.name,
+        args.anchor.as_ref(),
+        args.config,
+        args.hover,
+        args.query,
+    )
 }
 
-/// Opens one transient desktop panel; another invocation dismisses the active panel,
-/// unless it was only a hover.
+fn dismiss(control: &Path) -> Result<()> {
+    let reply = stage_overlay::request(control, &serde_json::json!({"command":"hide"}))?;
+    ensure!(reply["ok"] == true, "Cannot dismiss panel: {reply}");
+    Ok(())
+}
+
+/// The holder of the lock file names itself in it.
+fn holder(lock: &mut File) -> String {
+    let mut name = String::new();
+    let _ = lock.take(256).read_to_string(&mut name);
+    name
+}
+
+fn try_lock(lock: &File) -> Result<bool> {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    ensure!(
+        error.raw_os_error() == Some(libc::EWOULDBLOCK),
+        "Cannot lock panel: {error}"
+    );
+    Ok(false)
+}
+
+/// Dismisses the open panel and takes its lock once it has gone.
+fn take_over(lock: &File, control: &Path) -> Result<()> {
+    // A panel already on its way out may no longer answer.
+    let asked = dismiss(control);
+    let deadline = Instant::now() + LEAVE_LIMIT;
+    while !try_lock(lock)? {
+        if Instant::now() > deadline {
+            asked?;
+            bail!("The open panel did not close");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+/// Opens one transient desktop panel in place of any other; naming the open panel
+/// dismisses it. A hover never disturbs an open panel.
 pub fn run(
     name: &str,
     anchor: Option<&Anchor>,
     config: Option<PathBuf>,
     hover: bool,
+    query: Option<Query>,
 ) -> Result<()> {
     let config = Config::resolve(config.as_deref())?;
     let manifest = Manifest::from_config(&config)?;
@@ -247,7 +315,7 @@ pub fn run(
         window_host::private_directory(&own)?;
         own
     };
-    let lock = OpenOptions::new()
+    let mut lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -256,19 +324,28 @@ pub fn run(
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(directory.join("lock"))?;
     let control = directory.join("control.sock");
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        ensure!(
-            error.raw_os_error() == Some(libc::EWOULDBLOCK),
-            "Cannot lock panel: {error}"
-        );
-        if hover {
+    let taken = try_lock(&lock)?;
+    let open = !taken && holder(&mut lock) == name;
+    match query {
+        Some(Query::Status) => {
+            println!("{}", if open { "open" } else { "closed" });
             return Ok(());
         }
-        let reply = stage_overlay::request(&control, &serde_json::json!({"command":"hide"}))?;
-        ensure!(reply["ok"] == true, "Cannot dismiss panel: {reply}");
-        return Ok(());
+        Some(Query::Close) => {
+            return if open {
+                take_over(&lock, &control)
+            } else {
+                Ok(())
+            };
+        }
+        None if taken => {}
+        None if hover => return Ok(()),
+        None if open => return dismiss(&control),
+        None => take_over(&lock, &control)?,
     }
+    lock.set_len(0)?;
+    lock.rewind()?;
+    lock.write_all(name.as_bytes())?;
     let executable = std::env::current_exe()?;
     let modules = window_host::scheme_directory(&executable)?;
     let bin = executable
@@ -276,29 +353,39 @@ pub fn run(
         .context("Cannot locate Hearth binaries")?;
     let socket = directory.join("ui.sock");
     let shutdown = Shutdown::new()?;
-    if entry.hosted
-        && entry.surface != Surface::Window
-        && config.panels_file().is_some()
-        && let Some(host) = Host::find(anchor.map(|anchor| anchor.output.as_str()))
-    {
+    let hosts =
+        if !entry.hosted || entry.surface == Surface::Window || config.panels_file().is_none() {
+            Vec::new()
+        } else if entry.every_output && anchor.is_none() {
+            Host::all()
+        } else {
+            Host::find(anchor.map(|anchor| anchor.output.as_str()))
+                .into_iter()
+                .collect()
+        };
+    if let Some(first) = hosts.first() {
         let channel = format!("panel-{name}");
-        let _relay = Relay::bind(&control, host.control, channel.clone())?;
-        let mut command = panel_controller(&modules, &config, &host.socket, name, bin)?;
-        command.args(["--channel", &channel, "--hosted"]);
-        if let Some((width, height)) = host.size {
-            command.arg("--size").arg(format!("{width}x{height}"));
+        let _relay = Relay::bind(&control, first.control.clone(), channel.clone())?;
+        let mut controllers = Vec::new();
+        for host in &hosts {
+            let mut command = panel_controller(&modules, &config, &host.socket, name, bin)?;
+            command.args(["--channel", &channel, "--hosted"]);
+            if let Some((width, height)) = host.size {
+                command.arg("--size").arg(format!("{width}x{height}"));
+            }
+            if let Some(anchor) = anchor {
+                add_anchor(&mut command, anchor, hover);
+            }
+            controllers.push(window_host::Process::spawn(
+                command
+                    .env("HEARTH_PANEL_CONTROL", &control)
+                    .env("HEARTH_PANEL_OUTPUT", &host.output)
+                    .stdin(Stdio::null()),
+                Duration::from_secs(18),
+                "Cannot start panel controller",
+            )?);
         }
-        if let Some(anchor) = anchor {
-            add_anchor(&mut command, anchor, hover);
-        }
-        let controller = window_host::Process::spawn(
-            command
-                .env("HEARTH_PANEL_CONTROL", &control)
-                .stdin(Stdio::null()),
-            Duration::from_secs(18),
-            "Cannot start panel controller",
-        )?;
-        return window_host::supervise(vec![controller], &shutdown, "Panel");
+        return window_host::supervise(controllers, &shutdown, "Panel");
     }
     let popout = popout_output(&entry, anchor);
     let mut renderer_command = Command::new(bin.join("hearth"));
@@ -389,7 +476,8 @@ fn panel_controller(
         .arg("--bin")
         .arg(bin)
         .args(config.child_args())
-        .env_remove("HEARTH_PANEL_ANCHOR");
+        .env_remove("HEARTH_PANEL_ANCHOR")
+        .env_remove("HEARTH_PANEL_OUTPUT");
     Ok(command)
 }
 
@@ -471,6 +559,8 @@ mod tests {
             "a", "--anchor", "DP-1", "left", "0", "0", "1", "1", "--hover",
         ];
         assert!(parse_args(strings(&hovered)).unwrap().hover);
+        let close = parse_args(strings(&["a", "--close"])).unwrap();
+        assert_eq!(close.query, Some(Query::Close));
         assert_eq!(args.config, Some(PathBuf::from("/c")));
         assert!(parse_args(strings(&[])).is_err());
         assert!(parse_args(strings(&["a", "b"])).is_err());

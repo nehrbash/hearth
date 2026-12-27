@@ -5,6 +5,14 @@ is open dismisses that panel instead. Each panel is a renderer plus the
 `scheme/desktop-ui.scm` controller, which lays the 720×760 panel scene into
 whatever surface it gets.
 
+Opening a panel replaces the open one, and opening it again closes it.
+`hearth panel NAME --status` prints `open` or `closed`, and `--close` closes NAME
+if it is the open panel, returning once it has gone.
+
+A manifest entry with `every_output` true opens on every output that has a host
+stage. Each output gets its own controller, told its output in
+`HEARTH_PANEL_OUTPUT`, and the first to close closes the others.
+
 | Panels | Surface |
 |---|---|
 | apps, windows, clipboard, emoji | Full-screen overlay |

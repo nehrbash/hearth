@@ -389,6 +389,10 @@ pub struct PanelSpec {
     /// open beside them.
     #[serde(default = "enabled")]
     pub exclusive: bool,
+    /// Opens on every output with a host stage, one controller each; the first to close
+    /// closes them all.
+    #[serde(default)]
+    pub every_output: bool,
 }
 
 fn enabled() -> bool {
