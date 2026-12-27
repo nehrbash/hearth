@@ -493,7 +493,8 @@ impl Scene {
         let mut assets = std::collections::BTreeMap::new();
         images(&roots, &mut assets);
         anyhow::ensure!(
-            assets.len() <= 128 && assets.values().sum::<u64>() <= 16 * 1024 * 1024,
+            assets.len() <= 128
+                && assets.values().sum::<u64>() * 4 <= crate::resources::MAX_CHANNEL_BYTES as u64,
             "Scene exceeds image asset budget"
         );
         let changed = self.roots != roots;
