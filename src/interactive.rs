@@ -624,6 +624,7 @@ enum InputWire {
 #[serde(rename_all = "snake_case")]
 enum InputName {
     Auto,
+    Press,
     Block,
     Wheel,
     None,
@@ -634,6 +635,7 @@ impl From<InputWire> for InputMode {
         match wire {
             InputWire::Flag(true) => Self::Activate,
             InputWire::Flag(false) | InputWire::Name(InputName::Auto) => Self::Auto,
+            InputWire::Name(InputName::Press) => Self::Press,
             InputWire::Name(InputName::Block) => Self::Block,
             InputWire::Name(InputName::Wheel) => Self::Wheel,
             InputWire::Name(InputName::None) => Self::None,
@@ -650,6 +652,8 @@ enum InputMode {
     Auto,
     /// Hit-tested: hover, press, focus and activation.
     Activate,
+    /// Reports only the press: no hover, focus or activation.
+    Press,
     /// Takes pointer events away from what is beneath without reporting them.
     Block,
     /// Reports only the wheel: no hover, press or focus.
@@ -662,6 +666,9 @@ impl InputMode {
     fn activates(self) -> bool {
         self == Self::Activate
     }
+    fn takes_press(self) -> bool {
+        matches!(self, Self::Activate | Self::Press)
+    }
     fn takes_wheel(self) -> bool {
         matches!(self, Self::Activate | Self::Wheel)
     }
@@ -673,6 +680,28 @@ pub enum InputRole {
     #[default]
     Generic,
     Button,
+}
+
+/// Nodes that follow the pointer while the node naming them is dragged. They stay where
+/// they were dropped until the producer changes `serial`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Carry {
+    nodes: Vec<String>,
+    /// Least and greatest travel on each axis.
+    x: [f32; 2],
+    y: [f32; 2],
+    #[serde(default)]
+    serial: u64,
+}
+
+/// A [`Carry`] in progress, or dropped and awaiting the producer's scene.
+struct Carried {
+    handle: String,
+    carry: Carry,
+    from: [f32; 2],
+    by: [f32; 2],
+    /// Whether each scene node is carried, parallel to the scene's nodes.
+    members: Vec<bool>,
 }
 
 /// Where a [`ScrollHint`] moves a scroll container.
@@ -714,6 +743,8 @@ impl ScrollHint {
 struct Definition {
     key: String,
     kind: Kind,
+    #[serde(default)]
+    carry: Option<Carry>,
     #[serde(default)]
     image: Option<ImageDefinition>,
     /// Image-pixel rectangle `[x, y, w, h]` drawn instead of the whole image.
@@ -881,6 +912,16 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
         ensure!(
             !node.autofocus || node.input.activates(),
             "Autofocus requires an input node"
+        );
+        ensure!(
+            node.carry.as_ref().is_none_or(|carry| {
+                node.input.activates()
+                    && [carry.x, carry.y]
+                        .iter()
+                        .all(|range| bounded(range) && range[0] <= range[1])
+            }),
+            "node {}: carry requires an input node and ordered finite ranges",
+            node.key
         );
         ensure!(
             node.clipboard_text
@@ -1517,6 +1558,7 @@ pub struct InteractiveScene {
     /// The graph under the pointer, and the one holding a press.
     graph_over: Option<String>,
     graph_held: Option<String>,
+    carried: Option<Carried>,
 }
 
 /// When a shader node appeared and where its progress is.
@@ -1748,6 +1790,19 @@ impl InteractiveScene {
         self.sync_programs();
         self.hover = hover;
         self.pressed = pressed;
+        if let Some(carried) = self.carried.take() {
+            let kept = self
+                .carry_of(&carried.handle)
+                .is_some_and(|carry| carry.serial == carried.carry.serial);
+            if kept {
+                self.start_carry(&carried.handle, carried.from);
+                if let Some(current) = &mut self.carried {
+                    current.by = carried.by;
+                }
+            } else {
+                changed = true;
+            }
+        }
         self.focus = self.focus.take().filter(|key| {
             self.nodes
                 .iter()
@@ -2022,11 +2077,59 @@ impl InteractiveScene {
         Some(self.absolute(index))
     }
 
+    fn carry_of(&self, key: &str) -> Option<&Carry> {
+        self.nodes
+            .iter()
+            .find(|node| node.definition.key == key)
+            .and_then(|node| node.definition.carry.as_ref())
+    }
+
+    fn start_carry(&mut self, key: &str, from: [f32; 2]) {
+        self.carried = self.carry_of(key).cloned().map(|carry| {
+            let names: HashSet<&str> = carry.nodes.iter().map(String::as_str).collect();
+            let members = self
+                .nodes
+                .iter()
+                .map(|node| names.contains(node.definition.key.as_str()))
+                .collect();
+            Carried {
+                handle: key.to_owned(),
+                carry,
+                from,
+                by: [0.0; 2],
+                members,
+            }
+        });
+    }
+
+    /// Moves the nodes a held handle carries. Whole pixels, so a drop lands where it was drawn.
+    fn move_carried(&mut self, point: [f32; 2]) {
+        let Some(carried) = &mut self.carried else {
+            return;
+        };
+        if self.pressed.as_ref() != Some(&carried.handle) || !bounded(&point) {
+            return;
+        }
+        let travel = |axis: usize, [least, most]: [f32; 2]| {
+            (point[axis] - carried.from[axis])
+                .round()
+                .clamp(least, most)
+        };
+        let by = [travel(0, carried.carry.x), travel(1, carried.carry.y)];
+        self.dirty |= by != carried.by;
+        carried.by = by;
+    }
+
     /// The offset a node's contents start from: `offset`, unless the node is anchored to a
     /// graph node. `None` hides an anchored group whose node is absent.
     fn placed(&self, index: usize, offset: [f32; 2]) -> Option<[f32; 2]> {
         let Extra::Anchor(anchor) = &self.nodes[index].extra else {
-            return Some(offset);
+            let by = self
+                .carried
+                .as_ref()
+                .filter(|carried| carried.members.get(index) == Some(&true))
+                .map_or([0.0; 2], |carried| carried.by);
+            return Some([offset[0] + by[0], offset[1] + by[1]]);
         };
         let (at, radius) = self.graphs.get(&anchor.graph)?.node_screen(&anchor.node)?;
         let origin = self.graph_origin(&anchor.graph)?;
@@ -2339,7 +2442,10 @@ impl InteractiveScene {
                 let [x, y, w, h] = scene.geometry(index);
                 let bounds = [offset[0] + x, offset[1] + y, w, h];
                 let takes = match d.input {
-                    InputMode::Activate | InputMode::Block | InputMode::Wheel => true,
+                    InputMode::Activate
+                    | InputMode::Press
+                    | InputMode::Block
+                    | InputMode::Wheel => true,
                     InputMode::Auto => scrolls(d),
                     InputMode::None => false,
                 };
@@ -2628,7 +2734,17 @@ impl InteractiveScene {
         Ok(output)
     }
     pub fn input_at(&self, x: f32, y: f32) -> Option<String> {
-        self.topmost(x, y, InputMode::activates)
+        self.press_target(x, y).0
+    }
+    /// The activating node at the point, or else the one there that takes only presses.
+    fn press_target(&self, x: f32, y: f32) -> (Option<String>, Option<String>) {
+        let hit = self.topmost(x, y, InputMode::takes_press);
+        let press_only = hit.as_ref().is_some_and(|key| {
+            self.nodes
+                .iter()
+                .any(|n| n.definition.key == *key && n.definition.input == InputMode::Press)
+        });
+        if press_only { (None, hit) } else { (hit, None) }
     }
     /// The node a wheel event at the point is reported to.
     pub fn wheel_at(&self, x: f32, y: f32) -> Option<String> {
@@ -2690,10 +2806,13 @@ impl InteractiveScene {
         hit
     }
     pub fn pointer(&mut self, kind: PointerKind, x: f32, y: f32) -> Vec<InputEvent> {
-        let hit = if kind == PointerKind::Leave {
-            None
+        if matches!(kind, PointerKind::Move | PointerKind::Release) {
+            self.move_carried([x, y]);
+        }
+        let (hit, press_only) = if kind == PointerKind::Leave {
+            (None, None)
         } else {
-            self.input_at(x, y)
+            self.press_target(x, y)
         };
         if let Some(events) = self.graph_pointer(kind, [x, y], hit.as_deref()) {
             return events;
@@ -2702,6 +2821,10 @@ impl InteractiveScene {
         let over = self.hover.clone();
         let mut events = Vec::new();
         let mut focus_target: Option<Option<String>> = None;
+        let carrying = self
+            .carried
+            .as_ref()
+            .is_some_and(|carried| Some(&carried.handle) == held.as_ref());
         let mut emit = |key: String, event: &str| {
             events.push(InputEvent {
                 key,
@@ -2724,7 +2847,7 @@ impl InteractiveScene {
                     if self.focus_enabled && self.focus != hit {
                         focus_target = Some(hit.clone());
                     }
-                    if let Some(key) = hit {
+                    if let Some(key) = hit.or(press_only) {
                         emit(key, "press");
                     }
                 }
@@ -2740,13 +2863,24 @@ impl InteractiveScene {
             PointerKind::Leave => {
                 if let Some(key) = self.pressed.take() {
                     emit(key, "cancel");
+                    if carrying {
+                        self.carried = None;
+                        self.dirty = true;
+                    }
                 }
             }
             PointerKind::Move => {
-                if let Some(key) = self.pressed.clone() {
+                if let Some(key) = self.pressed.clone().filter(|_| !carrying) {
                     emit(key, "drag");
                 }
             }
+        }
+        if kind == PointerKind::Press
+            && held.is_none()
+            && let Some(key) = self.pressed.clone()
+            && self.carry_of(&key).is_some()
+        {
+            self.start_carry(&key, [x, y]);
         }
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
@@ -3628,6 +3762,43 @@ mod tests {
         scene.advance(Seconds::new(0.05)?);
         assert_eq!(scene.input_at(105.0, 65.0).as_deref(), Some("button"));
         assert_eq!(scene.input_at(55.0, 65.0), None);
+        Ok(())
+    }
+    #[test]
+    fn a_carried_node_follows_the_pointer_until_the_producer_places_it() -> Result<()> {
+        let nodes = |x: i32, serial: u64| {
+            vec![
+                json!({"key":"body","kind":"rect","bounds":[x,40,100,100],"input":"press"}),
+                json!({"key":"bar","kind":"rect","bounds":[x,0,100,40],"input":true,
+                       "carry":{"nodes":["bar","body"],"x":[0,200],"y":[0,50],"serial":serial}}),
+            ]
+        };
+        let named = |events: &[InputEvent]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| format!("{} {}", e.key, e.event))
+                .collect()
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes(0, 1))?;
+        assert_eq!(
+            named(&scene.pointer(PointerKind::Press, 50.0, 80.0)),
+            ["body press"]
+        );
+        scene.pointer(PointerKind::Release, 50.0, 80.0);
+        scene.pointer(PointerKind::Press, 10.0, 10.0);
+        scene.take_damage();
+        assert!(scene.pointer(PointerKind::Move, 70.0, 70.0).is_empty());
+        assert!(scene.take_damage());
+        assert_eq!(scene.input_at(61.0, 51.0).as_deref(), Some("bar"));
+        // A scene that arrives mid-drag, and the drop itself, leave the nodes in place.
+        scene.apply(&nodes(0, 1))?;
+        let dropped = named(&scene.pointer(PointerKind::Release, 70.0, 70.0));
+        assert_eq!(dropped, ["bar release", "bar activate"]);
+        assert_eq!(scene.input_at(61.0, 51.0).as_deref(), Some("bar"));
+        scene.apply(&nodes(60, 2))?;
+        assert_eq!(scene.input_at(61.0, 1.0).as_deref(), Some("bar"));
+        assert_eq!(scene.input_at(125.0, 1.0).as_deref(), Some("bar"));
         Ok(())
     }
     #[test]

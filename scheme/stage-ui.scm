@@ -53,8 +53,10 @@
 (define scene-captures '()) (define node-count 0) (define path-commands 0)
 ;; Bands keep each zone above earlier zones and below modals.
 (define order-bias 0) (define zone-panels '())
+;; (KEY . ZONE) for the nodes that take a press on a zone.
+(define zone-inputs '())
 (define zone-band 8) (define max-zone-bands 400) (define chrome-bias 3600) (define modal-bias 4096)
-(define (reset-scene!) (set! order-bias 0) (set! zone-panels '()) (set! page-limits '()) (set! nodes '()) (set! actions '()) (set! counter 0) (set! scene-errors '())
+(define (reset-scene!) (set! order-bias 0) (set! zone-panels '()) (set! zone-inputs '()) (set! page-limits '()) (set! nodes '()) (set! actions '()) (set! counter 0) (set! scene-errors '())
   (set! image-tokens (filter (lambda (p) (member (car p) drawn-refs)) image-tokens)) (set! drawn-refs '())
   (set! graph-tokens (filter (lambda (p) (member (car p) drawn-graphs)) graph-tokens)) (set! drawn-graphs '())
   (set! scene-captures '()) (set! node-count 0) (set! path-commands 0)
@@ -578,10 +580,27 @@
 (define (header-rows w) (if (>= w 440) 1 2))
 (define (header-height rows) (+ 28 (* header-row (- rows 1))))
 
-;; A pointer drag previews locally and sends a single layout command on release:
-;; (ZONE MODE START-X START-Y DX DY), MODE being move or resize.
+;; Zone ids, bottom first: grid zones, then the layout's order, then zones pressed here.
+(define (zone-stack st)
+  (let* ((ids (map (lambda (z) (f z "id")) (arr (f (stage-snapshot st) "zones"))))
+         (known (lambda (names) (filter (lambda (id) (member id ids)) names)))
+         (without (lambda (names gone) (filter (lambda (id) (not (member id gone))) names)))
+         (raised (known (stage-ui-ref st 'raised '())))
+         (placed (known (map (lambda (e) (f e "zone"))
+                             (arr (or (stage-layout-optimistic st) (f (stage-snapshot st) "layout")))))))
+    (append (without ids (append placed raised)) (without placed raised) raised)))
+(define (raise-zone! st id)
+  (stage-ui-set! st (acons 'raised (append (delete id (stage-ui-ref st 'raised '())) (list id))
+                           (alist-delete 'raised (stage-ui st)))))
+
+;; A drag sends a single layout command on release: (ZONE MODE START-X START-Y DX DY), MODE
+;; being move, which the renderer draws through the header's carry, or resize, drawn here.
 (define (zone-drag st) (stage-ui-ref st 'zone-drag #f))
 (define (zone-drag-set! st drag) (stage-ui-set! st (acons 'zone-drag drag (alist-delete 'zone-drag (stage-ui st)))))
+(define (drop-serial st) (stage-ui-ref st 'drop-serial 0))
+(define (dropped! st)
+  (zone-drag-set! st #f)
+  (stage-ui-set! st (acons 'drop-serial (+ 1 (drop-serial st)) (alist-delete 'drop-serial (stage-ui st)))))
 (define (dragged-cell st id cell)
   (match (list (zone-drag st) cell)
     (((zone mode _ _ dx dy) (x y w h))
@@ -592,7 +611,7 @@
 (define (stage-zone-drag! st action message)
   (let ((event (f message "event")) (px (f message "x")) (py (f message "y")))
     (match (list action (zone-drag st))
-      ((_ _) (=> next) (if (equal? event "cancel") (zone-drag-set! st #f) (next)))
+      ((_ _) (=> next) (if (equal? event "cancel") (dropped! st) (next)))
       ((_ _) (=> next) (if (and (real? px) (real? py)) (next) #f))
       ((('zone-drag id mode) _) (=> next)
        (if (equal? event "press") (zone-drag-set! st (list id mode px py 0 0)) (next)))
@@ -601,13 +620,13 @@
          (let ((dx (inexact->exact (round (- px x0)))) (dy (inexact->exact (round (- py y0)))))
            (cond ((equal? event "drag") (zone-drag-set! st (list id mode x0 y0 dx dy)))
                  ((equal? event "release")
-                  (zone-drag-set! st #f)
+                  (dropped! st)
                   (when (>= (+ (abs dx) (abs dy)) 3)
                     (stage-input! st (if (eq? mode 'move) `(layout ,id ,dx ,dy 0 0) `(layout ,id 0 0 ,dx ,dy))
                                   message)))))))
       (_ #f))))
 
-(define (render-zone! st zone index area-x area-y area-w area-h owner?)
+(define (render-zone! st zone index rank area-x area-y area-w area-h owner?)
   (let* ((id (f zone "id"))
          (cell (dragged-cell st id (layout-of st zone index area-w area-h)))
          (arrange? (and owner? (stage-may-arrange? st)))
@@ -616,17 +635,18 @@
          (rows (header-rows w)) (head (header-height rows))
          (h (max (+ head 32) (min (cadddr cell) (- (+ area-y area-h) y))))
          (before zone-texts) (before-nodes nodes) (before-counter counter)
-         (bias (* zone-band (min index max-zone-bands)))
+         (bias (* zone-band (min rank max-zone-bands)))
          (rev (string-append "r" (show (f zone "revision")) " " (show (f zone "participant"))))
          (title (string-append (show (f zone "kind")) " · " id))
-         (row2-y (+ y 28 1)))
+         (row2-y (+ y 28 1))
+         (move-key (format #f "zone-move:~a" index)) (panel-key #f))
     (set! order-bias bias)
     (set! zone-texts '()) (set! zone-capture #f)
-    (rect! x y w h panel)
+    (set! panel-key (rect! x y w h panel))
     ;; Explicit keys keep the pointer capture alive while the drag re-renders the zone elsewhere;
     ;; the index, not the id, keeps them within the native key bound.
     (if arrange?
-        (rect! x y w head bark 0 `(zone-drag ,id move) #f (format #f "zone-move:~a" index))
+        (rect! x y w head bark 0 `(zone-drag ,id move) #f move-key)
         (rect! x y w head bark))
     (if (= rows 1)
         (begin
@@ -651,8 +671,27 @@
                       (if (eq? rest before-nodes) (reverse out)
                           (loop (cdr rest) (cons (car rest) out)))))
              (rect (node-rect `((bounds . #(,x ,y ,w ,h))))))
-        (set! zone-panels (cons (list id index rect (paint-token id (list (f zone "kind") (f zone "revision") rect (map (lambda (n) (paint-node n bias)) drawn))))
+        (set! zone-panels (cons (list id rank rect (paint-token id (list (f zone "kind") (f zone "revision") rect (map (lambda (n) (paint-node n bias)) drawn))))
                                 zone-panels))
+        (set! nodes
+          (append (map (lambda (n)
+                         (let ((key (f n "key")))
+                           (cond ((equal? key panel-key) (acons 'input "press" n))
+                                 ((equal? key move-key)
+                                  (acons 'carry
+                                         `((nodes . ,(list->vector (map (lambda (n) (f n "key")) drawn)))
+                                           (x . #(,(min 0 (- area-x x)) ,(max 0 (- (+ area-x area-w -60) x))))
+                                           (y . #(,(min 0 (- area-y y)) ,(max 0 (- (+ area-y area-h -90) y))))
+                                           (serial . ,(drop-serial st)))
+                                         n))
+                                 (else n))))
+                       drawn)
+                  before-nodes))
+        (set! zone-inputs
+          (append (filter-map (lambda (n) (let ((key (f n "key")))
+                                            (and (or (f n "input") (equal? key panel-key)) (cons key id))))
+                              drawn)
+                  zone-inputs))
         (unless zone-capture
           (let ((signature (list (f zone "kind") (f zone "revision") rect
                                  (map (lambda (n)
@@ -1519,7 +1558,7 @@
              (let* ((open (stage-ui-ref st 'open #f)) (d (and open (decision-of st open)))) (and d (equal? (f d "state") "pending"))))))))
 (define (decision-only? st)
   (and (stage-ui-ref st 'open #f) (not (stage-ui-ref st 'detail #f)) (not (stage-ui-ref st 'effect #f)) (not (stage-ui-ref st 'effect-history #f))))
-(define (strip-input n) (alist-delete 'autofocus (alist-delete 'states (alist-delete 'input n))))
+(define (strip-input n) (alist-delete 'carry (alist-delete 'autofocus (alist-delete 'states (alist-delete 'input n)))))
 (define (stage-scene st)
   (reset-scene!)
   (let* ((vp (stage-viewport st)) (w (car vp)) (h (cdr vp)) (owner? (equal? (stage-connection st) "owner"))
@@ -1534,10 +1573,11 @@
     (let ((ax 332) (ay 92) (aw (- w 348)) (ah (- h 92 16 270)))
       (when (console-open? st) (rect! ax ay aw ah #(0.065 0.090 0.070 1)))
       (if snap
-          (let loop ((zs (arr (f snap "zones"))) (i 0))
+          (let loop ((zs (arr (f snap "zones"))) (i 0) (stack (zone-stack st)))
             (when (pair? zs)
-              (set! summaries (cons (render-zone! st (car zs) i ax ay aw ah owner?) summaries))
-              (loop (cdr zs) (+ i 1))))
+              (let ((rank (list-index (lambda (id) (equal? id (f (car zs) "id"))) stack)))
+                (set! summaries (cons (render-zone! st (car zs) i rank ax ay aw ah owner?) summaries)))
+              (loop (cdr zs) (+ i 1) stack)))
           (text! (+ ax 20) (+ ay 20) (- aw 40) "No stage baseline yet" 18 muted)))
     (set! order-bias 0)
     (let* ((bay-before nodes)
@@ -1684,12 +1724,14 @@
             (else (loop (cdr fs) (cons (cons name text) out))))))))
 (define (stage-area-w st) (- (car (stage-viewport st)) 348))
 (define (stage-area-h st) (- (cdr (stage-viewport st)) 92 16 270))
+;; Bottom first, since the layout's order is the stacking order.
 (define (layout-list st)
-  (list->vector
-    (map (lambda (z i)
-           (let ((c (layout-of st z i (stage-area-w st) (stage-area-h st))))
-             `((zone . ,(f z "id")) (x . ,(car c)) (y . ,(cadr c)) (width . ,(caddr c)) (height . ,(cadddr c)))))
-         (arr (f (stage-snapshot st) "zones")) (iota (length (arr (f (stage-snapshot st) "zones")))))))
+  (let* ((zones (arr (f (stage-snapshot st) "zones")))
+         (cells (map (lambda (z i)
+                       (let ((c (layout-of st z i (stage-area-w st) (stage-area-h st))))
+                         `((zone . ,(f z "id")) (x . ,(car c)) (y . ,(cadr c)) (width . ,(caddr c)) (height . ,(cadddr c)))))
+                     zones (iota (length zones)))))
+    (list->vector (map (lambda (id) (find (lambda (c) (equal? id (f c "zone"))) cells)) (zone-stack st)))))
 
 (define (confirm-answer! st id answer free?)
   (guarded st (lambda ()
@@ -1929,6 +1971,7 @@
 ;; acked-refs entries: (REF AT RECT RECT-AT KEYS).
 (define (acked-entry ref) (assoc ref acked-refs))
 (define (stage-renderer-reset! st)
+  (zone-drag-set! st #f)
   (set! private-seq (and (conversation-open? (stage-conversation st)) 0))
   (set! seq-captures '()) (set! acked-refs '()) (set! acked-seq #f) (set! last-presented #f)
   (stage-capture-renderer-reset! st))
@@ -2312,6 +2355,8 @@
                 (or (not (equal? (f message "event") "activate"))
                     (equal? (f message "seq") (ui-seq client))))
        (let* ((event (f message "event")) (action (assoc-ref current-actions (f message "key"))))
+         (when (equal? event "press")
+           (let ((zone (assoc-ref zone-inputs (f message "key")))) (when zone (raise-zone! st zone))))
          (cond
            ;; The renderer forwards Escape only while the console is open; the first one closes it.
            ((and (equal? event "keypress") (equal? (f message "name") "Escape") (console-open? st)
@@ -2371,9 +2416,14 @@
 (define (conversation-poll-due? now stage-polled conversation-polled)
   (and (<= conversation-polled stage-polled) (>= (- now conversation-polled) 0.2)))
 
+;; Each poll makes the workspace host build a whole snapshot, so a quiet stage asks less often.
+(define (snapshot-interval idle) (cond ((< idle 3) 0.1) (visible? 0.5) (else 1)))
+(define resize-frame 1/60)
+
 (define* (run-stage-ui path argv #:key inspect text-layout)
   (let* ((st (make-stage)) (client (make-ui-client path stage-channel (car (stage-scene st)) (stage-data st)))
-         (bridge #f) (reader #f) (next-spawn 0) (dirty #t) (last-poll 0) (last-conversation-poll 0))
+         (bridge #f) (reader #f) (next-spawn 0) (dirty #t) (last-poll 0) (last-conversation-poll 0)
+         (last-active 0) (last-render 0))
     (stage-layout-async-set! #t)
     (stage-inspection-async-set! #t)
     (when inspect (set! inspect-bin inspect))
@@ -2399,15 +2449,18 @@
           (lambda (key . args)
             (set! bridge #f) (set! next-spawn (+ (monotonic) 2)) (stage-disconnected! st "cannot start bridge"))))
       (let ((ports (append (if (ui-port client) (list (ui-port client)) '()) (if bridge (list (cdr bridge)) '())))
-            (fast? (and bridge (eq? 'ready (stage-bridge-state st)))))
+            (fast? (and bridge (eq? 'ready (stage-bridge-state st))))
+            (wait (if (and dirty (zone-drag st)) 5000 100000)))
         (if (null? ports) (select '() '() '() 1)
-            (select ports '() '() (if fast? 0 1) (if fast? 100000 0))))
+            (select ports '() '() (if fast? 0 1) (if fast? wait 0))))
       (when (ui-port client)
         (catch #t
           (lambda ()
             (let drain ()
               (let ((m (ui-receive client #:timeout 0)))
-                (when m (stage-handle-renderer! st client m send!) (set! dirty #t) (drain)))))
+                (when m
+                  (when (member (f m "type") '("input" "viewport")) (set! last-active (monotonic)))
+                  (stage-handle-renderer! st client m send!) (set! dirty #t) (drain)))))
           (lambda (key . args)
             (unless (memq key '(quit interrupt)) (ui-close! client) (set! dirty #t)))))
       (when bridge
@@ -2416,7 +2469,7 @@
             (let drain ()
               (let ((m (ui-read-json reader 0)))
                 (when m
-                  (catch #t (lambda () (stage-handle-bridge! st m))
+                  (catch #t (lambda () (when (eq? 'snapshot (stage-handle-bridge! st m)) (set! last-active (monotonic))))
                     (lambda (key . args) (stage-notice-set! st (format #f "Rejected bridge message (~a)" key))))
                   (set! dirty #t) (drain)))))
           (lambda (key . args) (lose-bridge! (format #f "bridge ended (~a)" key)))))
@@ -2424,7 +2477,9 @@
       (when (conversation-window-launches! st) (set! dirty #t))
       ;; Every sent seq needs its capture map, so the loop keeps one patch in flight; the
       ;; acknowledgement that frees the slot marks it dirty again.
-      (when (and dirty (not (and (ui-port client) (ui-in-flight? client))))
+      (when (and dirty (not (and (ui-port client) (ui-in-flight? client)))
+                 (or (not (zone-drag st)) (>= (- (monotonic) last-render) resize-frame)))
+        (set! last-render (monotonic))
         (catch #t
           (lambda () (stage-render! st client) (set! dirty #f))
           (lambda (key . args)
@@ -2436,15 +2491,15 @@
         (let ((now (monotonic)))
           (cond
             ;; Poll between inspections even when rendering exceeds the report interval.
-            ((and (eq? 'ready (stage-bridge-state st)) report-due (public-frame? st)
+            ((and (eq? 'ready (stage-bridge-state st)) report-due (public-frame? st) (not (zone-drag st))
                   (>= last-poll last-report) (>= (- now last-report) 0.5) (ui-port client))
              (set! last-report now) (set! report-due #f)
              (catch #t (lambda () (ui-inspect! client "report")) (lambda _ #f)))
             ((and (eq? 'ready (stage-bridge-state st)) (conversation-poll-due? now last-poll last-conversation-poll)
                   (let ((chosen (conversations-poll (stage-conversations st))))
                     (and chosen (begin (stage-conversation-command! st (cdr chosen) (car chosen)) #t))))
-             (set! last-conversation-poll now))
-            ((>= (- now last-poll) 0.1)
+             (set! last-conversation-poll now) (set! last-active now))
+            ((>= (- now last-poll) (snapshot-interval (- now last-active)))
              (set! last-poll now)
              (stage-request! st "snapshot" `((generation . ,(stage-generation st)) (revision . ,(stage-revision st))))))))
       (when bridge
