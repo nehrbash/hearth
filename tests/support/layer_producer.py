@@ -1,8 +1,8 @@
 """Minimal channel producer for a --layer renderer.
 
 Usage: layer_producer.py SOCKET EVENTS_LOG
-Baseline: two buttons on a strip. Keeps the channel live with pings and appends
-the key of every activate event to EVENTS_LOG.
+Baseline: two buttons on a strip and a third that slides in from outside it. Keeps the
+channel live with pings and appends the key of every activate event to EVENTS_LOG.
 """
 
 import json
@@ -37,7 +37,13 @@ nodes = [
     {"key": "a", "kind": "rect", "bounds": [20, 5, 80, 30], "input": True, "color": [0.2, 0.6, 0.3, 1]},
     {"key": "b", "kind": "rect", "bounds": [120, 5, 80, 30], "input": True, "color": [0.6, 0.3, 0.2, 1]},
 ]
-send({"type": "baseline", "channel": "widget", "epoch": 1, "seq": 1, "nodes": nodes})
+slider = {"key": "c", "kind": "rect", "bounds": [220, 5, 80, 30], "input": True,
+          "color": [0.2, 0.3, 0.6, 1], "transitions": {"offset": 200}}
+send({"type": "baseline", "channel": "widget", "epoch": 1, "seq": 1,
+      "nodes": nodes + [slider | {"offset": [0, -60]}]})
+time.sleep(0.3)
+send({"type": "patch", "channel": "widget", "epoch": 1, "seq": 2, "remove": [],
+      "upsert": [slider | {"offset": [0, 0]}]})
 
 
 def ping():

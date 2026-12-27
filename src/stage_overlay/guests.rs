@@ -394,19 +394,16 @@ impl Stage {
         self.draw();
     }
 
-    /// True when a guest left the surface.
-    pub(super) fn drop_finished_guests(&mut self) -> bool {
+    pub(super) fn drop_finished_guests(&mut self) {
         let count = self.views.len();
         self.views.retain(|view| {
             view.guest.as_ref().is_none_or(|guest| {
                 !(guest.motion.finished() || guest.motion.closing() && guest.reveal.is_none())
             })
         });
-        if self.views.len() == count {
-            return false;
+        if self.views.len() != count {
+            self.at = 0;
         }
-        self.at = 0;
-        true
     }
 
     /// Makes the view that owns the keyboard current.

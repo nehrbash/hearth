@@ -1861,9 +1861,9 @@ impl Stage {
     }
 
     fn draw_frame(&mut self) -> Result<()> {
-        if self.drop_finished_guests() {
-            self.apply_input_region();
-        }
+        self.drop_finished_guests();
+        // Nodes that take input may have moved since the scene was applied.
+        self.apply_input_region();
         if !self.is_visible() {
             return Ok(());
         }

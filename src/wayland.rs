@@ -327,6 +327,9 @@ pub fn region_rect([x, y, width, height]: [f32; 4]) -> Option<(i32, i32, i32, i3
     Some((left, top, right - left, bottom - top))
 }
 
+/// The rectangles that take input; `None` is the whole surface.
+type InputRegion = Option<Vec<(i32, i32, i32, i32)>>;
+
 #[derive(Clone)]
 enum BarPress {
     Workspace(WorkspaceAction),
@@ -692,6 +695,7 @@ pub fn run(options: SurfaceOptions) -> Result<()> {
         frame_pending: false,
         redraw_wanted: false,
         motion: None,
+        input_region: None,
         renderer,
         panel_renderer,
         panel: None,
@@ -926,6 +930,8 @@ struct App {
     redraw_wanted: bool,
     /// The newest pointer position, held until the frame in flight is shown.
     motion: Option<(f64, f64)>,
+    /// The region last given to the compositor.
+    input_region: Option<InputRegion>,
     registry: RegistryState,
     outputs: OutputState,
     frames: u32,
@@ -1124,24 +1130,39 @@ impl App {
     }
 
     /// Stale and baseline-less surfaces take no input; a live one takes its input nodes.
-    fn update_layer_input_region(&self) -> Result<()> {
+    fn update_layer_input_region(&mut self) -> Result<()> {
+        self.set_layer_input_region()?;
+        if self.liveness.is_some() {
+            self.layer.wl_surface().commit();
+        }
+        Ok(())
+    }
+
+    /// Takes effect with the surface's next commit.
+    fn set_layer_input_region(&mut self) -> Result<()> {
         if self.liveness.is_none() {
             return Ok(());
         }
+        let wanted = match (self.appearance.takes_input(), self.layer_input_rects()) {
+            (true, None) => None,
+            (true, Some(rects)) => Some(rects.into_iter().filter_map(region_rect).collect()),
+            (false, _) => Some(Vec::new()),
+        };
+        if self.input_region.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
         let wl_surface = self.layer.wl_surface();
-        match (self.appearance.takes_input(), self.layer_input_rects()) {
-            (true, None) => wl_surface.set_input_region(None),
-            (live, rects) => {
+        match &wanted {
+            None => wl_surface.set_input_region(None),
+            Some(rects) => {
                 let region = Region::new(&self.compositor)?;
-                for rect in rects.iter().flatten().filter(|_| live) {
-                    if let Some((x, y, width, height)) = region_rect(*rect) {
-                        region.add(x, y, width, height);
-                    }
+                for &(x, y, width, height) in rects {
+                    region.add(x, y, width, height);
                 }
                 wl_surface.set_input_region(Some(region.wl_region()));
             }
         }
-        wl_surface.commit();
+        self.input_region = Some(wanted);
         Ok(())
     }
 
@@ -1663,6 +1684,8 @@ impl App {
             interactive.advance(Seconds::new(delta)?);
             self.scene = Some(interactive.scene()?);
         }
+        // Nodes that take input may have moved since the scene was applied.
+        self.set_layer_input_region()?;
         if let Some(animation) = &mut self.animation
             && animation.advance(Seconds::new(delta)?)
         {

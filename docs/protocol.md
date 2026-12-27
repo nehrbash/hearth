@@ -162,8 +162,8 @@ absolute child of the scrolling group scrolls with its content. The container is
 
 A `--layer` surface takes pointer input only inside the union of the resolved bounds of nodes
 with `input: true` or `"block"` and of scrolling groups, each cut to its scroll clips; the
-region is replaced in the commit that applies the layout. A stale or baseline-less surface
-takes none. Advertised by `input_region`.
+region is replaced in the commit that applies the layout and follows nodes while they move. A
+stale or baseline-less surface takes none. Advertised by `input_region`.
 
 A `--layer` surface sends `viewport` when its producer connects and when its size or scale
 changes, and draws at the output's integer scale. One without `--exclusive` floats over other
