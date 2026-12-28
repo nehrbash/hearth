@@ -5,6 +5,7 @@ pub mod animation_demo;
 pub mod bar_runtime;
 pub mod bar_status;
 pub mod config;
+pub mod document;
 pub mod gpu;
 pub mod outputs;
 pub mod owner;

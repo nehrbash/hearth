@@ -63,7 +63,7 @@
                                          (let ((value (ui-field node name)))
                                            (and value (cons (ui-field node "key") value))))
                                        family)))
-                  (words (parts "text")))
+                  (words (append (parts "text") (parts "markup"))))
              (if (null? words) (cons 'image (parts "image")) words))))))
 
 ;; Whether KEY still means what it did in the scene the renderer last applied, so that a

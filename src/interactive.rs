@@ -1,5 +1,6 @@
 use crate::{
     animation::{Easing, FrameChange, Prop, Rgba, Seconds, Transition},
+    document::{self, Document, Format, Page, Palette},
     graph::{self, Graph, GraphEvent},
     image_data, layout,
     path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
@@ -38,6 +39,7 @@ enum Kind {
     Curves,
     Shader,
     Blob,
+    Document,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -76,6 +78,48 @@ impl PartialEq for ModelRef {
     }
 }
 
+#[derive(Deserialize)]
+struct DocumentWire {
+    markup: String,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    palette: Palette,
+}
+
+#[derive(Clone, Debug)]
+struct DocumentSpec {
+    document: Arc<Document>,
+    palette: Palette,
+}
+impl PartialEq for DocumentSpec {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.document, &other.document) && self.palette == other.palette
+    }
+}
+
+/// Separates a document's key, a link's index and its target in the key that hover, press
+/// and focus use for the link.
+const LINK_MARK: char = '\u{1f}';
+
+fn link_key(key: &str, index: usize, target: &str) -> String {
+    format!("{key}{LINK_MARK}{index}{LINK_MARK}{target}")
+}
+
+/// The node an input key names, and the index and target of the link when it names one.
+pub(crate) fn split_link(key: &str) -> (&str, Option<(usize, &str)>) {
+    let mut parts = key.splitn(3, LINK_MARK);
+    let node = parts.next().unwrap_or_default();
+    let link = parts
+        .next()
+        .and_then(|index| index.parse().ok())
+        .zip(parts.next());
+    match link {
+        Some(link) => (node, Some(link)),
+        None => (key, None),
+    }
+}
+
 /// The kind-specific payload of a node, parsed once per patch.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Extra {
@@ -88,6 +132,7 @@ enum Extra {
     Curves(Arc<[CurveWire]>),
     Shader(Box<ShaderSpec>),
     Blob(Box<BlobSpec>),
+    Document(Box<DocumentSpec>),
 }
 
 fn parse_extra(kind: &Kind, value: &Value) -> Result<Extra> {
@@ -123,6 +168,22 @@ fn parse_extra(kind: &Kind, value: &Value) -> Result<Extra> {
             let spec = BlobSpec::deserialize(value)?;
             spec.validate()?;
             Extra::Blob(Box::new(spec))
+        }
+        Kind::Document => {
+            let wire = DocumentWire::deserialize(value)?;
+            ensure!(
+                wire.markup.len() <= document::MAX_MARKUP,
+                "markup exceeds {} bytes",
+                document::MAX_MARKUP
+            );
+            ensure!(
+                wire.palette.colors().all(valid_color),
+                "invalid palette color"
+            );
+            Extra::Document(Box::new(DocumentSpec {
+                document: document::parsed(wire.format, &wire.markup),
+                palette: wire.palette,
+            }))
         }
         Kind::Group => match value.get("anchor_to").filter(|v| !v.is_null()) {
             Some(anchor) => Extra::Anchor(Box::new(AnchorTo::deserialize(anchor)?)),
@@ -163,7 +224,7 @@ fn check_extra(
                 graph(key)?;
             }
         }
-        Extra::None | Extra::Model(_) | Extra::Curves(_) | Extra::Blob(_) => {}
+        Extra::None | Extra::Model(_) | Extra::Curves(_) | Extra::Blob(_) | Extra::Document(_) => {}
     }
     Ok(())
 }
@@ -369,6 +430,8 @@ const MAX_PATH_COORDINATE: f64 = 1_000_000.0;
 const SCALES: [f32; 12] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 /// Scene nodes one path expands to: Group, Clip and Path.
 const PATH_SCENE_NODES: usize = 3;
+/// Shapes beneath the text, the text, and shapes over it.
+const DOCUMENT_SCENE_NODES: usize = 3;
 const STATS_CACHE_ENTRIES: usize = 2048;
 
 #[derive(Deserialize)]
@@ -948,6 +1011,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
         rendered += match node.kind {
             Kind::Group | Kind::GraphModel => 0,
             Kind::Path => PATH_SCENE_NODES,
+            Kind::Document => DOCUMENT_SCENE_NODES,
             _ => 1,
         };
         if rendered > MAX_SCENE_NODES {
@@ -1092,6 +1156,10 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
         ensure!(
             !node.key.is_empty() && node.key.len() <= 128,
             "Invalid node key"
+        );
+        ensure!(
+            node.kind != Kind::Document || !node.key.contains(LINK_MARK),
+            "Document keys cannot contain U+001F"
         );
         ensure!(
             node.parent
@@ -1402,6 +1470,8 @@ struct Retained {
     border: Option<graph::Line>,
     /// Rects Rust adds to a blob's declared ones; they survive patches.
     blob_rects: Vec<BlobRect>,
+    /// A document node's text, laid out for the width it got.
+    page: Option<Arc<Page>>,
 }
 impl Borrow<Definition> for Retained {
     fn borrow(&self) -> &Definition {
@@ -1416,6 +1486,7 @@ impl Retained {
             definition,
             border,
             blob_rects: Vec::new(),
+            page: None,
             image,
             extra: Extra::None,
             textures: Vec::new(),
@@ -1574,6 +1645,16 @@ fn text_overflow(overflow: TextOverflow) -> Overflow {
         TextOverflow::Ellipsis => Overflow::Ellipsis,
     }
 }
+/// Whether a node still has the link an input key names; every node has no link.
+fn has_link(extra: &Extra, link: Option<(usize, &str)>) -> bool {
+    match (extra, link) {
+        (Extra::Document(spec), Some((index, target))) => {
+            spec.document.links.get(index).is_some_and(|t| t == target)
+        }
+        (Extra::Document(_), None) => false,
+        (_, link) => link.is_none(),
+    }
+}
 /// The styles in effect, later ones overriding earlier ones.
 fn active_styles(
     node: &Definition,
@@ -1724,9 +1805,10 @@ impl InteractiveScene {
             assets,
         } = parse(nodes, self.assets.as_deref())?;
         let interactive = |key: &String| {
-            definitions
-                .iter()
-                .any(|n| n.key == *key && n.input.activates())
+            let (name, link) = split_link(key);
+            definitions.iter().zip(&extras).any(|(node, extra)| {
+                node.key == name && node.input.activates() && has_link(extra, link)
+            })
         };
         let hover = self.hover.as_ref().filter(|key| interactive(key)).cloned();
         let pressed = self
@@ -1875,6 +1957,14 @@ impl InteractiveScene {
                                 });
                             d.source.map_or(natural, |source| [source[2], source[3]])
                         }),
+                        document: match &retained[*index].extra {
+                            Extra::Document(spec) => Some(layout::Prose {
+                                document: &spec.document,
+                                font_size: d.font_size,
+                                family: d.font().family,
+                            }),
+                            _ => None,
+                        },
                     }
                 })
                 .collect();
@@ -1884,6 +1974,18 @@ impl InteractiveScene {
             (resolved, extent)
         };
         changed |= resolved != self.resolved;
+        for (node, bounds) in retained.iter_mut().zip(&resolved) {
+            let definition = &node.definition;
+            node.page = match &node.extra {
+                Extra::Document(spec) => Some(document::page(
+                    &spec.document,
+                    definition.font_size,
+                    definition.font().family,
+                    bounds.unwrap_or(definition.bounds)[2],
+                )),
+                _ => None,
+            };
+        }
         let kept: HashSet<&str> = retained
             .iter()
             .map(|node| node.definition.key.as_str())
@@ -1968,9 +2070,12 @@ impl InteractiveScene {
             }
         }
         self.focus = self.focus.take().filter(|key| {
-            self.nodes
-                .iter()
-                .any(|node| node.definition.key == *key && node.definition.input.activates())
+            let (name, link) = split_link(key);
+            self.nodes.iter().any(|node| {
+                node.definition.key == name
+                    && node.definition.input.activates()
+                    && has_link(&node.extra, link)
+            })
         });
         if self.focus_enabled && self.focus.is_none() {
             self.focus = autofocus;
@@ -2229,6 +2334,7 @@ impl InteractiveScene {
     /// Where a node is painted now, in logical surface pixels and not cut to scroll clips.
     /// `None` when `key` is absent or its group is hidden with the graph node it is pinned to.
     pub fn node_rect(&self, key: &str) -> Option<[f32; 4]> {
+        let (key, link) = split_link(key);
         let find = |key: &str| self.nodes.iter().position(|n| n.definition.key == key);
         let target = find(key)?;
         let mut chain = vec![target];
@@ -2246,7 +2352,14 @@ impl InteractiveScene {
             let moved = self.placed(index, moved)?;
             if index == target {
                 let [x, y, width, height] = self.geometry(index);
-                return Some([moved[0] + x, moved[1] + y, width, height]);
+                let [x, y] = [moved[0] + x, moved[1] + y];
+                return Some(match link {
+                    Some((link, _)) => {
+                        let [left, top, width, height] = self.link_bounds(index, link)?;
+                        [x + left, y + top, width, height]
+                    }
+                    None => [x, y, width, height],
+                });
             }
             let [x, y] = self.origin(index);
             offset = [moved[0] + x, moved[1] + y];
@@ -2373,6 +2486,12 @@ impl InteractiveScene {
         self.focus.as_deref()
     }
     pub fn focused_role(&self) -> InputRole {
+        if self
+            .focused()
+            .is_some_and(|key| split_link(key).1.is_some())
+        {
+            return InputRole::Button;
+        }
         self.nodes
             .iter()
             .find(|node| Some(node.definition.key.as_str()) == self.focused())
@@ -2394,7 +2513,13 @@ impl InteractiveScene {
         fn visit(scene: &InteractiveScene, parent: Option<&str>, keys: &mut Vec<String>) {
             for &index in scene.children(parent) {
                 let definition = &scene.nodes[index].definition;
-                if definition.input.activates() && definition.kind != Kind::Graph {
+                if let Extra::Document(spec) = &scene.nodes[index].extra {
+                    if definition.input.activates() {
+                        keys.extend(scene.drawn_links(index).map(|(link, _)| {
+                            link_key(&definition.key, link, &spec.document.links[link])
+                        }));
+                    }
+                } else if definition.input.activates() && definition.kind != Kind::Graph {
                     keys.push(definition.key.clone());
                 }
                 if definition.kind == Kind::Group {
@@ -2453,6 +2578,7 @@ impl InteractiveScene {
     /// Scrolls every scrolling ancestor of `key` by the least distance that brings the node
     /// fully inside its viewport; a node taller than the viewport aligns its top.
     fn reveal(&mut self, key: &str) {
+        let (key, link) = split_link(key);
         let Some(node) = self.nodes.iter().position(|n| n.definition.key == key) else {
             return;
         };
@@ -2479,11 +2605,15 @@ impl InteractiveScene {
             // The node's top edge in the container's content space, which the container's
             // own offset does not move.
             let mut top = self.nodes[target].shift()[1] + self.geometry(target)[1];
+            let mut height = self.geometry(target)[3];
+            if let Some(bounds) = link.and_then(|(link, _)| self.link_bounds(target, link)) {
+                top += bounds[1];
+                height = bounds[3];
+            }
             for &between in &ancestors[depth + 1..] {
                 top += self.nodes[between].shift()[1] + self.origin(between)[1]
                     - self.scroll_offset(between);
             }
-            let height = self.geometry(target)[3];
             let viewport = self.geometry(container)[3];
             let current = self.scroll_offset(container);
             let wanted = if top < current || height >= viewport {
@@ -2543,6 +2673,24 @@ impl InteractiveScene {
         self.tree
             .get(parent.unwrap_or_default())
             .map_or(&[], Vec::as_slice)
+    }
+    /// The links of a document node that have a place on its page.
+    fn drawn_links(&self, index: usize) -> impl Iterator<Item = (usize, &Vec<[f32; 4]>)> {
+        self.nodes[index]
+            .page
+            .iter()
+            .flat_map(|page| page.links.iter().enumerate())
+            .filter(|(_, rects)| !rects.is_empty())
+    }
+    /// The box around a link, from its document's corner.
+    fn link_bounds(&self, index: usize, link: usize) -> Option<[f32; 4]> {
+        let page = self.nodes[index].page.as_ref()?;
+        page.links.get(link)?.iter().copied().reduce(|a, b| {
+            let [x, y] = [a[0].min(b[0]), a[1].min(b[1])];
+            let right = (a[0] + a[2]).max(b[0] + b[2]);
+            let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+            [x, y, right - x, bottom - y]
+        })
     }
     /// Bounds a node is drawn and hit-tested at, before its ancestors' offsets.
     fn geometry(&self, index: usize) -> [f32; 4] {
@@ -2664,6 +2812,19 @@ impl InteractiveScene {
                 let [x, y, w, h] = scene.geometry(index);
                 let bounds = [offset[0] + x, offset[1] + y, w, h];
                 let takes = match d.input {
+                    InputMode::Activate if d.kind == Kind::Document => {
+                        for (_, places) in scene.drawn_links(index) {
+                            rects.extend(
+                                places
+                                    .iter()
+                                    .map(|[x, y, w, h]| {
+                                        intersect(clip, [bounds[0] + x, bounds[1] + y, *w, *h])
+                                    })
+                                    .filter(|rect| rect[2] > 0.0 && rect[3] > 0.0),
+                            );
+                        }
+                        false
+                    }
                     InputMode::Activate
                     | InputMode::Press
                     | InputMode::Block
@@ -2738,13 +2899,16 @@ impl InteractiveScene {
 
     fn painted(&self, keepsakes: &mut Keepsakes) -> Result<Vec<Node>> {
         // `s` is physical pixels per logical one. `moving` marks nodes whose position
-        // changes from frame to frame.
+        // changes from frame to frame. `clip` is what the scrolling ancestors leave
+        // visible, in physical pixels.
+        #[allow(clippy::too_many_arguments)]
         fn collect(
             scene: &InteractiveScene,
             parent: Option<&str>,
             offset: [f32; 2],
             s: f32,
             moving: bool,
+            clip: [f32; 4],
             output: &mut Vec<Node>,
             keepsakes: &mut Keepsakes,
         ) -> Result<()> {
@@ -2890,6 +3054,35 @@ impl InteractiveScene {
                             })));
                         }
                     }
+                    Kind::Document => {
+                        if let (Extra::Document(spec), Some(page)) = (&node.extra, &node.page) {
+                            let lit = |key: &Option<String>| {
+                                let (name, link) = split_link(key.as_deref()?);
+                                (name == definition.key).then_some(link?.0)
+                            };
+                            let painted = page.paint(
+                                scene.definition_origin(index, offset),
+                                s,
+                                clip,
+                                &document::Paint {
+                                    color,
+                                    palette: &spec.palette,
+                                    family: definition.font().family,
+                                    hovered: lit(&scene.hover),
+                                    focused: lit(&scene.focus),
+                                },
+                            );
+                            if !painted.under.is_empty() {
+                                output.push(Node::Shapes(painted.under.into()));
+                            }
+                            if !painted.lines.is_empty() {
+                                output.push(Node::Lines(painted.lines.into()));
+                            }
+                            if !painted.over.is_empty() {
+                                output.push(Node::Shapes(painted.over.into()));
+                            }
+                        }
+                    }
                     Kind::Text => {
                         let mut label = Label::new(
                             &definition.text,
@@ -2913,6 +3106,7 @@ impl InteractiveScene {
                                 [offset[0] + ox, offset[1] + oy - scene.scroll_offset(index)],
                                 s,
                                 moving,
+                                intersect(clip, [x, y, width, height]),
                                 &mut children,
                                 keepsakes,
                             )?;
@@ -2927,6 +3121,7 @@ impl InteractiveScene {
                                 [offset[0] + ox, offset[1] + oy],
                                 s,
                                 moving,
+                                clip,
                                 output,
                                 keepsakes,
                             )?
@@ -2996,6 +3191,7 @@ impl InteractiveScene {
             self.shift,
             self.scale(),
             false,
+            UNCLIPPED,
             &mut output,
             keepsakes,
         )?;
@@ -3037,7 +3233,21 @@ impl InteractiveScene {
                     continue;
                 };
                 let [x, y, w, h] = scene.geometry(index);
-                if accepts(d.input)
+                if d.kind == Kind::Document && d.input.activates() {
+                    // Only its links take the pointer, and none of them the wheel.
+                    if accepts(InputMode::Press)
+                        && contains(clip, point)
+                        && let Extra::Document(spec) = &node.extra
+                    {
+                        let at = [point[0] - offset[0] - x, point[1] - offset[1] - y];
+                        let over = scene
+                            .drawn_links(index)
+                            .find(|(_, places)| places.iter().any(|rect| contains(*rect, at)));
+                        if let Some((link, _)) = over {
+                            *hit = Some(link_key(&d.key, link, &spec.document.links[link]));
+                        }
+                    }
+                } else if accepts(d.input)
                     && contains(clip, point)
                     && contains([offset[0] + x, offset[1] + y, w, h], point)
                 {
@@ -3192,6 +3402,11 @@ impl InteractiveScene {
             events.extend(self.move_focus(target));
         }
         if swept || self.hover != over || self.pressed != held {
+            // A link has no node whose state could mark the change.
+            self.dirty |= [&self.hover, &over]
+                .into_iter()
+                .flatten()
+                .any(|key| split_link(key).1.is_some());
             let result = self.retarget_states();
             debug_assert!(result.is_ok());
         }
@@ -3864,6 +4079,51 @@ mod tests {
                 .is_err(),
             "an image outside layout still needs bounds"
         );
+        Ok(())
+    }
+    #[test]
+    fn only_a_documents_links_take_input() -> Result<()> {
+        let nodes = |markup: &str| {
+            vec![
+                json!({"key":"under","kind":"rect","input":true,"bounds":[0,0,200,100]}),
+                json!({"key":"list","kind":"group","order":1,"bounds":[0,0,200,100],
+                       "layout":{"overflow":"scroll"}}),
+                json!({"key":"doc","kind":"document","parent":"list","input":true,
+                       "markup":markup,"layout":{}}),
+            ]
+        };
+        let markup = format!(
+            "plain [one](https://one)\n\n{}[two](id:2)",
+            "x\n\n".repeat(20)
+        );
+        let mut scene = InteractiveScene::new();
+        scene.enable_focus();
+        scene.apply(&nodes(&markup))?;
+        assert_eq!(scene.input_at(5.0, 10.0).as_deref(), Some("under"));
+        let one = link_key("doc", 0, "https://one");
+        let [x, y, w, h] = scene.node_rect(&one).expect("the link has a place");
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        assert_eq!(scene.wheel_at(x, y).as_deref(), Some("under"));
+        scene.pointer(PointerKind::Move, x, y);
+        assert!(scene.take_damage(), "hover underlines the link");
+        scene.pointer(PointerKind::Press, x, y);
+        let events = scene.pointer(PointerKind::Release, x, y);
+        assert_eq!(events[1].event, "activate");
+        assert_eq!(
+            split_link(&events[1].key),
+            ("doc", Some((0, "https://one")))
+        );
+        // Tab reaches the second link and scrolls it into view.
+        assert_eq!(scene.focused(), Some(one.as_str()));
+        scene.focus_cycle(false);
+        assert_eq!(
+            split_link(scene.focused().unwrap_or("")).1,
+            Some((1, "id:2"))
+        );
+        assert!(scene.scroll_offset(1) > 0.0);
+        // A link that is gone loses the focus.
+        scene.apply(&nodes("plain"))?;
+        assert_eq!(scene.focused(), None);
         Ok(())
     }
     #[test]

@@ -21,7 +21,7 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `layout`, `flow_order`, `image_source`, `input_region`, `font`, `letter_spacing`, `context`,
+`path`, `document`, `layout`, `flow_order`, `image_source`, `input_region`, `font`, `letter_spacing`, `context`,
 and `asset` when the renderer has an asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
@@ -84,6 +84,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `leave` | Milliseconds the node takes to fade where it was once a scene drops it but keeps its parent; default none. It takes no input meanwhile, and a node that returns under its key replaces it (capability `motion`) |
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
+| `markup`, `format`, `palette` | Source, syntax and colours of a `document` node; see Documents |
 | `font_family`, `font_weight` | Text font, defaults `DejaVu Sans` and 400. A family is a bundled one or one in the config root's `fonts/` directory; an unknown family falls back to a bundled one. Producers using either list `font` in `required_capabilities` |
 | `letter_spacing` | Extra logical pixels after each glyph, -100 to 100, default 0; counted when measuring. Producers using it list `letter_spacing` in `required_capabilities` |
 | `overflow` | Text past `bounds`: `clip` (default), `wrap` at word or glyph boundaries, or `ellipsis` on one line at the shaped pixel width |
@@ -100,6 +101,26 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
 | `source` | Optional `[x,y,w,h]` image-pixel crop of an image node; see Source rectangle. Requires the `image_source` capability |
 | `children` | Optional flow order of a laid-out group's children; see Flow order. Requires the `flow_order` capability |
+
+### Documents
+
+A `document` node typesets `markup`, at most 64 KiB, and wraps it to the width it gets
+(capability `document`). Under Layout it measures itself; otherwise `bounds` gives the
+width. `font_size`, `font_family` and `color` set the body text.
+
+| Field | Meaning and default |
+| --- | --- |
+| `format` | `markdown` (default), `org`, or `notification`: Markdown whose line breaks count, whose indentation makes no code, and whose block tags (`br`, `p`, `div`, `li`, `pre`) are honoured |
+| `palette` | Optional linear RGBA for `muted`, `link`, `accent`, `code`, `rule` and `surface`; each defaults to a shade of `color` |
+
+Headings, nested lists, checkboxes, quotes, code, tables, rules and inline styles are drawn;
+Org also shows TODO states, tags and planning lines, and hides drawers and keywords.
+Unknown syntax stays as written. An image shows its alt text; nothing is fetched. Past 2048
+blocks the text ends in "…". Links past 512, and table columns past 32, are plain or left out.
+
+With `input: true` only the links take the pointer, and Tab stops at each. Their events carry
+the document's `key` and the target as `link`. The renderer never opens a target; the
+producer decides which to open.
 
 ### Layout
 

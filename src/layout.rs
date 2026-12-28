@@ -10,6 +10,7 @@ use taffy::{
     LengthPercentage, LengthPercentageAuto, NodeId, Point, Position, Rect, Size, TaffyTree,
 };
 
+use crate::document::{Document, Room};
 use crate::text::{Font, Overflow, measure};
 
 const LIMIT: f32 = 1_000_000.0;
@@ -261,6 +262,14 @@ pub struct Text<'a> {
     pub overflow: Overflow,
 }
 
+/// A document leaf: its text wraps to the width it is given.
+#[derive(Clone, Copy, Debug)]
+pub struct Prose<'a> {
+    pub document: &'a std::sync::Arc<Document>,
+    pub font_size: f32,
+    pub family: &'a str,
+}
+
 /// One retained node as layout sees it. Siblings flow in slice order; `order` stays a
 /// paint concern, so a label painted above its background still follows it in flow.
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +281,7 @@ pub struct Item<'a> {
     pub text: Option<Text<'a>>,
     /// Pixel size of an image leaf; a laid-out image takes its size from this and `style`.
     pub image: Option<[f32; 2]>,
+    pub document: Option<Prose<'a>>,
 }
 
 /// What a leaf measures itself from.
@@ -279,6 +289,7 @@ pub struct Item<'a> {
 enum Content<'a> {
     Text(Text<'a>),
     Image([f32; 2]),
+    Document(Prose<'a>),
 }
 
 /// Size of an image whose axes may be fixed: one fixed axis scales the other by the aspect
@@ -298,6 +309,21 @@ fn image_size([w, h]: [f32; 2], known: Size<Option<f32>>) -> Size<f32> {
             width: w,
             height: h,
         },
+    }
+}
+
+fn prose_size(prose: Prose, known: Size<Option<f32>>, available: AvailableSpace) -> Size<f32> {
+    let room = match (known.width, available) {
+        (Some(width), _) => Room::Exactly(width),
+        (None, AvailableSpace::Definite(width)) => Room::UpTo(width),
+        (None, AvailableSpace::MinContent) => Room::Least,
+        (None, AvailableSpace::MaxContent) => Room::Unlimited,
+    };
+    let [width, height] =
+        crate::document::measure(prose.document, prose.font_size, prose.family, room);
+    Size {
+        width,
+        height: known.height.unwrap_or(height),
     }
 }
 
@@ -370,6 +396,9 @@ pub fn resolve_scrolling(items: &[Item]) -> Result<(Resolved, Vec<f32>)> {
                         let text = match context {
                             Some(Content::Text(text)) => text,
                             Some(Content::Image(size)) => return image_size(*size, known),
+                            Some(Content::Document(prose)) => {
+                                return prose_size(*prose, known, available.width);
+                            }
                             None => return Size::ZERO,
                         };
                         let room = match available.width {
@@ -470,6 +499,8 @@ fn build<'a>(
         tree.new_leaf_with_context(style, Content::Text(text))?
     } else if let Some(size) = item.image.filter(|_| item.style.is_some()) {
         tree.new_leaf_with_context(style, Content::Image(size))?
+    } else if let Some(prose) = item.document.filter(|_| item.style.is_some()) {
+        tree.new_leaf_with_context(style, Content::Document(prose))?
     } else {
         tree.new_leaf(style)?
     };
@@ -605,6 +636,7 @@ mod tests {
             style,
             text: None,
             image: None,
+            document: None,
         }
     }
 

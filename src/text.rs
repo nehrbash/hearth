@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use glyphon::cosmic_text::BufferRef;
+use glyphon::cosmic_text::{BufferRef, CacheKeyFlags};
 use glyphon::{
     Attrs, Buffer, Cache, Color, Cursor, Edit, Editor, Family, FontSystem, Metrics, Resolution,
     Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::gpu::Gpu;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Overflow {
     #[default]
     Clip,
@@ -18,6 +18,7 @@ pub enum Overflow {
 }
 
 pub const DEFAULT_FAMILY: &str = "DejaVu Sans";
+pub const MONO_FAMILY: &str = "DejaVu Sans Mono";
 
 pub const MAX_LETTER_SPACING: f32 = 100.0;
 
@@ -54,6 +55,18 @@ pub(crate) fn valid_letter_spacing(spacing: f32) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// How a byte range of a label's text differs from the label.
+pub struct Span {
+    pub range: std::ops::Range<usize>,
+    pub color: [u8; 4],
+    pub weight: u16,
+    pub mono: bool,
+    pub italic: bool,
+    /// Font size as a fraction of the label's; the line height stays the label's.
+    pub size: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub text: String,
     pub bounds: [f32; 4],
@@ -65,6 +78,10 @@ pub struct Label {
     pub letter_spacing: f32,
     pub overflow: Overflow,
     pub clip: Option<[f32; 4]>,
+    /// Ordered and disjoint; text between spans keeps the label's own style.
+    pub spans: Vec<Span>,
+    /// How far glyphs may draw past the bounds' left and right edges.
+    pub bleed: f32,
 }
 
 impl Label {
@@ -79,6 +96,8 @@ impl Label {
             letter_spacing: 0.0,
             overflow: Overflow::Clip,
             clip: None,
+            spans: Vec::new(),
+            bleed: 0.0,
         }
     }
 
@@ -132,12 +151,27 @@ impl Label {
             self.letter_spacing.is_finite(),
             "Letter spacing must be finite"
         );
+        let mut end = 0;
+        for span in &self.spans {
+            ensure!(
+                span.range.start >= end
+                    && self.text.get(span.range.clone()).is_some()
+                    && span.size.is_finite()
+                    && span.size > 0.0,
+                "Text spans must be ordered ranges of the text"
+            );
+            end = span.range.end;
+        }
+        ensure!(
+            self.bleed.is_finite() && self.bleed >= 0.0,
+            "Text bleed must be finite and nonnegative"
+        );
         Ok(())
     }
 
     fn text_bounds(&self) -> TextBounds {
         let [x, y, width, height] = self.bounds;
-        let mut edges = [x, y, x + width, y + height];
+        let mut edges = [x - self.bleed, y, x + width + self.bleed, y + height];
         if let Some([clip_x, clip_y, clip_width, clip_height]) = self.clip {
             edges[0] = edges[0].max(clip_x);
             edges[1] = edges[1].max(clip_y);
@@ -215,6 +249,8 @@ fn font_system(include_system_fonts: bool) -> FontSystem {
     for bytes in [
         include_bytes!("../assets/fonts/DejaVuSans.ttf").as_slice(),
         include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf").as_slice(),
+        include_bytes!("../assets/fonts/DejaVuSansMono.ttf").as_slice(),
+        include_bytes!("../assets/fonts/DejaVuSansMono-Bold.ttf").as_slice(),
         include_bytes!("../assets/fonts/DejaVuSerif.ttf").as_slice(),
         include_bytes!("../assets/fonts/NotoColorEmoji.ttf").as_slice(),
     ] {
@@ -253,9 +289,50 @@ fn shape_with_height(font_system: &mut FontSystem, label: &Label, height: Option
         // cosmic-text tracks in em.
         attrs = attrs.letter_spacing(label.letter_spacing / label.font_size);
     }
-    buffer.set_text(font_system, &label.text, &attrs, Shaping::Advanced, None);
+    if label.spans.is_empty() {
+        buffer.set_text(font_system, &label.text, &attrs, Shaping::Advanced, None);
+    } else {
+        let mut pieces = Vec::with_capacity(label.spans.len() * 2 + 1);
+        let mut at = 0;
+        for (index, span) in label.spans.iter().enumerate() {
+            if span.range.start > at {
+                pieces.push((&label.text[at..span.range.start], attrs.clone()));
+            }
+            at = span.range.end;
+            let [r, g, b, a] = span.color;
+            let mut own = attrs
+                .clone()
+                .color(Color::rgba(r, g, b, a))
+                .weight(Weight(span.weight))
+                .metadata(index);
+            if span.mono {
+                own = own.family(Family::Name(MONO_FAMILY));
+            }
+            if span.italic {
+                own = own.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
+            }
+            if span.size != 1.0 {
+                own = own.metrics(Metrics::new(
+                    label.font_size * span.size,
+                    label.font_size * 1.35,
+                ));
+            }
+            pieces.push((&label.text[span.range.clone()], own));
+        }
+        if at < label.text.len() {
+            pieces.push((&label.text[at..], attrs.clone()));
+        }
+        buffer.set_rich_text(font_system, pieces, &attrs, Shaping::Advanced, None);
+    }
     buffer.shape_until_scroll(font_system, false);
     buffer
+}
+
+/// Shapes a label with the measuring fonts at any height, and hands the lines to `read`.
+/// `None` when the shaper is unusable.
+pub(crate) fn with_shaped<R>(label: &Label, read: impl FnOnce(&Buffer) -> R) -> Option<R> {
+    let mut guard = MEASURER.lock().ok()?;
+    Some(read(&shape_with_height(&mut guard.0, label, None)))
 }
 
 fn shape_ellipsis(font_system: &mut FontSystem, label: &Label) -> Buffer {
@@ -1033,9 +1110,63 @@ pub struct TextSystem {
     atlas: TextAtlas,
     viewport: Viewport,
     renderer: TextRenderer,
-    labels: Vec<Label>,
-    buffers: Vec<Buffer>,
+    shaped: std::collections::HashMap<ShapeKey, Shaped>,
+    tick: u64,
 }
+
+struct Shaped {
+    buffer: Buffer,
+    used: u64,
+}
+
+/// Everything about a label that shaping reads. Position, clip and plain colour are left
+/// out, so moving or fading text costs no shaping.
+#[derive(PartialEq, Eq, Hash)]
+struct ShapeKey {
+    text: String,
+    family: String,
+    weight: u16,
+    overflow: Overflow,
+    /// Width, height, font size and letter spacing.
+    metrics: [u32; 4],
+    spans: Vec<SpanKey>,
+}
+
+type SpanKey = (std::ops::Range<usize>, [u8; 4], u16, bool, bool, u32);
+
+impl ShapeKey {
+    fn new(label: &Label) -> Self {
+        Self {
+            text: label.text.clone(),
+            family: label.family.clone(),
+            weight: label.weight,
+            overflow: label.overflow,
+            metrics: [
+                label.bounds[2],
+                label.bounds[3],
+                label.font_size,
+                label.letter_spacing,
+            ]
+            .map(f32::to_bits),
+            spans: label
+                .spans
+                .iter()
+                .map(|s| {
+                    (
+                        s.range.clone(),
+                        s.color,
+                        s.weight,
+                        s.mono,
+                        s.italic,
+                        s.size.to_bits(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+const MAX_SHAPED: usize = 1024;
 
 impl TextSystem {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
@@ -1062,8 +1193,8 @@ impl TextSystem {
             atlas,
             viewport,
             renderer,
-            labels: Vec::new(),
-            buffers: Vec::new(),
+            shaped: Default::default(),
+            tick: 0,
         }
     }
 
@@ -1072,12 +1203,25 @@ impl TextSystem {
         for label in labels {
             label.validate()?;
         }
-        if labels != self.labels {
-            self.buffers = labels
-                .iter()
-                .map(|label| shape(&mut self.font_system, label))
-                .collect();
-            self.labels = labels.to_vec();
+        self.tick += 1;
+        let keys: Vec<ShapeKey> = labels.iter().map(ShapeKey::new).collect();
+        for (key, label) in keys.iter().zip(labels) {
+            if let Some(shaped) = self.shaped.get_mut(key) {
+                shaped.used = self.tick;
+            } else {
+                let buffer = shape(&mut self.font_system, label);
+                let used = self.tick;
+                self.shaped
+                    .insert(ShapeKey::new(label), Shaped { buffer, used });
+            }
+        }
+        if self.shaped.len() > MAX_SHAPED {
+            let mut used: Vec<u64> = self.shaped.values().map(|shaped| shaped.used).collect();
+            used.sort_unstable();
+            let median = used[used.len() / 2];
+            let tick = self.tick;
+            self.shaped
+                .retain(|_, shaped| shaped.used > median || shaped.used == tick);
         }
         self.viewport.update(
             &gpu.queue,
@@ -1094,11 +1238,12 @@ impl TextSystem {
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                self.labels
+                labels
                     .iter()
-                    .zip(&self.buffers)
-                    .map(|(label, buffer)| TextArea {
-                        buffer,
+                    .zip(&keys)
+                    .filter_map(|(label, key)| Some((label, self.shaped.get(key)?)))
+                    .map(|(label, shaped)| TextArea {
+                        buffer: &shaped.buffer,
                         left: label.bounds[0],
                         top: label.bounds[1],
                         scale: 1.0,

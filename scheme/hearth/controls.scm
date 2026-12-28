@@ -4,7 +4,7 @@
   #:export (control-button! control-gap control-padding control-font
             scene-button-nodes control-key-activate?
             layout-row layout-column layout-scroll layout-text layout-fill layout-button
-            layout-image with-scroll))
+            layout-document layout-image with-scroll))
 
 (define (control-key-activate? message)
   (define (field name)
@@ -89,6 +89,19 @@
           (color . ,color) (overflow . ,overflow) (layout . ,style))))
 
 (define card-radius 14)
+
+;; MARKUP in FORMAT ("markdown", "org" or "notification") as one node that wraps to its
+;; width. With LINKS? its links take clicks, and their events carry the target in "link";
+;; nothing opens unless the controller does it.
+(define* (layout-document key format markup #:key (size (control-font 'normal))
+                          (color (theme-color 'text)) (links? #f) (style '()) (order 1))
+  (list `((key . ,key) (kind . "document") (order . ,order) (format . ,format) (markup . ,markup)
+          (font_size . ,size) (color . ,color)
+          (palette . ((muted . ,(theme-color 'text-muted)) (link . ,(theme-color 'primary))
+                      (accent . ,(theme-color 'accent)) (code . ,(theme-color 'accent))))
+          ,@(if links? '((input . #t)) '())
+          (layout . ,style))))
+
 ;; More than half of any button's height; the renderer clamps it to a pill.
 (define pill-radius 999)
 

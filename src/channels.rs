@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     "transition_easing",
     "motion",
     "within",
+    "document",
 ];
 /// Advertised only by a listener with asset roots, so a producer that needs them is
 /// refused at hello rather than on every asset node.
@@ -267,6 +268,7 @@ impl ChannelListener {
         x: f64,
         y: f64,
     ) -> bool {
+        let (key, link) = crate::interactive::split_link(key);
         if !x.is_finite()
             || !y.is_finite()
             || channel.len() > 128
@@ -285,7 +287,11 @@ impl ChannelListener {
         {
             return false;
         }
-        self.send(json!({"type":"input","channel":channel,"epoch":epoch,"seq":seq,"key":key,"event":event,"x":x,"y":y}))
+        let mut message = json!({"type":"input","channel":channel,"epoch":epoch,"seq":seq,"key":key,"event":event,"x":x,"y":y});
+        if let Some((_, target)) = link {
+            message["link"] = target.into();
+        }
+        self.send(message)
     }
     /// Relays validated input metadata for the displayed state.
     pub fn send_input_event(
@@ -299,6 +305,7 @@ impl ChannelListener {
         let Some(extra) = extra.as_object() else {
             return false;
         };
+        let (key, link) = crate::interactive::split_link(key);
         if !snapshot.connected
             || !position.0.is_finite()
             || !position.1.is_finite()
@@ -361,6 +368,9 @@ impl ChannelListener {
             "key":key,"event":event,"x":position.0,"y":position.1,"_connection":snapshot.connection_id});
         if let Some(object) = message.as_object_mut() {
             object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if let Some((_, target)) = link {
+                object.insert("link".into(), target.into());
+            }
             if GESTURES.contains(&event) && takes_late_gestures(snapshot) {
                 object.insert("_target".into(), pointer_target(&snapshot.nodes, key));
             }
@@ -444,7 +454,8 @@ fn left_behind(event: &Value) -> bool {
     matches!(event["event"].as_str(), Some("hover_leave" | "blur"))
 }
 
-/// What the pointer points at under `key`: the words below it, else its images; null
+/// What the pointer points at under `key`: the words below it, else its documents, else
+/// its images; null
 /// without such a node. `pointer-target` in scheme/ui.scm follows the same rule.
 fn pointer_target(nodes: &[Value], key: &str) -> Value {
     let Some(node) = nodes.iter().find(|node| node["key"] == key) else {
@@ -464,7 +475,8 @@ fn pointer_target(nodes: &[Value], key: &str) -> Value {
             .map(|node| json!([node["key"], node[name]]))
             .collect::<Vec<_>>()
     };
-    let words = parts("text");
+    let mut words = parts("text");
+    words.extend(parts("markup"));
     if words.is_empty() {
         json!({"images": parts("image")})
     } else {

@@ -7,6 +7,8 @@
   #:use-module (text-layout)
   #:use-module (woodland-frame)
   #:use-module (graph-layout)
+  #:use-module ((hearth controls) #:select (control-key-activate?))
+  #:use-module (hearth links)
   #:use-module (json)
   #:use-module (ice-9 match)
   #:use-module (ice-9 regex)
@@ -386,6 +388,19 @@
           ((and v (not (eq? v (quote null))) (member kind '("text" "metric"))) v)
           ((and (vector? rows) (equal? kind "table")) (acons "rows" rows (filter (lambda (p) (not (equal? (car p) "rows"))) (obj data))))
           (else data))))
+;; The renderer owns the scroll offset, so the zone's token keeps the group's key across revisions.
+(define (body-document! st zone data x y w h)
+  (let* ((key (image-key (f zone "id") 'document)) (page (string-append key "-page"))
+         (source (show (f data "source"))) (bounds (vector x y (max 0 w) (max 0 h))))
+    (set! actions (acons page '(document-link) actions))
+    (set! zone-texts (cons (if (> (string-length source) 2000) (substring source 0 2000) source) zone-texts))
+    (emit! `((key . ,key) (kind . "group") (order . 1) (bounds . ,bounds)
+             (layout . ((overflow . "scroll")))))
+    (emit! `((key . ,page) (kind . "document") (parent . ,key) (order . 1) (bounds . ,bounds)
+             (format . ,(if (equal? (f data "format") "org") "org" "markdown")) (markup . ,source)
+             (font_size . 14) (color . ,(lin ink)) (input . #t)
+             (palette . ((muted . ,(lin muted)) (link . ,(lin moss)) (accent . ,(lin amber)) (code . ,(lin amber))))
+             (layout . ((shrink . 0)))))))
 (define (body-image! st zone data x y w h)
   (let* ((id (f zone "id")) (sha (f data "sha256")) (iw (f data "width")) (ih (f data "height"))
          (cap 18) (ah (max 1 (- h cap))) (state (stage-image st id))
@@ -542,6 +557,7 @@
       ((or "inspector" "wiring") (body-pairs! st zone data x y w h))
       ("image" (body-image! st zone data x y w h))
       ("graph" (body-graph! st zone data x y w h))
+      ("document" (body-document! st zone data x y w h))
       (_ (text! x y w (stage-kind-info kind) 14 amber)
          (text! x (+ y 22) w "No trusted primitive can draw this kind yet." 12 muted)))))
 
@@ -679,7 +695,8 @@
                            (cond ((equal? key panel-key) (acons 'input "press" n))
                                  ((equal? key move-key)
                                   (acons 'carry
-                                         `((nodes . ,(list->vector (map (lambda (n) (f n "key")) drawn)))
+                                         ;; A child already moves with its parent.
+                                         `((nodes . ,(list->vector (filter-map (lambda (n) (and (not (f n "parent")) (f n "key"))) drawn)))
                                            (x . #(,(min 0 (- area-x x)) ,(max 0 (- (+ area-x area-w -60) x))))
                                            (y . #(,(min 0 (- area-y y)) ,(max 0 (- (+ area-y area-h -90) y))))
                                            (serial . ,(drop-serial st)))
@@ -2358,6 +2375,10 @@
          (when (equal? event "press")
            (let ((zone (assoc-ref zone-inputs (f message "key")))) (when zone (raise-zone! st zone))))
          (cond
+           ((and (string? (f message "link")) action
+                 (or (equal? event "activate") (control-key-activate? message)))
+            (unless (open-link! (f message "link"))
+              (stage-notice-set! st (string-append "Not opened: " (clip-text (f message "link") 400 13)))))
            ;; The renderer forwards Escape only while the console is open; the first one closes it.
            ((and (equal? event "keypress") (equal? (f message "name") "Escape") (console-open? st)
                  (not (modal-active? st)) (not (stage-focus st)))

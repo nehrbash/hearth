@@ -183,6 +183,8 @@ pub enum Node {
     Text(Label),
     Graph(Arc<crate::graph::GraphFrame>),
     Shapes(Arc<[crate::shape_render::Shape]>),
+    /// The visible lines of a document, which count as one node.
+    Lines(Arc<[Label]>),
     Blob(Arc<crate::shape_render::Blob>),
     Program(Arc<crate::shader_node::ShaderFrame>),
     /// Children painted together and then blended once at `opacity`. It costs an offscreen
@@ -372,6 +374,12 @@ impl Scene {
                     Node::Text(label) => {
                         label.validate()?;
                         translated_label(label, offset).validate()?;
+                    }
+                    Node::Lines(labels) => {
+                        for label in labels.iter() {
+                            label.validate()?;
+                            translated_label(label, offset).validate()?;
+                        }
                     }
                     Node::Rect { bounds, color } => {
                         anyhow::ensure!(
@@ -609,24 +617,12 @@ impl Scene {
                             });
                         }
                     }
-                    Node::Text(label) => {
-                        let mut label = translated_label(label, offset);
-                        let [x, y, width, height] =
-                            label
-                                .clip
-                                .unwrap_or([clip.x, clip.y, clip.width, clip.height]);
-                        if let Some(visible) = Bounds::new(x, y, width, height).intersection(clip) {
-                            let [x, y, width, height] = label.bounds;
-                            if Bounds::new(x, y, width, height)
-                                .intersection(visible)
-                                .is_some()
-                            {
-                                label.clip =
-                                    Some([visible.x, visible.y, visible.width, visible.height]);
-                                out.push(PaintOp::Text(label));
-                            }
-                        }
-                    }
+                    Node::Text(label) => out.extend(visible_text(label, offset, clip)),
+                    Node::Lines(labels) => out.extend(
+                        labels
+                            .iter()
+                            .filter_map(|label| visible_text(label, offset, clip)),
+                    ),
                     Node::Graph(frame) => {
                         if let Some(clip) = frame.bounds.translated(offset).intersection(clip) {
                             out.push(PaintOp::Graph {
@@ -737,6 +733,17 @@ fn translated_label(label: &Label, offset: [f32; 2]) -> Label {
         clip[1] += offset[1];
     }
     label
+}
+
+fn visible_text(label: &Label, offset: [f32; 2], clip: Bounds) -> Option<PaintOp> {
+    let mut label = translated_label(label, offset);
+    let bounds = |[x, y, width, height]: [f32; 4]| Bounds::new(x, y, width, height);
+    let visible = label
+        .clip
+        .map_or(Some(clip), |own| bounds(own).intersection(clip))?;
+    bounds(label.bounds).intersection(visible)?;
+    label.clip = Some([visible.x, visible.y, visible.width, visible.height]);
+    Some(PaintOp::Text(label))
 }
 
 pub fn rect(x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) -> Node {

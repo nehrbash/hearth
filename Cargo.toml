@@ -20,6 +20,7 @@ signal-hook = "0.3"
 glyphon = "0.10"
 taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 unicode-segmentation = "1.13"
+pulldown-cmark = { version = "0.13", default-features = false }
 pollster = "0.4"
 png = "0.18"
 bytemuck = { version = "1", features = ["derive"] }
