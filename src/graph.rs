@@ -45,8 +45,19 @@ const TILE_BUDGET: Duration = Duration::from_millis(4);
 const WARMUP_STEPS: u32 = 320;
 const STEP_SECONDS: f32 = 0.008;
 const MAX_CATCH_UP: u32 = 4;
-const WARMUP_BUDGET: Duration = Duration::from_millis(4);
+/// The share of a frame hidden layout may take, and its limits in seconds.
+const WARMUP_SHARE: f32 = 0.35;
+const WARMUP_BUDGET: (f32, f32) = (0.001, 0.004);
+/// How long a relayout may stay hidden before the nodes set out for it anyway.
+const RELAYOUT_HOLD: f32 = 0.2;
 const CLASS_SECONDS: f32 = 0.18;
+/// Light reaches a hovered node quickly and leaves it slowly.
+const LIT_SECONDS: (f32, f32) = (0.14, 0.45);
+const HOVER_GROWTH: f32 = 0.14;
+/// How fast drawn nodes follow the layout, per second.
+const FOLLOW_RATE: f32 = 13.0;
+const ENTER_SECONDS: f32 = 0.4;
+const ENTER_SPREAD: f32 = 0.35;
 const PICK_LERP: f32 = 0.22;
 const RELAYOUT_HEAT: f32 = 0.18;
 const DRAG_HEAT: f32 = 0.45;
@@ -102,6 +113,13 @@ impl From<LineWire> for Line {
 }
 
 impl Line {
+    fn mix(self, other: Self, t: f32) -> Self {
+        let blend = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            width: blend(self.width, other.width),
+            color: std::array::from_fn(|k| blend(self.color[k], other.color[k])),
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             finite(&[self.width]) && self.width >= 0.0 && color_ok(&self.color),
@@ -178,8 +196,11 @@ impl Tween {
     }
     /// Eases to `to` over the class duration unless already heading there.
     fn retarget(&mut self, to: f32, now: f32) {
+        self.retarget_over(to, now, CLASS_SECONDS);
+    }
+    fn retarget_over(&mut self, to: f32, now: f32, seconds: f32) {
         if self.to != to {
-            *self = Self::new(self.value(now), to, now, CLASS_SECONDS, Curve::OutCubic);
+            *self = Self::new(self.value(now), to, now, seconds, Curve::OutCubic);
         }
     }
 }
@@ -483,6 +504,17 @@ pub struct Heat {
     pub alpha: f32,
 }
 
+/// How the first layout unfolds: every node starts at `scale` of its distance from the
+/// centre, moving sideways at `swirl` times that distance a second, and is drawn home at
+/// `rate` per second.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct Enter {
+    pub scale: f32,
+    #[serde(default)]
+    pub swirl: f32,
+    pub rate: f32,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct View {
     pub id: u64,
@@ -589,6 +621,8 @@ pub struct Spec {
     #[serde(default)]
     pub fade: Option<Fade>,
     #[serde(default)]
+    pub enter: Option<Enter>,
+    #[serde(default)]
     pub heat: Option<Heat>,
     #[serde(default)]
     pub view: Option<View>,
@@ -679,6 +713,12 @@ impl Spec {
                 .as_ref()
                 .is_none_or(|f| finite(&[f.from, f.to, f.ms])),
             "invalid graph fade"
+        );
+        ensure!(
+            spec.enter.is_none_or(|e| (0.0..=4.0).contains(&e.scale)
+                && (-20.0..=20.0).contains(&e.swirl)
+                && (0.5..=60.0).contains(&e.rate)),
+            "invalid graph entrance"
         );
         ensure!(
             spec.heat.as_ref().is_none_or(|h| finite(&[h.alpha])),
@@ -858,6 +898,39 @@ struct Look {
     opacity: Tween,
     image: Tween,
     glow: Tween,
+    /// Hover or selection light.
+    lit: Tween,
+    /// Growth into the scene; heading for 0 until the node has a place.
+    enter: Tween,
+}
+
+/// Where a node is drawn as it follows its body, and how fast it moves.
+#[derive(Clone, Copy, Debug, Default)]
+struct Follow {
+    pos: [f32; 2],
+    vel: [f32; 2],
+}
+
+impl Follow {
+    fn at(pos: [f32; 2]) -> Self {
+        Self { pos, vel: [0.0; 2] }
+    }
+    /// A critically damped step towards `target`; `false` once it has arrived.
+    fn step(&mut self, target: [f32; 2], rate: f32, delta: f32) -> bool {
+        let decay = (-rate * delta).exp();
+        for ((pos, vel), target) in self.pos.iter_mut().zip(&mut self.vel).zip(target) {
+            let away = *pos - target;
+            let push = (*vel + rate * away) * delta;
+            *pos = target + (away + push) * decay;
+            *vel = (*vel - rate * push) * decay;
+        }
+        let away = (self.pos[0] - target[0]).hypot(self.pos[1] - target[1]);
+        if away < 0.05 && self.vel[0].hypot(self.vel[1]) < 0.5 {
+            *self = Self::at(target);
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -896,6 +969,13 @@ pub struct Graph {
     drift: f32,
     debt: f32,
     warmup: u32,
+    /// When the first layout was done.
+    laid_at: Option<f32>,
+    warmup_since: f32,
+    follow: Vec<Follow>,
+    following: bool,
+    /// 1 while a selection dims the rest.
+    dimmed: Tween,
     looks: Vec<Look>,
     frozen: Vec<(usize, [f32; 2])>,
     zoom: Tween,
@@ -934,6 +1014,11 @@ impl Graph {
             drift: 0.0,
             debt: 0.0,
             warmup: WARMUP_STEPS,
+            laid_at: None,
+            warmup_since: 0.0,
+            follow: Vec::new(),
+            following: false,
+            dimmed: Tween::fixed(0.0),
             looks: Vec::new(),
             frozen: Vec::new(),
             zoom: Tween::fixed(1.0),
@@ -985,6 +1070,7 @@ impl Graph {
     }
 
     /// Bodies for the current model, keeping the motion of ids the previous one had.
+    /// The new layout is found out of sight; until then nodes are drawn where they were.
     fn rebuild(&mut self, old: Option<Arc<Model>>, spec: &Spec) {
         let model = self.model.clone();
         let n = model.ids.len();
@@ -1019,6 +1105,14 @@ impl Graph {
             });
         }
         let now = self.clock;
+        self.follow = (0..n)
+            .map(|i| {
+                previous(i)
+                    .and_then(|j| self.follow.get(j).copied())
+                    .or_else(|| bodies[i].map(|body| Follow::at(body.pos)))
+                    .unwrap_or_default()
+            })
+            .collect();
         let looks = (0..n)
             .map(|i| match previous(i).and_then(|j| self.looks.get(j)) {
                 Some(look) => *look,
@@ -1028,10 +1122,16 @@ impl Graph {
                         opacity: Tween::fixed(class.opacity),
                         image: Tween::fixed(class.image_opacity),
                         glow: Tween::new(model.glow[i], model.glow[i], now, 0.0, Curve::Linear),
+                        lit: Tween::fixed(0.0),
+                        enter: Tween::fixed(0.0),
                     }
                 }
             })
             .collect();
+        let hover = self.hover.and_then(|j| {
+            let id = old.as_ref()?.ids.get(j)?;
+            model.index.get(id).copied()
+        });
         self.near_of = match self.near_of {
             Some(Some(j)) => old
                 .as_ref()
@@ -1042,7 +1142,7 @@ impl Graph {
         };
         self.grown = None;
         self.frozen.clear();
-        self.hover = None;
+        self.hover = hover;
         self.press = None;
         self.looks = looks;
         self.sim = Sim::new(
@@ -1061,11 +1161,11 @@ impl Graph {
                 ..Art::default()
             };
         }
-        if old.is_some() && self.warmup == 0 {
+        if self.laid_at.is_some() {
             self.sim.heat(RELAYOUT_HEAT);
-        } else {
-            self.warmup = WARMUP_STEPS;
         }
+        self.warmup = WARMUP_STEPS;
+        self.warmup_since = self.clock;
     }
 
     fn rest_radius(&self, spec: &Spec, i: usize) -> f32 {
@@ -1159,7 +1259,7 @@ impl Graph {
             self.heat_id = Some(heat.id);
             // A reheat follows a rescore, after which the producer has dropped `near`.
             self.near_of = None;
-            if self.warmup == 0 {
+            if self.laid_at.is_some() {
                 self.sim.heat(heat.alpha);
             }
         }
@@ -1180,9 +1280,10 @@ impl Graph {
         self.run_pending();
     }
 
+    /// The selection whose surroundings stand out.
     fn neighbourhood(&self) -> Option<usize> {
         match self.spec.mode {
-            Mode::Focus => self.hover.or_else(|| self.selected()),
+            Mode::Focus => self.selected(),
             Mode::Rank => None,
         }
     }
@@ -1192,6 +1293,8 @@ impl Graph {
         let selected = self.selected();
         let focus = self.neighbourhood();
         let dim = self.spec.focus.as_ref().map_or(1.0, |f| f.dim);
+        self.dimmed
+            .retarget(f32::from(u8::from(focus.is_some())), now);
         let mut lit = vec![focus.is_none(); self.looks.len()];
         if let Some(focus) = focus {
             lit[focus] = true;
@@ -1216,6 +1319,10 @@ impl Graph {
             look.opacity.retarget(opacity, now);
             look.image.retarget(image, now);
             look.glow.retarget(glow, now);
+            let light = current || self.hover == Some(i);
+            let seconds = if light { LIT_SECONDS.0 } else { LIT_SECONDS.1 };
+            look.lit
+                .retarget_over(f32::from(u8::from(light)), now, seconds);
         }
     }
 
@@ -1232,7 +1339,7 @@ impl Graph {
 
     /// Where a node is drawn, in world coordinates.
     fn position(&self, i: usize) -> [f32; 2] {
-        let pos = self.sim.bodies[i].pos;
+        let pos = self.follow[i].pos;
         let offset = self.offset(i);
         [pos[0] + offset[0], pos[1] + offset[1]]
     }
@@ -1281,7 +1388,7 @@ impl Graph {
     /// Centre and radius on screen of a node, once the first layout is done.
     pub fn node_screen(&self, id: &str) -> Option<([f32; 2], f32)> {
         let index = self.lookup(id)?;
-        (self.warmup == 0).then(|| {
+        self.laid_out().then(|| {
             (
                 self.screen(self.position(index)),
                 self.radius(index) * self.zoom_now(),
@@ -1296,7 +1403,7 @@ impl Graph {
     }
 
     pub fn laid_out(&self) -> bool {
-        self.warmup == 0
+        self.laid_at.is_some()
     }
 
     pub fn alpha(&self) -> f32 {
@@ -1422,7 +1529,7 @@ impl Graph {
     }
 
     fn hit(&self, at: [f32; 2]) -> Option<usize> {
-        if self.warmup > 0 {
+        if !self.laid_out() {
             return None;
         }
         let preferred: Vec<usize> = [self.selected(), self.picked()]
@@ -1475,6 +1582,7 @@ impl Graph {
                 let pos = [world[0] - offset[0], world[1] - offset[1]];
                 self.sim.bodies[index].pin = Some(pos);
                 self.sim.bodies[index].pos = pos;
+                self.follow[index] = Follow::at(pos);
                 self.press = Some(Press::Node {
                     index,
                     start,
@@ -1564,6 +1672,7 @@ impl Graph {
     pub fn busy(&self) -> bool {
         let now = self.clock;
         self.warmup > 0
+            || self.following
             || self.settling()
             || self.pick_off_centre()
             || self.press.is_some()
@@ -1572,10 +1681,11 @@ impl Graph {
             || self.fade.active(now)
             || self.grown.is_some_and(|(_, t)| t.active(now))
             || self.art.waiting
-            || self
-                .looks
-                .iter()
-                .any(|l| l.opacity.active(now) || l.image.active(now) || l.glow.active(now))
+            || self.looks.iter().any(|l| {
+                [l.opacity, l.image, l.glow, l.lit, l.enter]
+                    .iter()
+                    .any(|t| t.active(now))
+            })
     }
 
     /// Only the idle sway is left, which a lower frame rate carries.
@@ -1590,7 +1700,8 @@ impl Graph {
             self.load_art(assets, Some(Instant::now() + TILE_BUDGET));
         }
         if self.warmup > 0 {
-            self.warm(Some(Instant::now() + WARMUP_BUDGET));
+            let budget = (delta * WARMUP_SHARE).clamp(WARMUP_BUDGET.0, WARMUP_BUDGET.1);
+            self.warm(Some(Instant::now() + Duration::from_secs_f32(budget)));
             return;
         }
         if self.spec.orbit && self.spec.motion {
@@ -1616,12 +1727,76 @@ impl Graph {
             self.debt = 0.0;
         }
         self.centre_pick(delta);
+        self.follow_bodies(delta);
         let running = self.sim.running();
         if self.was_running && !running {
             self.report_near(true);
         }
         self.was_running = running;
         self.report_camera();
+    }
+
+    fn follow_bodies(&mut self, delta: f32) {
+        let entrance = self
+            .spec
+            .enter
+            .filter(|e| {
+                self.laid_at
+                    .is_some_and(|at| self.clock - at < 8.0 / e.rate)
+            })
+            .map(|e| e.rate);
+        self.following = false;
+        for (i, (follow, body)) in self.follow.iter_mut().zip(&self.sim.bodies).enumerate() {
+            if body.pin.is_some_and(|pin| pin == follow.pos) || !self.spec.motion {
+                *follow = Follow::at(body.pos);
+                continue;
+            }
+            // Uneven rates keep the entrance from moving as one sheet.
+            let rate = entrance.map_or(FOLLOW_RATE, |rate| rate * (0.85 + (i % 7) as f32 * 0.06));
+            self.following |= follow.step(body.pos, rate, delta);
+        }
+    }
+
+    /// Places the first layout's nodes at the start of their entrance.
+    fn unfold(&mut self) {
+        let reach = self
+            .sim
+            .bodies
+            .iter()
+            .map(|b| b.pos[0].hypot(b.pos[1]))
+            .fold(1.0, f32::max);
+        let enter = self.spec.enter.filter(|_| self.spec.motion);
+        for (i, body) in self.sim.bodies.iter().enumerate() {
+            let [x, y] = body.pos;
+            let Some(enter) = enter else {
+                self.follow[i] = Follow::at(body.pos);
+                self.looks[i].enter = Tween::fixed(1.0);
+                continue;
+            };
+            self.follow[i] = Follow {
+                pos: [x * enter.scale, y * enter.scale],
+                vel: [-y * enter.swirl, x * enter.swirl],
+            };
+            let delay = x.hypot(y) / reach * ENTER_SPREAD;
+            self.looks[i].enter =
+                Tween::new(0.0, 1.0, self.clock + delay, ENTER_SECONDS, Curve::OutCubic);
+        }
+    }
+
+    /// Grows nodes a new model brought in, at the place the layout found for them.
+    fn admit(&mut self) {
+        for (i, body) in self.sim.bodies.iter().enumerate() {
+            if self.looks[i].enter.to > 0.0 {
+                continue;
+            }
+            self.follow[i] = Follow::at(body.pos);
+            self.looks[i].enter = if self.spec.motion {
+                let delay = (i % 8) as f32 / 8.0 * ENTER_SPREAD;
+                Tween::new(0.0, 1.0, self.clock + delay, ENTER_SECONDS, Curve::OutCubic)
+            } else {
+                Tween::fixed(1.0)
+            };
+        }
     }
 
     fn centre_pick(&mut self, delta: f32) {
@@ -1655,12 +1830,16 @@ impl Graph {
         }
     }
 
-    /// Runs warmup steps until done or `deadline`; the layout is hidden until done.
+    /// Runs warmup steps until done or `deadline`; the new layout is hidden until done.
     fn warm(&mut self, deadline: Option<Instant>) {
+        if self.warmup == 0 {
+            return;
+        }
         while self.warmup > 0 {
             self.sim.step();
             self.warmup -= 1;
-            if !self.sim.running() {
+            let held = self.laid_at.is_some() && self.clock - self.warmup_since > RELAYOUT_HOLD;
+            if !self.sim.running() || held {
                 self.warmup = 0;
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1668,6 +1847,13 @@ impl Graph {
             }
         }
         if self.warmup == 0 {
+            if self.laid_at.is_some() {
+                self.admit();
+                self.run_pending();
+                return;
+            }
+            self.laid_at = Some(self.clock);
+            self.unfold();
             if let Some(fade) = &self.spec.fade {
                 let seconds = if self.spec.motion {
                     fade.ms / 1000.0
@@ -1694,6 +1880,10 @@ impl Graph {
         if let Some(index) = self.picked() {
             self.sim.bodies[index].pos = [0.0; 2];
         }
+        for (follow, body) in self.follow.iter_mut().zip(&self.sim.bodies) {
+            *follow = Follow::at(body.pos);
+        }
+        self.following = false;
         self.clock += 60.0;
     }
 
@@ -1853,7 +2043,7 @@ impl Graph {
             glow: self.full(self.spec.glow.as_ref().map(|g| &g.image)),
             hires: [None, None],
         };
-        if self.warmup > 0 {
+        if !self.laid_out() {
             return frame;
         }
         let fade = self.fade.value(self.clock).clamp(0.0, 1.0);
@@ -1909,7 +2099,11 @@ impl Graph {
         let now = self.clock;
         let style = &self.model.styles[self.model.style[i]];
         let look = &self.looks[i];
-        let radius = self.radius(i) * unit;
+        let selected = self.selected() == Some(i);
+        let enter = look.enter.value(now);
+        let hover = if selected { 0.0 } else { look.lit.value(now) };
+        let radius = self.radius(i) * unit * enter * (1.0 + HOVER_GROWTH * hover);
+        let fade = fade * enter;
         let opacity = look.opacity.value(now) * fade;
         if radius <= 0.0 || opacity <= 0.0 {
             return;
@@ -1999,10 +2193,14 @@ impl Graph {
                 .push(tile_sprite(slot, square(half), opacity, false));
         }
         let border = match &self.spec.borders {
-            Some(borders) if self.selected() == Some(i) => Some(borders.current),
+            Some(borders) if selected => Some(borders.current),
             Some(borders) => self.spec.classes[self.spec.class[i]]
                 .border
-                .or((self.hover == Some(i)).then_some(borders.hover)),
+                .or((hover > 0.0).then(|| {
+                    let mut line = borders.hover;
+                    line.color[3] *= hover;
+                    line
+                })),
             None => self.spec.classes[self.spec.class[i]].border,
         };
         if let Some(line) = border.filter(|line| line.width > 0.0) {
@@ -2025,21 +2223,28 @@ impl Graph {
         if fade <= 0.0 {
             return;
         }
-        let focus = self.neighbourhood();
+        let now = self.clock;
+        let dimmed = self.dimmed.value(now);
+        let light: Vec<[f32; 2]> = self
+            .looks
+            .iter()
+            .map(|look| [look.lit.value(now), look.enter.value(now)])
+            .collect();
         let rank = |i: usize| self.spec.classes[self.spec.class[i]].rank;
         for &[a, b] in &self.model.edges {
             let (i, j) = (a as usize, b as usize);
             let line = match self.spec.mode {
                 Mode::Rank => self.spec.ranks.map(|r| r[rank(i).min(rank(j)).min(4)]),
-                Mode::Focus => self.spec.focus.as_ref().map(|f| match focus {
-                    Some(at) if at == i || at == j => f.incident,
-                    Some(_) => f.other,
-                    None => f.idle,
+                Mode::Focus => self.spec.focus.as_ref().map(|f| {
+                    f.idle
+                        .mix(f.other, dimmed)
+                        .mix(f.incident, light[i][0].max(light[j][0]))
                 }),
             };
             let Some(line) = line else {
                 continue;
             };
+            let fade = fade * light[i][1].min(light[j][1]);
             let (from, to) = (self.position(i), self.position(j));
             let mid = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
             let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
@@ -2103,6 +2308,11 @@ impl Graph {
                 labels.size
             };
             let centre = place(self.position(i));
+            let opacity = if labels.nodes.contains(&i) {
+                fade
+            } else {
+                fade * self.looks[i].lit.value(self.clock)
+            };
             frame.labels.push(LabelSprite {
                 text: self.model.label[i].clone(),
                 family: labels.font_family.clone(),
@@ -2113,7 +2323,7 @@ impl Graph {
                 color: labels.color,
                 outline: labels.outline,
                 spread: scale,
-                opacity: fade,
+                opacity: opacity * self.looks[i].enter.value(self.clock),
             });
         }
     }

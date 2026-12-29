@@ -201,6 +201,14 @@ fn positions_survive_a_model_change() -> Result<()> {
     assert_eq!(graph.body("a"), Some(before));
     assert!(graph.body("c").is_some());
     close(graph.alpha(), 0.18);
+    let mut last = at(&graph, "a")?;
+    for _ in 0..120 {
+        graph.advance(0.016, None);
+        let next = at(&graph, "a")?;
+        let step = (next[0] - last[0]).hypot(next[1] - last[1]);
+        assert!(step < 20.0, "a jumped {step} px in one frame");
+        last = next;
+    }
     Ok(())
 }
 
