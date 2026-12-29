@@ -46,6 +46,21 @@ fn svg_preserves_alpha_and_ignores_external_images() -> Result<()> {
     Ok(())
 }
 #[test]
+fn shrinking_averages_every_covered_pixel() {
+    let (white, clear) = ([255, 255, 255, 255], [255, 0, 0, 0]);
+    let icon = |width, height, pixels: &[[u8; 4]]| icons::Icon {
+        width,
+        height,
+        rgba: pixels.concat(),
+    };
+    // The clear pixel's red must not tint its neighbour.
+    let stripes = icon(4, 2, &[white, clear, white, white].repeat(2));
+    let halved = icon(2, 1, &[[255, 255, 255, 128], white]);
+    assert_eq!(icons::shrink(stripes, 2), halved);
+    let uneven = icon(3, 3, &[white; 9]);
+    assert_eq!(icons::shrink(uneven, 2), icon(2, 2, &[white; 4]));
+}
+#[test]
 fn malformed_oversized_and_filtered_icons_reject() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.0.join("icon.svg");

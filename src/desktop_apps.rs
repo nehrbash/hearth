@@ -326,22 +326,7 @@ fn subsequence_score(query: &str, candidate: &str) -> Option<i64> {
 }
 
 fn small_icon(icon: hearth::icons::Icon) -> hearth::icons::Icon {
-    let scale = (32.0 / icon.width.max(icon.height) as f64).min(1.0);
-    let width = ((icon.width as f64 * scale).round() as u32).max(1);
-    let height = ((icon.height as f64 * scale).round() as u32).max(1);
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let from =
-                (((y * icon.height / height) * icon.width + x * icon.width / width) * 4) as usize;
-            rgba.extend_from_slice(&icon.rgba[from..from + 4]);
-        }
-    }
-    hearth::icons::Icon {
-        width,
-        height,
-        rgba,
-    }
+    hearth::icons::shrink(icon, 32)
 }
 
 fn state_base() -> Result<PathBuf> {
@@ -651,6 +636,9 @@ pub fn window_icon(
         .map(small_icon))
 }
 
+/// Enough for a bar's icons on a scaled output, which 32 leaves soft.
+const CLASS_ICON_SIDE: u32 = 48;
+
 /// The icon of the application whose desktop entry claims window class `class`.
 pub fn class_icon(class: &str) -> Result<Option<hearth::icons::Icon>> {
     ensure!(
@@ -675,7 +663,7 @@ pub fn class_icon(class: &str) -> Result<Option<hearth::icons::Icon>> {
         .into_iter()
         .chain([class, lower.as_str(), "application-x-executable"])
         .find_map(|name| hearth::icons::resolve(name, None).ok().flatten())
-        .map(small_icon))
+        .map(|icon| hearth::icons::shrink(icon, CLASS_ICON_SIDE)))
 }
 
 fn find_app_identity<'a>(

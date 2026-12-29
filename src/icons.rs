@@ -65,22 +65,60 @@ pub fn load(path: &Path) -> Result<Icon> {
     }
 }
 
-fn thumbnail(width: u32, height: u32, rgba: &[u8]) -> Icon {
-    let scale = (64.0 / width.max(height) as f64).min(1.0);
-    let w = ((width as f64 * scale).round() as u32).max(1);
-    let h = ((height as f64 * scale).round() as u32).max(1);
-    let mut result = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let index = (((y * height / h) * width + x * width / w) * 4) as usize;
-            result.extend_from_slice(&rgba[index..index + 4]);
+/// `icon` with its longer side at most `side`, each pixel the average of the area it covers.
+pub fn shrink(icon: Icon, side: u32) -> Icon {
+    let longest = icon.width.max(icon.height);
+    if longest <= side {
+        return icon;
+    }
+    let scaled = |length: u32| {
+        ((f64::from(length) * f64::from(side) / f64::from(longest)).round() as u32).max(1)
+    };
+    let (width, height) = (scaled(icon.width), scaled(icon.height));
+    let columns = coverage(icon.width, width);
+    let rows = coverage(icon.height, height);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in &rows {
+        for column in &columns {
+            let (mut colour, mut alpha, mut area) = ([0.0; 3], 0.0, 0.0);
+            for &(y, tall) in row {
+                for &(x, wide) in column {
+                    let at = (y * icon.width as usize + x) * 4;
+                    let weight = tall * wide;
+                    let opaque = weight * f64::from(icon.rgba[at + 3]);
+                    for (sum, value) in colour.iter_mut().zip(&icon.rgba[at..at + 3]) {
+                        *sum += opaque * f64::from(*value);
+                    }
+                    alpha += opaque;
+                    area += weight;
+                }
+            }
+            let shown = if alpha > 0.0 { alpha } else { 1.0 };
+            rgba.extend(colour.map(|sum| (sum / shown).round() as u8));
+            rgba.push((alpha / area).round() as u8);
         }
     }
     Icon {
-        width: w,
-        height: h,
-        rgba: result,
+        width,
+        height,
+        rgba,
     }
+}
+
+/// The source pixels under each of `to` pixels laid over `from`, with how much of each it covers.
+fn coverage(from: u32, to: u32) -> Vec<Vec<(usize, f64)>> {
+    let step = f64::from(from) / f64::from(to);
+    (0..to)
+        .map(|index| {
+            let (start, end) = (f64::from(index) * step, f64::from(index + 1) * step);
+            (start as u32..(end.ceil() as u32).min(from))
+                .map(|pixel| {
+                    let covered = end.min(f64::from(pixel + 1)) - start.max(f64::from(pixel));
+                    (pixel as usize, covered.max(0.0))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<Icon> {
@@ -113,7 +151,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<Icon> {
             png::ColorType::Indexed => anyhow::bail!("Unexpanded icon palette"),
         }
     }
-    Ok(thumbnail(frame.width, frame.height, &rgba))
+    let (width, height) = (frame.width, frame.height);
+    let icon = Icon {
+        width,
+        height,
+        rgba,
+    };
+    Ok(shrink(icon, 64))
 }
 
 fn svg(bytes: &[u8]) -> Result<Icon> {
