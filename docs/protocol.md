@@ -450,6 +450,7 @@ The renderer owns positions, camera, hover and drags; they survive patches by id
 | `borders`, `glow` | `{current, hover}` lines; `{image, scale, current, hover}` |
 | `labels` | `{nodes, width, size, hover_size, gap, color, outline, font_family}` |
 | `orbit`, `motion` | Idle sway, default false; transitions, default true |
+| `bleed` | Logical pixels past `bounds` that still draw, default 0 |
 | `fade` | `{from, to, ms, easing}`, `easing` one of `linear`, `in_cubic`, `out_cubic`, `in_out_cubic` |
 | `enter` | `{scale, swirl, rate}`: the first layout unfolds from `scale` times its size, turning at `swirl` and settling at `rate` per second; without it the layout appears in place |
 | `heat`, `view`, `command` | One-shot, applied when `id` changes: `{id, alpha}`; `{id, zoom, x, y, node, margins:[l,t,r,b], ms, easing}`; `{id, op:"step", direction:[x,y]}` |

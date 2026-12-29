@@ -616,6 +616,9 @@ pub struct Spec {
     pub labels: Option<Labels>,
     #[serde(default)]
     pub orbit: bool,
+    /// How far past its bounds the graph still draws, in logical pixels.
+    #[serde(default)]
+    pub bleed: f32,
     #[serde(default = "yes")]
     pub motion: bool,
     #[serde(default)]
@@ -638,6 +641,10 @@ impl Spec {
         ensure!(
             spec.classes.len() <= MAX_CLASSES,
             "graph exceeds {MAX_CLASSES} classes"
+        );
+        ensure!(
+            finite(&[spec.bleed]) && spec.bleed >= 0.0,
+            "invalid graph bleed"
         );
         for class in &spec.classes {
             ensure!(
@@ -2034,8 +2041,14 @@ impl Graph {
             self.size[0] * scale,
             self.size[1] * scale,
         );
+        let bleed = self.spec.bleed * scale;
         let mut frame = GraphFrame {
-            bounds,
+            bounds: Bounds::new(
+                bounds.x - bleed,
+                bounds.y - bleed,
+                bounds.width + 2.0 * bleed,
+                bounds.height + 2.0 * bleed,
+            ),
             edges: Vec::new(),
             labels: Vec::new(),
             sprites: Vec::new(),
