@@ -312,7 +312,7 @@
                (style (node-set (node-set (field root "layout") "anchor" placement)
                                 "max_height" (max 0 (- height (* 2 gap)))))
                (frame (map (lambda (node) (if (field node "parent") node (acons 'parent key node)))
-                           (if merged? '() (theme-frame key width height)))))
+                           ((if merged? theme-merge-frame theme-frame) key width height))))
           (list->vector
             (append
               (backdrop width height anchor hover?)

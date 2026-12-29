@@ -6,6 +6,7 @@
             theme-color theme-linear-color theme-spacing theme-font-size
             theme-spacings theme-font-sizes
             theme-frame-set! theme-frame theme-merge-set! theme-merge
+            theme-merge-frame
             theme-watch-set! theme-poll!))
 
 (define core-color-tokens
@@ -160,13 +161,21 @@ its own."
   ((or frame-proc default-frame) key width height))
 
 ;; The host stage's blob node that draws the background of panels attached to a
-;; screen edge, and their corner radius. The frame hook is not called for them.
-(define (theme-merge-set! blob radius)
+;; screen edge, and their corner radius. The frame hook is not called for them;
+;; ORNAMENTS, taking the same arguments, supplies nodes over that background.
+(define* (theme-merge-set! blob radius #:optional ornaments)
   (unless (and (string? blob) (real? radius) (>= radius 0))
     (error "Merge needs a blob key and a radius" blob radius))
+  (unless (or (not ornaments) (procedure? ornaments))
+    (error "Merged ornaments must be a procedure or #f" ornaments))
+  (set! merge-ornaments ornaments)
   (set! merge (cons blob radius)))
 
+(define merge-ornaments #f)
 (define (theme-merge) merge)
+
+(define (theme-merge-frame key width height)
+  (if merge-ornaments (merge-ornaments key width height) '()))
 
 ;; PROC takes the monotonic time in ms and returns #t after installing new
 ;; colours.
