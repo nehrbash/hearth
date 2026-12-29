@@ -1208,6 +1208,13 @@ fn viewport_size(
     configured.or(last).unwrap_or(nominal)
 }
 
+/// The size every output has, or `None` when they differ or one is unknown.
+fn common_size(sizes: impl IntoIterator<Item = Option<(u32, u32)>>) -> Option<(u32, u32)> {
+    let mut sizes = sizes.into_iter();
+    let first = sizes.next()??;
+    sizes.all(|size| size == Some(first)).then_some(first)
+}
+
 /// A hidden overlay presents nothing, so it must not claim a current frame.
 fn presented_claim(visible: bool, last: Option<&Rendered>) -> Value {
     last.filter(|_| visible).map_or(Value::Null, Rendered::json)
@@ -1240,14 +1247,15 @@ impl Stage {
         if let Presentation::Window { size, .. } = self.presentation {
             return size;
         }
-        let from_output = self
-            .monitor
-            .as_deref()
-            .and_then(|name| find_output(&self.outputs, name).ok())
-            .and_then(|output| self.outputs.info(&output))
-            .and_then(|info| info.logical_size)
-            .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-            .filter(|(w, h)| *w > 0 && *h > 0);
+        let size_of = |output| {
+            let (w, h) = self.outputs.info(&output)?.logical_size?;
+            Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)).filter(|(w, h)| *w > 0 && *h > 0)
+        };
+        let from_output = match self.monitor.as_deref() {
+            Some(name) => find_output(&self.outputs, name).ok().and_then(size_of),
+            // The compositor picks the output, which matters only if they differ.
+            None => common_size(self.outputs.outputs().map(size_of)),
+        };
         from_output.unwrap_or(NOMINAL_SIZE)
     }
 
