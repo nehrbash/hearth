@@ -406,6 +406,7 @@ struct Durations {
     offset: Option<u32>,
     scale: Option<u32>,
     place: Option<u32>,
+    size: Option<u32>,
     easing: Option<graph::Curve>,
 }
 fn white() -> [f32; 4] {
@@ -1242,6 +1243,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 node.transitions.offset.unwrap_or(0),
                 node.transitions.scale.unwrap_or(0),
                 node.transitions.place.unwrap_or(0),
+                node.transitions.size.unwrap_or(0),
                 node.leave.unwrap_or(0)
             ]
             .iter()
@@ -1474,6 +1476,8 @@ struct Retained {
     scale: Prop<f64>,
     /// How far the node still is from where the last scene placed it.
     slide: [Prop<f64>; 2],
+    /// How much larger the node still is than the last scene made it.
+    growth: [Prop<f64>; 2],
     /// Switches with the state; borders do not tween.
     border: Option<graph::Line>,
     /// Rects Rust adds to a blob's declared ones; they survive patches.
@@ -1504,6 +1508,7 @@ impl Retained {
             y: Prop::new(f64::from(offset[1]))?,
             scale: Prop::new(f64::from(scale))?,
             slide: [Prop::new(0.0)?; 2],
+            growth: [Prop::new(0.0)?; 2],
         })
     }
     /// A tween over `ms` with the node's easing.
@@ -1572,16 +1577,24 @@ impl Retained {
         }
         Ok(())
     }
-    /// Starts the glide to a place `by` away from the one the node had.
-    fn slide_from(&mut self, by: [f32; 2]) -> Result<()> {
-        let ms = self.definition.transitions.place.unwrap_or(0);
-        if ms == 0 {
-            self.slide = [Prop::new(0.0)?; 2];
-        } else if by != [0.0; 2] {
-            let transition = self.eased(ms)?;
-            for (slide, by) in self.slide.iter_mut().zip(by) {
-                *slide = Prop::new(slide.value() + f64::from(by))?;
-                slide.transition_to(0.0, transition)?;
+    /// Starts the glide from a place and size that differed `by` this much.
+    fn slide_from(&mut self, by: [f32; 4]) -> Result<()> {
+        let place = self.definition.transitions.place.unwrap_or(0);
+        let size = self.definition.transitions.size.unwrap_or(0);
+        let moves = [
+            (place, self.eased(place)?, [by[0], by[1]]),
+            (size, self.eased(size)?, [by[2], by[3]]),
+        ];
+        for (left, (ms, transition, by)) in
+            [&mut self.slide, &mut self.growth].into_iter().zip(moves)
+        {
+            if ms == 0 {
+                *left = [Prop::new(0.0)?; 2];
+            } else if by != [0.0; 2] {
+                for (left, by) in left.iter_mut().zip(by) {
+                    *left = Prop::new(left.value() + f64::from(by))?;
+                    left.transition_to(0.0, transition)?;
+                }
             }
         }
         Ok(())
@@ -1600,7 +1613,7 @@ impl Retained {
             || self.slide.iter().any(Prop::is_active)
     }
     fn active(&self) -> bool {
-        self.color.is_active() || self.moving()
+        self.color.is_active() || self.moving() || self.growth.iter().any(Prop::is_active)
     }
 }
 /// What a dropped node last looked like, fading in its place under its parent.
@@ -1610,13 +1623,15 @@ struct Ghost {
     order: i32,
     /// Its bounds in physical pixels.
     area: Bounds,
+    /// Where its parent's contents started then: it moves with them.
+    origin: [f32; 2],
     painted: Vec<Node>,
     opacity: Prop<f64>,
 }
 /// How far past its bounds a fading node may draw, in logical pixels.
 const GHOST_MARGIN: f32 = 24.0;
 impl Ghost {
-    fn node(&self, shift: [f32; 2], scale: f32) -> Node {
+    fn node(&self, origin: [f32; 2], scale: f32) -> Node {
         let mut children = vec![Node::Fade {
             opacity: self.opacity.value().clamp(0.0, 1.0) as f32,
             children: self.painted.clone(),
@@ -1635,7 +1650,7 @@ impl Ghost {
             }];
         }
         Node::Group {
-            offset: shift.map(|v| v * scale),
+            offset: std::array::from_fn(|i| (origin[i] - self.origin[i]) * scale),
             children,
         }
     }
@@ -1644,7 +1659,7 @@ impl Ghost {
 #[derive(Default)]
 struct Keepsakes {
     wanted: HashSet<usize>,
-    kept: Vec<(usize, Bounds, Vec<Node>)>,
+    kept: Vec<(usize, Bounds, [f32; 2], Vec<Node>)>,
 }
 fn text_overflow(overflow: TextOverflow) -> Overflow {
     match overflow {
@@ -2019,9 +2034,9 @@ impl InteractiveScene {
                 continue;
             };
             if self.nodes[old].definition.parent == node.definition.parent {
-                let from = self.geometry(old);
+                let from = self.resting(old);
                 let to = bounds.unwrap_or(node.definition.bounds);
-                node.slide_from([from[0] - to[0], from[1] - to[1]])?;
+                node.slide_from(std::array::from_fn(|i| from[i] - to[i]))?;
             }
         }
         let scrolled: HashMap<String, f32> = retained
@@ -2124,7 +2139,7 @@ impl InteractiveScene {
         keepsakes
             .kept
             .into_iter()
-            .map(|(index, area, painted)| {
+            .map(|(index, area, origin, painted)| {
                 let definition = &self.nodes[index].definition;
                 let ms = f64::from(definition.leave.unwrap_or(0));
                 let mut opacity = Prop::new(1.0)?;
@@ -2140,6 +2155,7 @@ impl InteractiveScene {
                     parent: definition.parent.clone(),
                     order: definition.order,
                     area,
+                    origin,
                     painted,
                     opacity,
                 })
@@ -2160,7 +2176,7 @@ impl InteractiveScene {
             let Some(model) = model else {
                 continue;
             };
-            let [_, _, width, height] = self.geometry(index);
+            let [_, _, width, height] = self.resting(index);
             let size = [width, height];
             let key = self.nodes[index].definition.key.clone();
             let graph = match old.remove(&key) {
@@ -2622,7 +2638,7 @@ impl InteractiveScene {
                 top += self.nodes[between].shift()[1] + self.origin(between)[1]
                     - self.scroll_offset(between);
             }
-            let viewport = self.geometry(container)[3];
+            let viewport = self.resting(container)[3];
             let current = self.scroll_offset(container);
             let wanted = if top < current || height >= viewport {
                 top
@@ -2649,8 +2665,8 @@ impl InteractiveScene {
             changed |= node.x.advance(delta).changed;
             changed |= node.y.advance(delta).changed;
             changed |= node.scale.advance(delta).changed;
-            for slide in &mut node.slide {
-                changed |= slide.advance(delta).changed;
+            for left in node.slide.iter_mut().chain(&mut node.growth) {
+                changed |= left.advance(delta).changed;
             }
         }
         for ghost in &mut self.ghosts {
@@ -2702,6 +2718,12 @@ impl InteractiveScene {
     }
     /// Bounds a node is drawn and hit-tested at, before its ancestors' offsets.
     fn geometry(&self, index: usize) -> [f32; 4] {
+        let [x, y, width, height] = self.resting(index);
+        let [wider, taller] = self.nodes[index].growth.map(|by| by.value() as f32);
+        [x, y, (width + wider).max(0.0), (height + taller).max(0.0)]
+    }
+    /// Bounds the last scene gave a node, whatever it is still growing from.
+    fn resting(&self, index: usize) -> [f32; 4] {
         self.resolved
             .get(index)
             .copied()
@@ -2920,6 +2942,7 @@ impl InteractiveScene {
             output: &mut Vec<Node>,
             keepsakes: &mut Keepsakes,
         ) -> Result<()> {
+            let origin = offset;
             let mut ghosts = scene
                 .ghosts
                 .iter()
@@ -2929,7 +2952,7 @@ impl InteractiveScene {
                 let node = &scene.nodes[index];
                 let definition = &node.definition;
                 while let Some(ghost) = ghosts.next_if(|ghost| ghost.order < definition.order) {
-                    output.push(ghost.node(scene.shift, scene.scale()));
+                    output.push(ghost.node(origin, s));
                 }
                 let first = output.len();
                 let moving = moving || node.moving() || matches!(node.extra, Extra::Anchor(_));
@@ -3186,11 +3209,12 @@ impl InteractiveScene {
                     keepsakes.kept.push((
                         index,
                         Bounds::new(x, y, width, height),
+                        origin,
                         output[first..].to_vec(),
                     ));
                 }
             }
-            output.extend(ghosts.map(|ghost| ghost.node(scene.shift, scene.scale())));
+            output.extend(ghosts.map(|ghost| ghost.node(origin, s)));
             Ok(())
         }
         let mut output = Vec::new();
@@ -4431,6 +4455,33 @@ mod tests {
         assert_eq!(scene.scene()?.quads(view).len(), 1);
         scene.apply(&[])?;
         assert!(scene.scene()?.paint_ops(view).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_node_grows_to_its_new_size_and_clips_its_contents_meanwhile() -> Result<()> {
+        let card = |height: u32| {
+            vec![
+                json!({"key":"card","kind":"group",
+                       "layout":{"width":40,"height":height,"overflow":"scroll"},
+                       "transitions":{"size":100,"easing":"linear"}}),
+                json!({"key":"row","parent":"card","kind":"rect","input":true,"color":[1,1,1,1],
+                       "layout":{"width":40,"height":60,"shrink":0}}),
+            ]
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&card(20))?;
+        assert!(!scene.is_active(), "the first size is there at once");
+        scene.apply(&card(60))?;
+        scene.advance(Seconds::new(0.05)?);
+        assert_eq!(scene.node_rect("card"), Some([0.0, 0.0, 40.0, 40.0]));
+        assert_eq!(scene.input_at(5.0, 35.0).as_deref(), Some("row"));
+        assert_eq!(scene.input_at(5.0, 45.0), None);
+        // Turning back halfway starts from the size it had reached.
+        scene.apply(&card(20))?;
+        assert_eq!(scene.node_rect("card"), Some([0.0, 0.0, 40.0, 40.0]));
+        scene.advance(Seconds::new(0.11)?);
+        assert_eq!(scene.node_rect("card"), Some([0.0, 0.0, 40.0, 20.0]));
+        assert!(!scene.is_active());
         Ok(())
     }
     #[test]

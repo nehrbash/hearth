@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     "key_capture",
     "transition_easing",
     "motion",
+    "size_motion",
     "within",
     "document",
 ];

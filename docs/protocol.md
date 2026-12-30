@@ -21,7 +21,7 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `document`, `layout`, `flow_order`, `image_source`, `image_tone`, `input_region`, `font`, `letter_spacing`, `context`,
+`path`, `document`, `layout`, `flow_order`, `image_source`, `image_tone`, `input_region`, `font`, `letter_spacing`, `context`, `motion`, `size_motion`,
 and `asset` when the renderer has an asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
@@ -81,7 +81,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `bounds` | Local `[x,y,width,height]`, default `[0,0,0,0]` |
 | `offset` | Translation `[x,y]`, default `[0,0]` |
 | `scale` | Drawn size, 0 to 2 about the centre of the node's bounds, children included; default 1. Hit testing ignores it, and it does not reach graphs or groups anchored to one (capability `motion`) |
-| `leave` | Milliseconds the node takes to fade where it was once a scene drops it but keeps its parent; default none. It takes no input meanwhile, and a node that returns under its key replaces it (capability `motion`) |
+| `leave` | Milliseconds the node takes to fade where it was, moving with its parent, once a scene drops it but keeps that parent; default none. It takes no input meanwhile, and a node that returns under its key replaces it (capability `motion`) |
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `markup`, `format`, `palette` | Source, syntax and colours of a `document` node; see Documents |
@@ -96,7 +96,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `state` | Producer-selected state name, default `""` |
 | `states` | Name-to-style map; styles may override `color`, `offset`, `scale` and, on a rect, `border`, which switches without a transition |
 | `transition_ms` | Default transition duration, 150 ms |
-| `transitions` | Optional per-property durations: `color`, `offset`, `scale` and `place`. `place`, default 0, glides the node to where a new scene's layout or `bounds` put it within the same parent. `easing` (`linear`, `in_cubic`, `out_cubic`, `in_out_cubic` or `out_back`, which overshoots) shapes all but the colour's (capabilities `transition_easing`, and `motion` for `scale`, `place` and `out_back`) |
+| `transitions` | Optional per-property durations: `color`, `offset`, `scale`, `place` and `size`. `place`, default 0, glides the node to where a new scene's layout or `bounds` put it within the same parent. `size`, default 0, grows or shrinks the node to its new width and height, a scrolling group's clip included; everything else is laid out for the final size at once, so give what moves a `place`. `easing` (`linear`, `in_cubic`, `out_cubic`, `in_out_cubic` or `out_back`, which overshoots) shapes all but the colour's (capabilities `transition_easing`, `motion` for `scale`, `place` and `out_back`, and `size_motion` for `size`) |
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
 | `source` | Optional `[x,y,w,h]` image-pixel crop of an image node; see Source rectangle. Requires the `image_source` capability |

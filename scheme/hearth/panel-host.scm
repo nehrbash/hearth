@@ -311,7 +311,12 @@
                (key (field root "key"))
                (style (node-set (node-set (field root "layout") "anchor" placement)
                                 "max_height" (max 0 (- height (* 2 gap)))))
-               (frame (map (lambda (node) (if (field node "parent") node (acons 'parent key node)))
+               ;; What fills the panel moves and grows as its root does.
+               (motion (let ((value (field root "transitions")))
+                         (if value `((transitions . ,value)) '())))
+               (frame (map (lambda (node)
+                             (append (if (field node "transitions") '() motion)
+                                     (if (field node "parent") node (acons 'parent key node))))
                            ((if merged? theme-merge-frame theme-frame) key width height))))
           (list->vector
             (append
@@ -323,7 +328,8 @@
                       ,@(if anchor '((input . #t)) '())
                       (color . #(0 0 0 0))
                       (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0)
-                                 (bottom . 0)))))
+                                 (bottom . 0)))
+                      ,@motion))
               frame))))))
 
 ;;; Worker specs from DIR/workers.json
