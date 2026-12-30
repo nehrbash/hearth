@@ -45,6 +45,11 @@ and anything off the output clipped. `width` and `offset` are logical pixels;
 `outputs` limits the overlay to those outputs. A broken overlay is logged once
 and skipped. Changes to the list need a restart of the painter.
 
+`tone`, a path that may start with `~/`, names a JSON file with the tone that
+recolours the image, as an image node takes it:
+`{"shade": [r, g, b], "light": [r, g, b], "strength": 0.4}`. The painter follows
+the file; without it, or while it holds `null`, the image keeps its own colours.
+
 ## Video
 
 `--video-settings FILE` follows a JSON file and `--video-pointer POINTER` (a

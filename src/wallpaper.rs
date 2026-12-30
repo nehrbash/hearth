@@ -2,7 +2,11 @@
 
 pub mod video;
 
-use crate::config::OverlayEdge;
+use crate::{
+    config::OverlayEdge,
+    graph::{to_linear, to_srgb},
+    scene::Tone,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -172,6 +176,28 @@ pub fn overlay_args(image: &Path, width: u32, height: u32) -> Vec<String> {
 
 pub fn render_overlay(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> {
     convert_rgba(image, overlay_args(image, width, height), width, height)
+}
+
+/// The tone in `file`; none where it is missing, `null` or malformed.
+pub fn read_tone(file: &Path) -> Option<Tone> {
+    let text = fs::read(file).ok()?;
+    serde_json::from_slice::<Option<Tone>>(&text)
+        .ok()?
+        .filter(Tone::valid)
+}
+
+/// Recolours straight-alpha RGBA `pixels`.
+pub fn recolour(pixels: &mut [u8], tone: &Tone) {
+    let linear: [f32; 256] = std::array::from_fn(|byte| to_linear(byte as u8));
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            continue;
+        }
+        let color = tone.apply(std::array::from_fn(|i| linear[usize::from(pixel[i])]));
+        for (channel, value) in pixel.iter_mut().zip(color) {
+            *channel = to_srgb(value);
+        }
+    }
 }
 
 /// Device x of an overlay `width` pixels wide, `offset` pixels in from its edge.
@@ -358,6 +384,23 @@ mod tests {
         let mut clear = vec![0; 4];
         blend_over(&mut clear, 1, &[255, 255, 255, 128], 1, 0);
         assert_eq!(clear, [128; 4]);
+    }
+
+    #[test]
+    fn recolours_bark_at_its_own_brightness() {
+        let mut tone = Tone {
+            shade: [0.0, 0.0, 1.0],
+            light: [1.0, 0.0, 0.0],
+            strength: 1.0,
+        };
+        let mut pixels = [40, 40, 40, 128, 90, 60, 30, 0];
+        recolour(&mut pixels, &tone);
+        assert!(pixels[2] > 100 && pixels[0] < 40 && pixels[3] == 128);
+        assert_eq!(pixels[4..], [90, 60, 30, 0]);
+        tone.strength = 0.0;
+        let mut same = [90, 60, 30, 255];
+        recolour(&mut same, &tone);
+        assert_eq!(same, [90, 60, 30, 255]);
     }
 
     #[test]

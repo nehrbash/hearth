@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use hearth::{
     config::Overlay,
+    scene::Tone,
     wallpaper::{self, video},
 };
 use smithay_client_toolkit::{
@@ -111,7 +112,7 @@ struct Surface {
     /// A video plays here: the surface is on the bottom layer, clear but for
     /// the overlays.
     video: bool,
-    drawn: Option<(Option<PathBuf>, u32, u32, bool)>,
+    drawn: Option<Drawn>,
     /// The image of `drawn`, which a running fade ends on.
     shown: Option<Vec<u8>>,
     fade: Option<Fade>,
@@ -122,6 +123,15 @@ struct Surface {
 struct Fade {
     from: Vec<u8>,
     started: Instant,
+}
+
+#[derive(PartialEq)]
+struct Drawn {
+    selection: Option<PathBuf>,
+    tones: Vec<Option<Tone>>,
+    width: u32,
+    height: u32,
+    video: bool,
 }
 
 struct Wallpapers {
@@ -135,20 +145,32 @@ struct Wallpapers {
     selection: Option<PathBuf>,
     /// A slot empties once its overlay fails, so it is reported only once.
     overlays: Vec<Option<Overlay>>,
+    /// The tone of each overlay.
+    tones: Vec<Option<Tone>>,
     transition: Duration,
     qh: QueueHandle<Self>,
+}
+
+fn read_tones(overlays: &[Option<Overlay>]) -> Vec<Option<Tone>> {
+    overlays
+        .iter()
+        .map(|slot| wallpaper::read_tone(slot.as_ref()?.tone.as_deref()?))
+        .collect()
 }
 
 impl Wallpapers {
     fn composite(&mut self, pixels: &mut [u8], output: Option<&str>, size: (u32, u32), scale: u32) {
         let (width, height) = size;
-        for slot in &mut self.overlays {
+        for (slot, tone) in self.overlays.iter_mut().zip(&self.tones) {
             let Some(overlay) = slot.as_ref().filter(|overlay| overlay.covers(output)) else {
                 continue;
             };
             let overlay_width = overlay.width * scale;
             match wallpaper::render_overlay(&overlay.image, overlay_width, height) {
-                Ok(art) => {
+                Ok(mut art) => {
+                    if let Some(tone) = tone {
+                        wallpaper::recolour(&mut art, tone);
+                    }
                     let x = wallpaper::overlay_x(
                         overlay.edge,
                         i64::from(overlay.offset) * i64::from(scale),
@@ -221,7 +243,13 @@ impl Wallpapers {
         let (width, height) = (surface.size.0 * scale, surface.size.1 * scale);
         let video = surface.video;
         let selection = selection.filter(|_| !video);
-        let target = (selection.clone(), width, height, video);
+        let target = Drawn {
+            selection: selection.clone(),
+            tones: self.tones.clone(),
+            width,
+            height,
+            video,
+        };
         if surface.drawn.as_ref() == Some(&target) {
             return;
         }
@@ -248,11 +276,12 @@ impl Wallpapers {
         };
         let from = match (&surface.drawn, &surface.shown) {
             _ if transition.is_zero() || video => None,
-            (Some((.., true)), _) => None,
+            (Some(Drawn { video: true, .. }), _) => None,
             // The first image fades in from the background colour.
             (None, _) => selection.is_some().then(|| wallpaper::fill(width, height)),
-            (Some((previous, ..)), Some(shown))
-                if *previous != selection && shown.len() == pixels.len() =>
+            (Some(previous), Some(shown))
+                if (previous.selection != selection || previous.tones != self.tones)
+                    && shown.len() == pixels.len() =>
             {
                 Some(match &surface.fade {
                     Some(fade) => {
@@ -281,7 +310,8 @@ impl Wallpapers {
         let Some(surface) = self.surfaces.get_mut(index) else {
             return;
         };
-        let (Some(shown), Some((_, width, height, _))) = (&surface.shown, &surface.drawn) else {
+        let (Some(shown), Some(Drawn { width, height, .. })) = (&surface.shown, &surface.drawn)
+        else {
             return;
         };
         let (width, height) = (*width, *height);
@@ -542,7 +572,7 @@ fn run(selection_file: &Path, flags: Flags) -> Result<()> {
         transition,
         video: mut source,
     } = flags;
-    let overlays = overlays
+    let overlays: Vec<_> = overlays
         .into_iter()
         .map(|overlay| {
             overlay
@@ -565,6 +595,7 @@ fn run(selection_file: &Path, flags: Flags) -> Result<()> {
         pool,
         surfaces: Vec::new(),
         selection: current(selection_file),
+        tones: read_tones(&overlays),
         overlays,
         transition,
         qh: qh.clone(),
@@ -585,8 +616,10 @@ fn run(selection_file: &Path, flags: Flags) -> Result<()> {
     loop {
         events.dispatch_pending(&mut state)?;
         let selection = current(selection_file);
-        if selection != state.selection {
+        let tones = read_tones(&state.overlays);
+        if selection != state.selection || tones != state.tones {
             state.selection = selection;
+            state.tones = tones;
             state.draw_all();
         }
         if let Some(source) = &mut source {

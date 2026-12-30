@@ -111,6 +111,26 @@ impl Tone {
             .chain([&self.strength])
             .all(|v| (0.0..=1.0).contains(v))
     }
+
+    /// The linear `color` as `shaders/image.wgsl` recolours a pixel of it.
+    pub(crate) fn apply(&self, color: [f32; 3]) -> [f32; 3] {
+        let luminance = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let level = luminance(&color);
+        let at = ((level - 0.03) / 0.32).clamp(0.0, 1.0);
+        let blend = at * at * (3.0 - 2.0 * at);
+        let shade = luminance(&self.shade).max(1e-4);
+        let light = luminance(&self.light).max(1e-4);
+        let clipped: [f32; 3] = std::array::from_fn(|i| {
+            let hue = self.shade[i] / shade * (1.0 - blend) + self.light[i] / light * blend;
+            (level * hue).min(1.0)
+        });
+        let lost = level - luminance(&clipped);
+        let white = lost.max(0.0) / (1.0 - level + lost).max(1e-4);
+        std::array::from_fn(|i| {
+            let target = clipped[i] + (1.0 - clipped[i]) * white;
+            color[i] + (target - color[i]) * self.strength
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

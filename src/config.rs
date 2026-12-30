@@ -525,6 +525,8 @@ pub struct Overlay {
     pub width: u32,
     /// Output names; every output when absent.
     pub outputs: Option<Vec<String>>,
+    /// A file holding the tone to recolour the image with, followed as it changes.
+    pub tone: Option<PathBuf>,
 }
 
 impl Overlay {
@@ -544,6 +546,8 @@ struct RawOverlay {
     width: u32,
     #[serde(default)]
     outputs: Option<Vec<String>>,
+    #[serde(default)]
+    tone: Option<String>,
 }
 
 impl RawOverlay {
@@ -566,12 +570,22 @@ impl RawOverlay {
             (-MAX_OVERLAY_OFFSET..=MAX_OVERLAY_OFFSET).contains(&self.offset),
             "offset must be within {MAX_OVERLAY_OFFSET}"
         );
+        let tone = self
+            .tone
+            .map(|tone| match tone.strip_prefix("~/") {
+                Some(rest) => std::env::var_os("HOME")
+                    .map(|home| Path::new(&home).join(rest))
+                    .context("tone needs HOME"),
+                None => Ok(root.join(tone)),
+            })
+            .transpose()?;
         Ok(Overlay {
             image: root.join(image),
             edge: self.edge,
             offset: self.offset,
             width: self.width,
             outputs: self.outputs,
+            tone,
         })
     }
 }
@@ -655,7 +669,7 @@ mod tests {
         let value = json!([
             {"image": "assets/a.png", "edge": "left", "offset": -63, "width": 359},
             {"image": "b.png", "edge": "right", "offset": 4, "width": 10,
-             "outputs": ["DP-3"]},
+             "outputs": ["DP-3"], "tone": "/state/tone.json"},
             {"image": "/etc/a.png", "edge": "left", "offset": 0, "width": 1},
             {"image": "assets/../../a.png", "edge": "left", "offset": 0, "width": 1},
             {"image": "a.png", "edge": "top", "offset": 0, "width": 1},
@@ -670,6 +684,7 @@ mod tests {
         assert!(first.covers(Some("DP-4")) && first.covers(None));
         let second = parsed[1].as_ref().ok().context("second")?;
         assert_eq!(second.edge, OverlayEdge::Right);
+        assert_eq!(second.tone.as_deref(), Some(Path::new("/state/tone.json")));
         assert!(second.covers(Some("DP-3")) && !second.covers(Some("DP-4")));
         Ok(())
     }
