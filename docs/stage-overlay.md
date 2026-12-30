@@ -8,7 +8,7 @@ protocol, input events and suspension are in [protocol.md](protocol.md).
 ```
 hearth --stage [--ui-socket S] [--channel stage] [--stage-control C] [--monitor NAME] [--stage-visible | --stage-show-with-scene] [--stage-escape-status]
 hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket C] [--output NAME] [--token T] [--png PATH] [--inline [--crops JSON]]
-hearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N]
+hearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--tooltip KEY]
 ```
 
 Defaults: `S=$XDG_RUNTIME_DIR/hearth/stage.sock`, `C=$XDG_RUNTIME_DIR/hearth/stage-control.sock`.

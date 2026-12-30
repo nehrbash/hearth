@@ -3250,16 +3250,17 @@ pub fn run(options: StageOptions) -> Result<bool> {
 
 /// Offline render of v2 keyed nodes to a PNG, for smoke tests without a compositor.
 pub fn snapshot_nodes(nodes: &[Value], size: (u32, u32), scale: f32, path: &Path) -> Result<Value> {
-    snapshot_scrolled(nodes, size, scale, &[], None, path)
+    snapshot_scrolled(nodes, size, scale, &[], None, None, path)
 }
 
-/// [`snapshot_nodes`] with scroll containers moved to `(key, pixels)` offsets first and
-/// asset images read from `assets`.
+/// [`snapshot_nodes`] with scroll containers moved to `(key, pixels)` offsets first, the
+/// label of the node `tooltip` showing and asset images read from `assets`.
 pub fn snapshot_scrolled(
     nodes: &[Value],
     size: (u32, u32),
     scale: f32,
     scrolls: &[(String, f32)],
+    tooltip: Option<&str>,
     assets: Option<Arc<AssetRoots>>,
     path: &Path,
 ) -> Result<Value> {
@@ -3292,6 +3293,10 @@ pub fn snapshot_scrolled(
             scene.scroll_to(key, *pixels),
             "No scroll container {key} in the nodes"
         );
+    }
+    scene.set_room([size.0 as f32, size.1 as f32]);
+    if let Some(key) = tooltip {
+        ensure!(scene.show_tooltip(key), "No tooltip on {key} in the nodes");
     }
     let (width, height) = physical(size, scale);
     let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;

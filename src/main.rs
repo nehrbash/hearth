@@ -25,6 +25,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     let mut crops = None::<Value>;
     let mut token = None::<String>;
     let mut scrolls = Vec::<(String, f32)>::new();
+    let mut tooltip = None::<String>;
     let mut config = None::<PathBuf>;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -47,6 +48,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
                     .context("--scroll requires KEY=PIXELS")?;
                 scrolls.push((key.to_owned(), pixels.parse()?));
             }
+            "--tooltip" => tooltip = Some(args.next().context("--tooltip requires a node KEY")?),
             "--scale" => scale = args.next().context("--scale requires 1..4")?.parse()?,
             "--size" => {
                 let value = args.next().context("--size requires WIDTHxHEIGHT")?;
@@ -91,12 +93,21 @@ fn stage_command(args: Vec<String>) -> Result<()> {
         };
         println!(
             "{}",
-            snapshot_scrolled(list, size, scale, &scrolls, assets, &out)?
+            snapshot_scrolled(
+                list,
+                size,
+                scale,
+                &scrolls,
+                tooltip.as_deref(),
+                assets,
+                &out
+            )?
         );
         return Ok(());
     }
     anyhow::ensure!(config.is_none(), "--config requires snapshot");
     anyhow::ensure!(scrolls.is_empty(), "--scroll requires snapshot");
+    anyhow::ensure!(tooltip.is_none(), "--tooltip requires snapshot");
     anyhow::ensure!(positional.is_empty(), "{STAGE_USAGE}");
     let mut message = json!({"command": action});
     if let Some(output) = output {
@@ -125,7 +136,7 @@ fn stage_command(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]... [--config DIR]";
+const STAGE_USAGE: &str = "hearth stage show|hide|toggle|suspend|resume|status|inspect [--socket PATH] [--output NAME] [--token TOKEN] [--png PATH] [--inline [--crops '[{\"zone\":ID,\"rect\":[X,Y,W,H]}]']]\nhearth stage snapshot NODES.json OUT.png [--size WxH] [--scale N] [--scroll KEY=PIXELS]... [--tooltip KEY] [--config DIR]";
 
 /// Removes `--config DIR` from `args`.
 fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {

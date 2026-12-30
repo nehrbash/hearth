@@ -21,7 +21,7 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `document`, `layout`, `flow_order`, `image_source`, `image_tone`, `input_region`, `font`, `letter_spacing`, `context`, `motion`, `size_motion`,
+`path`, `document`, `layout`, `flow_order`, `image_source`, `image_tone`, `input_region`, `font`, `letter_spacing`, `context`, `motion`, `size_motion`, `tooltip`,
 and `asset` when the renderer has an asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
@@ -91,6 +91,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `input` | `true`, `false`, `"auto"`, `"press"`, `"block"`, `"wheel"` or `"none"`, default `false`. `true` enables hit testing; `false` and `"auto"` do not, though a scrolling group still takes the wheel. `"press"` reports only `press`, without hover, focus or activation (capability `carry`). `"block"` takes pointer events from what is beneath without reporting them. `"wheel"` reports only `scroll` events. `"none"` passes all pointer input through, even a scrolling group's wheel. `"press"`, `"block"` and `"wheel"` are rejected on path nodes. Producers using `"block"`, `"wheel"` or `"none"` list `input_region` in `required_capabilities` |
 | `carry` | `{"nodes":[KEY…],"x":[MIN,MAX],"y":[MIN,MAX],"serial":N}` on an input node: while it is dragged the renderer moves those nodes with the pointer, within that travel, and sends no `drag` events. After `release` they stay put until a scene changes `serial` or drops `carry`; `cancel` returns them at once (capability `carry`) |
 | `input_role` | `generic` (default) or `button`; buttons receive Space as `keypress` instead of text |
+| `tooltip` | Label an input node, other than a graph or document, shows below itself (above without room) after the pointer rests on it for half a second or Tab reaches it: `{"text"}`, at most 512 bytes, and optionally `color`, `background`, `border`, `radius`, `font_size` and `font_family`. A press, a scroll or leaving hides it. It takes no input and may cover what surrounds the panel, but stays on the surface (capability `tooltip`) |
 | `autofocus` | Request initial keyboard focus for an input node, default false; at most one per channel |
 | `clipboard_text` | Current selection of an input node, capped at 256 KiB; native Ctrl+C copies it and Ctrl+X copies then sends `keypress` named `Cut` |
 | `state` | Producer-selected state name, default `""` |

@@ -40,6 +40,7 @@ pub mod shader_node;
 pub mod shape_render;
 pub mod spectrum;
 pub mod tasks;
+pub mod tooltip;
 pub mod toplevel_capture;
 pub mod upower;
 

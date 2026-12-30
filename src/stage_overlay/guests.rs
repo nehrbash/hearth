@@ -205,6 +205,9 @@ fn rooted([x, y, width, height]: [f32; 4], edge: Option<Edge>) -> [f32; 4] {
 pub(super) fn compose(views: &mut [View], size: [f32; 2]) -> Result<Scene> {
     let mut blobs = BTreeMap::<String, Vec<([f32; 4], f32)>>::new();
     let mut layers = Vec::new();
+    for view in views.iter_mut() {
+        view.interactive.set_room(size);
+    }
     for view in views.iter_mut().skip(1) {
         let Some(guest) = &view.guest else {
             continue;

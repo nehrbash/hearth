@@ -13,7 +13,8 @@ use crate::{
     shape_render::{
         Blob, BlobRect, BlobSpec, CurveWire, Gradient, MAX_BLOB_RECTS, MAX_CURVES, Shape,
     },
-    text::{Font, Label, Overflow},
+    text::{Font, Label, Overflow, optical_weight},
+    tooltip::{self, Tooltip},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -866,6 +867,8 @@ struct Definition {
     #[serde(default)]
     input_role: InputRole,
     #[serde(default)]
+    tooltip: Option<Tooltip>,
+    #[serde(default)]
     autofocus: bool,
     #[serde(default)]
     clipboard_text: Option<String>,
@@ -898,20 +901,8 @@ impl Definition {
         let default = Font::default();
         Font {
             family: self.font_family.as_deref().unwrap_or(default.family),
-            weight: self.optical_weight(self.font_weight.unwrap_or(default.weight)),
+            weight: optical_weight(self.color, self.font_weight.unwrap_or(default.weight)),
             letter_spacing: self.letter_spacing,
-        }
-    }
-
-    /// Blending in linear light thins dark glyphs and thickens light ones, so opaque dark
-    /// text takes a heavier face to look as bold as light text of the same weight.
-    fn optical_weight(&self, weight: u16) -> u16 {
-        let [r, g, b, a] = self.color;
-        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if a == 1.0 && luminance < 0.1 {
-            weight.max((weight + 200).min(700))
-        } else {
-            weight
         }
     }
 }
@@ -947,7 +938,11 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
     let (mut rgba_bytes, mut png_bytes, mut asset_bytes) = (0usize, 0usize, 0usize);
     let mut unique_images = HashSet::new();
     let mut assets: HashMap<String, AssetRef> = HashMap::new();
-    let mut rendered = 0usize;
+    let mut rendered = if nodes.iter().any(|node| node.tooltip.is_some()) {
+        tooltip::SCENE_NODES
+    } else {
+        0
+    };
     let mut extras = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         let extra = parse_extra(&node.kind, &values[index])
@@ -1001,6 +996,16 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
             "node {}: bounds must be positive",
             node.key
         );
+        if let Some(tooltip) = &node.tooltip {
+            ensure!(
+                node.input.activates() && !matches!(node.kind, Kind::Graph | Kind::Document),
+                "node {}: tooltip needs an input node other than a graph or document",
+                node.key
+            );
+            tooltip
+                .validate()
+                .map_err(|error| anyhow::anyhow!("node {}: {error:#}", node.key))?;
+        }
         ensure!(
             !node.autofocus || node.input.activates(),
             "Autofocus requires an input node"
@@ -1804,6 +1809,11 @@ pub struct InteractiveScene {
     carried: Option<Carried>,
     /// Dropped nodes still fading, by ascending order.
     ghosts: Vec<Ghost>,
+    tip: Option<tooltip::Shown>,
+    /// When the pointer last left a node whose label was showing.
+    tip_left: Option<f32>,
+    /// The surface's logical size, which labels stay inside.
+    room: Option<[f32; 2]>,
 }
 
 /// When a shader node appeared and where its progress is.
@@ -2097,6 +2107,10 @@ impl InteractiveScene {
         self.sync_programs();
         self.hover = hover;
         self.pressed = pressed;
+        self.tip = self
+            .tip
+            .take()
+            .filter(|tip| self.tooltip(&tip.key).is_some());
         if let Some(carried) = self.carried.take() {
             let kept = self
                 .carry_of(&carried.handle)
@@ -2257,6 +2271,7 @@ impl InteractiveScene {
     fn busy(&self) -> bool {
         self.nodes.iter().any(Retained::active)
             || !self.ghosts.is_empty()
+            || self.tip.as_ref().is_some_and(tooltip::Shown::fading)
             || self.graphs.values().any(Graph::busy)
             || self
                 .programs
@@ -2264,7 +2279,8 @@ impl InteractiveScene {
                 .any(|p| p.progress.active(self.clock))
     }
 
-    /// When only the idle sway or a shader clock is running, the interval to draw at.
+    /// When only the idle sway, a shader clock or a tooltip's delay is running, how long
+    /// until the next frame is due.
     pub fn idle_interval(&self) -> Option<std::time::Duration> {
         if self.busy() {
             return None;
@@ -2274,7 +2290,55 @@ impl InteractiveScene {
         } else {
             self.shader_fps().min(IDLE_FPS)
         };
-        (fps > 0.0).then(|| std::time::Duration::from_secs_f32(1.0 / fps.max(1.0)))
+        let frame = (fps > 0.0).then(|| 1.0 / fps.max(1.0));
+        let tip = self.tip.as_ref().and_then(tooltip::Shown::waiting);
+        frame
+            .into_iter()
+            .chain(tip)
+            .reduce(f32::min)
+            .map(std::time::Duration::from_secs_f32)
+    }
+
+    fn tooltip(&self, key: &str) -> Option<&Tooltip> {
+        self.nodes
+            .iter()
+            .find(|node| node.definition.key == key)?
+            .definition
+            .tooltip
+            .as_ref()
+    }
+    /// Whether a label was showing.
+    fn hide_tip(&mut self) -> bool {
+        let shown = self.tip.take().is_some_and(|tip| tip.waiting().is_none());
+        self.dirty |= shown;
+        shown
+    }
+    /// Replaces the label with that of `key`, if it has one.
+    fn arm_tip(&mut self, key: Option<String>) {
+        if self.hide_tip() {
+            self.tip_left = Some(self.clock);
+        }
+        if let Some(key) = key.filter(|key| self.tooltip(key).is_some()) {
+            let warm = self
+                .tip_left
+                .is_some_and(|at| self.clock - at < tooltip::WARM);
+            self.tip = Some(tooltip::Shown::new(key, warm));
+            // The host learns from its next frame when the label is due.
+            self.dirty = true;
+        }
+    }
+    /// Shows the label of `key` at once; false when it has none.
+    pub fn show_tooltip(&mut self, key: &str) -> bool {
+        let known = self.tooltip(key).is_some();
+        if known {
+            self.tip = Some(tooltip::Shown::settled(key.to_owned()));
+            self.dirty = true;
+        }
+        known
+    }
+    /// Tells the scene its surface's logical size.
+    pub fn set_room(&mut self, size: [f32; 2]) {
+        self.room = Some(size);
     }
 
     /// Reports since the last call, by graph node key.
@@ -2615,6 +2679,7 @@ impl InteractiveScene {
         let key = keys[next].clone();
         let events = self.move_focus(Some(key.clone()));
         self.reveal(&key);
+        self.arm_tip(Some(key));
         events
     }
     /// Scrolls every scrolling ancestor of `key` by the least distance that brings the node
@@ -2674,6 +2739,7 @@ impl InteractiveScene {
         }
     }
     pub fn blur(&mut self) -> Vec<InputEvent> {
+        self.hide_tip();
         self.move_focus(None)
     }
     pub fn advance(&mut self, delta: Seconds) -> FrameChange {
@@ -2693,6 +2759,9 @@ impl InteractiveScene {
         self.ghosts.retain(|ghost| ghost.opacity.is_active());
         let step = delta.get() as f32;
         self.clock += step;
+        if let Some(tip) = &mut self.tip {
+            changed |= tip.advance(step);
+        }
         for graph in self.graphs.values_mut() {
             let moving = graph.busy() || graph.idling();
             graph.advance(step, self.assets.as_deref());
@@ -2778,6 +2847,7 @@ impl InteractiveScene {
                 self.scrolled
                     .insert(self.nodes[index].definition.key.clone(), next);
                 self.dirty = true;
+                self.hide_tip();
                 return true;
             }
         }
@@ -2903,7 +2973,18 @@ impl InteractiveScene {
         rects
     }
     pub fn scene(&self) -> Result<Scene> {
-        Scene::new(self.painted(&mut Keepsakes::default())?)
+        let mut nodes = self.painted(&mut Keepsakes::default())?;
+        nodes.extend(self.label().into_iter().flatten());
+        Scene::new(nodes)
+    }
+    /// The tooltip showing now.
+    fn label(&self) -> Option<[Node; tooltip::SCENE_NODES]> {
+        let tip = self.tip.as_ref().filter(|tip| tip.waiting().is_none())?;
+        let anchor = self.node_rect(&tip.key)?;
+        Some(
+            self.tooltip(&tip.key)?
+                .paint(anchor, self.room, self.scale(), tip.opacity()),
+        )
     }
 
     /// The scene moved by `offset`, cut to `clip` and faded as one group, for sliding a whole
@@ -3449,6 +3530,12 @@ impl InteractiveScene {
         {
             self.start_carry(&key, [x, y]);
         }
+        if kind == PointerKind::Press {
+            self.hide_tip();
+        } else if self.hover != over {
+            let key = self.hover.clone().filter(|_| self.pressed.is_none());
+            self.arm_tip(key);
+        }
         if let Some(target) = focus_target {
             events.extend(self.move_focus(target));
         }
@@ -3506,6 +3593,7 @@ impl InteractiveScene {
                 key: previous,
                 event: "hover_leave".into(),
             });
+            self.arm_tip(None);
             let result = self.retarget_states();
             debug_assert!(result.is_ok());
         }
@@ -4008,6 +4096,42 @@ mod tests {
         );
         scene.advance(Seconds::new(0.1)?);
         assert_eq!(first(&scene).bounds.y, 2.0);
+        Ok(())
+    }
+    #[test]
+    fn a_tooltip_waits_for_the_pointer_to_rest_and_goes_on_press() -> Result<()> {
+        let tipped = |key: &str, x: i32| {
+            json!({"key":key,"kind":"rect","bounds":[x,0,40,40],"input":true,
+                   "tooltip":{"text":key}})
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[tipped("a", 0), tipped("b", 50)])?;
+        scene.take_damage();
+        scene.pointer(PointerKind::Move, 20.0, 20.0);
+        assert!(scene.take_damage(), "a frame schedules the wait");
+        let wait = scene.idle_interval().expect("due later").as_secs_f64();
+        assert!(scene.label().is_none());
+        scene.advance(Seconds::new(wait + 0.001)?);
+        assert!(
+            scene.is_active() && scene.idle_interval().is_none(),
+            "fades"
+        );
+        scene.advance(Seconds::new(0.2)?);
+        assert!(scene.label().is_some());
+        assert!(!scene.is_active(), "a shown label costs no frames");
+
+        scene.pointer(PointerKind::Move, 70.0, 20.0);
+        assert!(scene.label().is_some(), "the next is immediate");
+        scene.pointer(PointerKind::Press, 70.0, 20.0);
+        scene.pointer(PointerKind::Release, 70.0, 20.0);
+        scene.advance(Seconds::new(2.0)?);
+        assert!(scene.label().is_none(), "a click dismisses it");
+
+        scene.focus_cycle(false);
+        scene.advance(Seconds::new(2.0)?);
+        assert!(scene.label().is_some(), "Tab shows it too");
+        let loose = json!({"key":"x","kind":"rect","tooltip":{"text":"x"}});
+        assert!(scene.apply(&[loose]).is_err());
         Ok(())
     }
     #[test]

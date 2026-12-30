@@ -546,6 +546,17 @@ pub(crate) fn raster_line(label: &Label) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
+/// Blending in linear light thins dark glyphs and thickens light ones, so opaque dark
+/// text takes a heavier face to look as bold as light text of the same weight.
+pub fn optical_weight([r, g, b, a]: [f32; 4], weight: u16) -> u16 {
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if a == 1.0 && luminance < 0.1 {
+        weight.max((weight + 200).min(700))
+    } else {
+        weight
+    }
+}
+
 /// `[width, height]` of `text` as an unclipped `Label` would draw it, in `font_size` units.
 /// `Wrap` breaks lines at `width`; other overflows measure their first line, unbroken.
 pub fn measure(

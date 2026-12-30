@@ -1688,6 +1688,8 @@ impl App {
         self.last_frame = Some(now);
         if let Some(interactive) = &mut self.interactive {
             interactive.advance(Seconds::new(delta)?);
+            let scale = interactive.scale();
+            interactive.set_room([self.config.width, self.config.height].map(|v| v as f32 / scale));
             self.scene = Some(interactive.scene()?);
         }
         // Nodes that take input may have moved since the scene was applied.
