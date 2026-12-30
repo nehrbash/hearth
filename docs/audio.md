@@ -17,6 +17,9 @@ guile -L scheme scheme/audio-ui.scm RENDERER_SOCKET target/debug/hearth-audio
 
 The Outputs, Inputs and Applications tabs have explicit overflow paging.
 
+`hearth-spectrum --bands N --channels 1|2 --fps N` listens to the default output and
+prints `0;512;1000;` whenever its loudness by pitch changes, for sound visualisers.
+
 Use `--once` for one observation and `--remote SOCKET` for a specific PipeWire
 remote. Tests always select a private daemon with synthetic nodes. Starting an
 observer does not change volume, mute, defaults or stream routing.
