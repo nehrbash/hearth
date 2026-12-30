@@ -441,7 +441,7 @@
     workers))
 
 ;; Reported once and naming only a key, so one from an older scene still counts.
-(define lasting-events '("hover_enter" "hover_leave" "scroll"))
+(define lasting-events '("hover_enter" "hover_leave" "scroll" "leave"))
 (define gestures '("press" "activate" "context"))
 ;; These continue a press that was accepted, and usually cause the redraw they outrun.
 (define continuations '("drag" "release" "cancel"))
@@ -598,6 +598,9 @@
                        (when (safe-callback
                               (lambda ()
                                 (cond
+                                  ((equal? (field message "event") "leave")
+                                   (let ((depart! (hook 'panel-leave! #f)))
+                                     (if depart! (depart! model) (set! dismissed? #t))))
                                   ((equal? (field message "key") "panel-body") #f)
                                   ((equal? (field message "key") "panel-dismiss")
                                    (when (equal? (field message "event") "activate")

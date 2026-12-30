@@ -17,7 +17,7 @@
 ;;   panel-message! MODEL WORKER MESSAGE SEND!, panel-activate! MODEL KEY SEND!,
 ;;   panel-input! MODEL MESSAGE CHANNEL EPOCH APPLIED SEQ SEND!,
 ;;   panel-worker-specs MODEL, panel-start! MODEL SEND!,
-;;   panel-viewport! MODEL WIDTH HEIGHT,
+;;   panel-viewport! MODEL WIDTH HEIGHT, panel-leave! MODEL,
 ;;   panel-input-stale? MODEL MESSAGE               (all optional)
 
 (define-record-type <panel>

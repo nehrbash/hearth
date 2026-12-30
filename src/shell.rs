@@ -252,7 +252,8 @@ fn focused_output() -> Option<String> {
 }
 
 /// The control socket of one hosted panel, so its clients need not know where it is drawn.
-/// `hide` ends this process, whose controller then leaves the host.
+/// `hide` ends this process, whose controller then leaves the host; a panel that draws its
+/// own way out ends it once that is done.
 pub(crate) struct Relay(PathBuf);
 
 impl Relay {
@@ -288,12 +289,15 @@ fn answer(mut client: UnixStream, host: &Path, guest: &str) -> Result<()> {
         .take(MAX_REQUEST)
         .read_line(&mut line)?;
     let request = serde_json::from_str::<Value>(&line).context("Request must be one JSON line");
-    let hides = request
+    let mut hides = request
         .as_ref()
         .is_ok_and(|request| matches!(request["command"].as_str(), Some("hide" | "toggle")));
     let reply = request
         .and_then(|mut request| {
             if hides {
+                let hide = json!({"command":"hide","guest":guest});
+                hides = !stage_overlay::request(host, &hide)
+                    .is_ok_and(|status| status["leaving"] == true);
                 return Ok(json!({"ok":true,"visible":false}));
             }
             request

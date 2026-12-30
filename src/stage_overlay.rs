@@ -3171,6 +3171,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
         }
         stage.fire_repeats();
         stage.tick_idle();
+        stage.close_overdue_guests();
         let Some(guard) = events.prepare_read() else {
             continue;
         };
@@ -3221,6 +3222,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
             .deadline()
             .into_iter()
             .chain(stage.idle_deadline)
+            .chain(stage.leave_deadline())
             .min();
         let timeout = deadline.map_or(-1, |at| {
             at.saturating_duration_since(Instant::now())

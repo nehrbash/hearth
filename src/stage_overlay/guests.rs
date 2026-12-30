@@ -1,6 +1,10 @@
 //! Guest panels of a host stage: which view gets an event, and how the views become one frame.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -20,6 +24,9 @@ use crate::{
     wayland::Edge,
 };
 
+/// How long a guest that draws its own way out may take before it is closed regardless.
+const LEAVE_LIMIT: Duration = Duration::from_secs(2);
+
 /// One channel's scene on the surface.
 pub(super) struct View {
     id: u64,
@@ -37,11 +44,13 @@ struct Guest {
     reveal: Option<Reveal>,
     motion: Motion,
     suspended: Option<String>,
+    /// When the guest was asked to leave.
+    asked: Option<Instant>,
 }
 
 impl Guest {
     fn usable(&self) -> bool {
-        !self.motion.closing() && self.suspended.is_none()
+        !self.motion.closing() && self.suspended.is_none() && self.asked.is_none()
     }
 }
 
@@ -139,6 +148,16 @@ impl View {
             .and_then(|data| data.get("keyboard"))
             .and_then(Value::as_str)
             == Some("shared")
+    }
+
+    /// Whether it draws its own way out.
+    fn takes_leave(&self) -> bool {
+        self.data().is_some_and(|data| data["leave"] == true)
+    }
+
+    fn leave_deadline(&self) -> Option<Instant> {
+        let guest = self.guest.as_ref().filter(|_| !self.closing())?;
+        guest.asked.map(|asked| asked + LEAVE_LIMIT)
     }
 }
 
@@ -384,6 +403,7 @@ impl Stage {
                         reveal,
                         motion: Motion::open(),
                         suspended: None,
+                        asked: None,
                     });
                     self.send_viewport_to(index);
                 }
@@ -429,11 +449,59 @@ impl Stage {
         }
     }
 
+    /// Closes a guest, or asks one that draws its own way out to go; asking twice closes it.
     pub(super) fn close_guest(&mut self, index: usize) {
+        if self.ask_to_leave(index) {
+            self.apply_input_region();
+            return;
+        }
         self.begin_close(index);
         self.last_frame = Some(std::time::Instant::now());
         self.apply_input_region();
         self.draw();
+    }
+
+    fn ask_to_leave(&mut self, index: usize) -> bool {
+        let view = &self.views[index];
+        let asked = view
+            .guest
+            .as_ref()
+            .is_some_and(|guest| guest.asked.is_some());
+        let Some(state) = view.live_state().filter(|_| view.takes_leave() && !asked) else {
+            return false;
+        };
+        let sent = self.channel_listener.send_input_event(
+            state,
+            // The channel delivers input only to a node it holds.
+            state
+                .nodes
+                .first()
+                .and_then(|node| node["key"].as_str())
+                .unwrap_or_default(),
+            "leave",
+            (0.0, 0.0),
+            &json!({}),
+        );
+        if let Some(guest) = self.views[index].guest.as_mut().filter(|_| sent) {
+            guest.asked = Some(Instant::now());
+        }
+        sent
+    }
+
+    pub(super) fn leave_deadline(&self) -> Option<Instant> {
+        self.views.iter().filter_map(View::leave_deadline).min()
+    }
+
+    pub(super) fn close_overdue_guests(&mut self) {
+        let now = Instant::now();
+        for index in (1..self.views.len()).rev() {
+            if self.views[index]
+                .leave_deadline()
+                .is_some_and(|at| at <= now)
+            {
+                self.close_guest(index);
+            }
+        }
     }
 
     pub(super) fn drop_finished_guests(&mut self) {
@@ -510,6 +578,7 @@ impl Stage {
             "panel": panel,
             "visible": view.is_some_and(|view| view.drawn() && view.presented.is_some()),
             "suspended": view.is_some_and(|view| !view.drawn()),
+            "leaving": view.is_some_and(|view| view.leave_deadline().is_some()),
             "output": self.monitor,
             "size": [width, height],
             "scale": self.scale,
@@ -586,6 +655,7 @@ mod tests {
             reveal: None,
             motion: Motion::open(),
             suspended: None,
+            asked: None,
         });
         view
     }
@@ -625,6 +695,10 @@ mod tests {
             guest.suspended = Some("token".into());
         }
         assert_eq!(key_view(&views, Some(2)), 1, "a suspended guest is skipped");
+        if let Some(guest) = &mut views[1].guest {
+            guest.asked = Some(Instant::now());
+        }
+        assert_eq!(key_view(&views, None), 0, "a guest on its way out lets go");
     }
 
     #[test]

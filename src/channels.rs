@@ -330,6 +330,7 @@ impl ChannelListener {
                     | "scroll"
                     | "drag"
                     | "graph"
+                    | "leave"
             )
             || !extra.iter().all(|(name, value)| match name.as_str() {
                 "action" => value.as_str().is_some_and(|v| {
@@ -939,6 +940,7 @@ fn run(
                                 | "hover_enter"
                                 | "hover_leave"
                                 | "scroll"
+                                | "leave"
                         )
                     ) || continues_press(&event))
                 {

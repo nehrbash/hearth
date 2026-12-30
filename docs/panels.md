@@ -55,6 +55,7 @@ name and a request.
 |---|---|
 | `panel-start! MODEL SEND!` | Once, after the workers start and before the first scene |
 | `panel-viewport! MODEL WIDTH HEIGHT` | For every valid viewport message |
+| `panel-leave! MODEL` | When a hosted panel whose `panel-data` has `(leave . #t)` is dismissed; it draws its way out and then answers `panel-closed?`, within two seconds |
 | `panel-input-stale? MODEL MESSAGE` | For an input of the current epoch whose positive `seq` is not ahead of the latest scene but that scene is not the one both sent and applied |
 
 A stale input other than a hover change or a wheel step is dropped unless
