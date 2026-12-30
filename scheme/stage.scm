@@ -1,6 +1,7 @@
 (define-module (stage)
   #:use-module (ui)
   #:use-module (conversation)
+  #:use-module (stage-repl)
   #:use-module (json)
   #:use-module (ice-9 match)
   #:use-module (rnrs bytevectors)
@@ -11,6 +12,7 @@
             stage-connection stage-session stage-ui stage-ui-set! stage-bridge-state stage-notice stage-notice-set! stage-conversation stage-conversations stage-conversation-command!
             stage-chat-windows stage-chat-windows-set! stage-chat-reapers stage-chat-reapers-set!
             stage-apply-snapshot! stage-hello! stage-command! stage-pending
+            stage-repl stage-repl-available? stage-repl-evaluate! stage-repl-poll! stage-offers?
             stage-disconnected! stage-spawn-bridge stage-viewport stage-set-viewport!
             stage-zone stage-driver-label stage-ports stage-kind-info
             stage-driving stage-may-arrange? stage-acquiring? stage-control-pending? stage-driving-epoch stage-layout-optimistic stage-layout-optimistic-set!
@@ -182,7 +184,7 @@
   s)
 
 (define-record-type <stage>
-  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight conversation chat-windows chat-reapers)
+  (%make-stage snapshot connection session ui pending bridge notice viewport next-id outbox inflight conversation chat-windows chat-reapers repl)
   stage?
   (snapshot stage-snapshot set-stage-snapshot!)
   (connection stage-connection set-stage-connection!)
@@ -197,9 +199,10 @@
   (inflight stage-inflight set-stage-inflight!)
   (conversation stage-conversations)
   (chat-windows stage-chat-windows stage-chat-windows-set!)
-  (chat-reapers stage-chat-reapers stage-chat-reapers-set!))
+  (chat-reapers stage-chat-reapers stage-chat-reapers-set!)
+  (repl stage-repl))
 (define (stage-conversation st) (conversations-current (stage-conversations st)))
-(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f (make-conversations) '() '()))
+(define (make-stage) (%make-stage #f #f #f '() '() 'disconnected "Waiting for the stage bridge" '(1920 . 1080) 1 '() #f (make-conversations) '() '() (make-repl)))
 (define (stage-ui-set! st ui) (set-stage-ui! st ui))
 (define (stage-notice-set! st text) (set-stage-notice! st text))
 (define (stage-set-viewport! st width height)
@@ -264,7 +267,8 @@
     (ui-put! st 'capture-bad
              (let ((zones (map (lambda (z) (f z "id")) (vector->list (or (and (stage-snapshot st) (f (stage-snapshot st) "zones")) #())))))
                (filter (lambda (p) (member (car (car p)) zones)) (ui-ref st 'capture-bad '()))))))
-(define (stage-images-supported? st) (and (member "image" (ui-ref st 'bridge-methods '())) #t))
+(define (stage-offers? st method) (and (member method (ui-ref st 'bridge-methods '())) #t))
+(define (stage-images-supported? st) (stage-offers? st "image"))
 ;; One of: (ready . BASE64) (pending) (unsupported . WHY) (failed . WHY) (bad . WHY).
 (define (stage-image st zone)
   (let* ((ref (assoc zone (image-refs (stage-snapshot st)))) (lookup (lambda (k) (and ref (assoc-ref (ui-ref st k '()) ref)))))
@@ -409,6 +413,7 @@
 
 (define (stage-disconnected! st reason)
   (for-each (lambda (c) (conversation-disconnected! c reason)) (conversations-all (stage-conversations st)))
+  (repl-disconnected! (stage-repl st))
   (set-stage-bridge! st 'disconnected) (set-stage-pending! st '()) (set-stage-outbox! st '())
   (set-stage-inflight! st #f) (set-stage-connection! st #f)
   (ui-put! st 'decision #f) (ui-put! st 'taken-epoch #f) (ui-put! st 'layout-pending #f)
@@ -439,6 +444,15 @@
     (need (and (equal? (stage-connection st) "owner") (eq? (stage-bridge-state st) 'ready)) "Conversation requires a connected owner console")
     (enqueue! st (car command) (cdr command) conversation)))
 
+(define repl-methods '("evaluate" "evaluations"))
+(define (stage-repl-available? st)
+  (and (equal? (stage-connection st) "owner") (every (lambda (method) (stage-offers? st method)) repl-methods)))
+(define (stage-repl-evaluate! st code)
+  (need (and (stage-repl-available? st) (eq? (stage-bridge-state st) 'ready)) "The REPL needs a connected owner console")
+  (enqueue! st "evaluate" `((code . ,code) (scope . ,(repl-scope (stage-repl st)))) #f))
+(define (stage-repl-poll! st)
+  (enqueue! st "evaluations" (let ((cursor (repl-cursor (stage-repl st)))) (if cursor `((cursor . ,cursor)) '())) #f))
+
 (define (stage-next-request! st)
   (and (not (stage-inflight st)) (pair? (stage-outbox st))
        (let ((request (car (stage-outbox st))))
@@ -468,6 +482,9 @@
            ((string-prefix? "conversation-" method)
             (conversation-reply! (caddr entry) method reply)
             'conversation)
+           ((member method repl-methods)
+            (repl-reply! (stage-repl st) method reply)
+            'repl)
            ((and (equal? method "image") (or ok? (not (member (f (f reply "error") "code") baseline-lost-codes))))
             (image-reply! st id entry ok? result reply))
            ((not ok?)

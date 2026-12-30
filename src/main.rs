@@ -148,6 +148,14 @@ fn resolve_trailing_config(args: impl Iterator<Item = String>, usage: &str) -> R
 
 const HELP: &str = "hearth panel NAME [--anchor OUTPUT EDGE X Y W H [--hover] | --status | --close] [--config DIR]\n  Opens a panel named in the config root's panels.json; OUTPUT EDGE X Y W H place a popout beside the bar control (EDGE is left|right|top|bottom); --hover leaves the desktop beside it usable; --status prints open or closed; --close closes it.\n  Without a config root the built-in desktop panels apply: apps|windows|audio|bluetooth|media|tray|notifications|network|display|capture|dashboard|cheatsheet|reminders|session|share|wallpaper|tailscale|syncthing|guix|clipboard|emoji.\nhearth check [--config DIR]\n  Validates the config root's data files and checks panels.json against define-panel.\nhearth run SCRIPT --surface window|overlay|layer [--config DIR] [--channel NAME] [--title TEXT] [--size WxH] [--min-size WxH] [--monitor OUT [--host]] [--under-panels] [--edge left|right|top|bottom --thickness N [--exclusive] [--level bottom|top]] [-- ARGS...]\n  Starts a renderer and a Guile controller together; --host makes an overlay draw that output's panels.\nhearth bar --monitor OUT [--config DIR] [--edge left|right|top|bottom] [--thickness N] [--no-exclusive]\n  Runs DIR/scheme/bar.scm on a layer surface.\nhearth conversation-window PARTICIPANT ORIGIN [SESSION] [--config DIR]\nhearth stage show|hide|toggle|suspend|resume|status|inspect|snapshot ...   (see `hearth stage`)\nhearth text-layout < REQUEST.json\nRenderer: hearth [--ui-socket SOCKET] [--channel NAME] [--size WxH] [--config DIR] [--asset-root DIR] [--shader-root DIR]\n  --layer --edge left|right|top|bottom --thickness N [--exclusive] [--level background|bottom|top] [--monitor OUT] [--stall-timeout 2s|500ms|off]   edge-docked layer surface\n  --stage [--stage-control SOCKET] [--monitor OUT] [--stage-visible] [--stage-exit-on-hide] [--stage-host] [--stage-under-panels] [--stage-escape-status]   overlay\n  --window TITLE [--size WxH] [--min-size WxH]   ordinary window\n  --workspaces [--monitor NAME] [--hyprland-instance SIG]   workspace bar; or --workspace-state FILE --snapshot PNG\n  --scene | --animate | --state FILE [--view zones|activity|owner|scene] [--owner-controls] [--legacy-listen SOCKET] [--frames COUNT] [--snapshot PATH] [--animation-snapshots DIR]\nThe config root is --config DIR, else $XDG_CONFIG_HOME/hearth/active when it exists; a root that exists but is broken is an error.";
 
+/// Loads the fonts of the config root ROOT, or of the default one.
+fn load_fonts(root: Option<&std::path::Path>) -> Result<()> {
+    match Config::resolve(root)?.fonts_dir() {
+        Some(fonts) => hearth::text::load_config_fonts(&fonts),
+        None => Ok(()),
+    }
+}
+
 fn main() -> Result<()> {
     let mut raw = std::env::args().skip(1).peekable();
     if raw.peek().is_some_and(|first| first == "panel") {
@@ -217,6 +225,8 @@ fn main() -> Result<()> {
             raw.nth(1).is_none(),
             "text-layout reads JSON on stdin and takes no arguments"
         );
+        // Measured with the fonts its caller's renderer draws; a broken root must not cost the reply.
+        let _ = load_fonts(None);
         let mut input = Vec::new();
         std::io::Read::read_to_end(
             &mut std::io::Read::take(std::io::stdin(), 1024 * 1024 + 1),
@@ -385,11 +395,8 @@ fn main() -> Result<()> {
         }
     }
     options.layer = LayerOptions::from_args(&all_args)?;
-    if config_root.is_some() || options.layer.is_some() {
-        let config = Config::resolve(config_root.as_deref())?;
-        if let Some(fonts) = config.fonts_dir() {
-            hearth::text::load_config_fonts(&fonts)?;
-        }
+    if config_root.is_some() || options.layer.is_some() || stage {
+        load_fonts(config_root.as_deref())?;
     }
     for (flag, root) in asset_roots
         .iter()

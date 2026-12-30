@@ -8,6 +8,8 @@ guile -L scheme scheme/stage-ui.scm SOCKET [--inspect HEARTH_BIN] [--text-layout
 
 `--inspect` and `--text-layout` require `--bridge`.
 
+Colours come from the theme in `$XDG_CONFIG_HOME/hearth/active` and follow it live. Text uses that config's default font, and its `mono` family for code, logs and the REPL.
+
 `ARGV` is the verbatim bridge command, for example `weft stage-bridge` or `weft stage-connect HOST`; no shell is involved. `HEARTH_BIN stage inspect --inline` supplies screenshots and zone crops.
 
 ## Bridge protocol
@@ -25,6 +27,9 @@ JSON lines over the child's stdio: `{id,method,params}` answered by exactly one 
 | `answer` | `{id,answer}`; owner channel only |
 | `decide` | `{generation:SNAPSHOT.workspace,id,expected:"(TYPE PAYLOAD)",decision:approve\|reject}`; owner channel only |
 | `image` | `{zone,sha256}`; fetches an image zone's bytes, only if the bridge offers it |
+| `remove` | `{zone}`; owner channel only, if the bridge offers it |
+| `evaluate` | `{code,scope:workspace\|trusted}`; owner channel only, if the bridge offers it |
+| `evaluations` | `{cursor?}`; the evaluation log since the cursor, under the same conditions |
 | `renderer-report` | per zone: `{generation,zone,revision,state,status,summary,errors,inspection?}` |
 
 Mutating methods also carry the snapshot `generation`. Authority comes from the bridge channel (`hello` result `channel:"owner"`), never from a field the widget sends. A viewer connection gets no control, layout, route or answer buttons.
@@ -64,9 +69,18 @@ Sent per zone after a scene change, presented receipt, visibility change or reco
 
 Registered but unsupported, drawn as a labelled placard: `map`, `audio`, `video`, `pdf`, `terminal`, `canvas`, `shader`, `patcher`, `page`.
 
-Every zone has a **Details** button that opens its full `data`, `inputs` and `outputs` in a paged modal.
+A zone's header has `···`, which opens its full `data`, `inputs` and `outputs` in a paged modal, and, for the owner, `×`, which asks once more before removing it. A zone without a saved position gets a size that fits its content and the first free place; **Tidy** lays every zone out again.
 
 A form field type other than number, integer, choice or boolean/checkbox is drawn and submitted as a plain text field.
+
+## REPL
+
+The dock under the zones holds the REPL and the wiring list. It shows what the owner and the agents evaluated, with output, value or error, filtered by All, Mine or Errors.
+
+- **Workspace** evaluates in the isolated shared workspace the agents use; **Trusted** evaluates in the owner's own Weft with full user authority.
+- Return runs a complete expression and adds an indented line to an open one. Shift+Return always adds a line, Ctrl+Return always runs.
+- Up and Down move between lines, then through history. PageUp and PageDown scroll the log.
+- While the REPL shows, whole-stage pictures are withheld from agents, since the log can hold trusted results. Crops of a zone's own pixels are still sent.
 
 ## Effects and decisions
 
@@ -76,7 +90,7 @@ Approval is review-gated: the modal shows total lines and bytes, and "Approve ex
 
 ## Input
 
-Node keys are per-scene counters, except zone drag handles, which are keyed by zone index so a drag keeps its pointer capture; actions resolve through a table rebuilt with each scene. Text entry uses renderer `text` and `keypress` events on the focused field; `Escape` and `Tab` are handled by the renderer. While a modal is open, nothing behind it is focusable. The Stage handle at the top left, Ctrl+` or Escape hides the console (header, sidebar and bay); zones and the handle then remain over the desktop and are the only input region. Modals take the whole surface again. On the arranging owner view, dragging a zone's header moves it and dragging its corner grip resizes it; the zone follows the pointer locally and one `layout` request is sent on release. Questions open only when the owner selects one under "Waiting for you".
+Node keys are per-scene counters, except zone drag handles, which are keyed by zone index so a drag keeps its pointer capture; actions resolve through a table rebuilt with each scene. Text entry uses renderer `text` and `keypress` events on the focused field; `Escape` and `Tab` are handled by the renderer. While a modal is open, nothing behind it is focusable. The Stage handle at the top left, Ctrl+` or Escape hides the console (header, sidebar and dock); zones and the handle then remain over the desktop and are the only input region. Modals take the whole surface again. On the arranging owner view, dragging a zone's header moves it and dragging its corner grip resizes it; the zone follows the pointer locally and one `layout` request is sent on release. Questions open only when the owner selects one under "Waiting for you".
 
 Tables, form fields, choice lists, decision lists and effect payloads page through one pager keyed by string (`effect:ID`, `detail:ID`, zone ids). Page position is per key and survives re-renders.
 
@@ -101,4 +115,4 @@ Each later change republishes the zone in the same evaluation under the binder's
 
 ## Tests
 
-`guile -L scheme tests/stage.scm` runs the pure tests against `fixtures/stage-domain-snapshot.json`, a snapshot captured from the Weft domain; graph tests use `fixtures/stage-graph-snapshot.json`.
+`guile -L scheme -L tests tests/stage.scm` runs the pure tests against `fixtures/stage-domain-snapshot.json`, a snapshot captured from the Weft domain; graph tests use `fixtures/stage-graph-snapshot.json`. `tests/stage_repl.scm` covers the REPL.

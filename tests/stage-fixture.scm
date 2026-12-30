@@ -53,6 +53,7 @@
 (stage-text-layout-set! fake-layout)
 (define (stage-ui-open st) (let ((p (assq 'open (stage-ui st)))) (and p (cdr p))))
 (define (has-text? scene needle) (any (lambda (t) (string-contains t needle)) (all-texts scene)))
+(define (wiring-scene st) (stage-input! st '(dock-tab wiring) '()) (stage-scene st))
 
 (define (activate st label-pred)
   (let* ((scene (stage-scene st)) (nodes (vector->list (car scene))) (actions (cadr scene))

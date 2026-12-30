@@ -96,7 +96,7 @@
     (check (zone-report st client "deps" #:frame 4) "the new frame proves the new selection")
     (check (not ((accept-at-ref st "deps") old-rect (frame 3))) "an older frame of the old selection is refused")
     (let ((before (ui-field (car (filter (lambda (r) (equal? "deps" (ui-field r "zone"))) (crop-requests st (media-captures st client)))) "rect")))
-      (stage-set-viewport! st 1500 900)
+      (stage-set-viewport! st 900 600)
       (rendered st client) (sent! st 5)
       (check (not (zone-report st client "deps" #:frame 4)) "a resize needs its own acknowledgement")
       (ack! st client 5 "applied")
