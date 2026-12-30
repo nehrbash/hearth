@@ -159,9 +159,11 @@ fn read_player(connection: &Connection, name: &str, unique: &str) -> Result<Play
     let volume: f64 = prop(&p, "Volume")?;
     let rate: f64 = prop(&p, "Rate")?;
     ensure!(
-        volume.is_finite() && volume >= 0.0 && rate.is_finite() && rate != 0.0,
+        volume.is_finite() && volume >= 0.0 && rate.is_finite(),
         "Invalid MPRIS volume/rate"
     );
+    // Firefox reports a rate of 0 while paused, which the specification forbids.
+    let rate = if rate == 0.0 { 1.0 } else { rate };
     let playback_status = match prop::<&str>(&p, "PlaybackStatus")? {
         "Playing" => PlaybackStatus::Playing,
         "Paused" => PlaybackStatus::Paused,
@@ -235,9 +237,16 @@ fn inspect_connection(connection: &Connection) -> Result<MprisSnapshot> {
     names.sort();
     ensure!(names.len() <= 32, "More than 32 MPRIS players");
     let mut players = Vec::new();
+    let mut failure = None;
     for name in names {
-        let unique = owner(connection, &name)?;
-        players.push(read_player(connection, &name, &unique)?);
+        match owner(connection, &name).and_then(|unique| read_player(connection, &name, &unique)) {
+            Ok(player) => players.push(player),
+            Err(error) => failure = Some(error.context(name)),
+        }
+    }
+    // One faulty player must not hide the others.
+    if let Some(error) = failure.filter(|_| players.is_empty()) {
+        return Err(error);
     }
     let snapshot = MprisSnapshot { players };
     ensure!(

@@ -130,7 +130,7 @@ impl Player {
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        0.0
     }
     #[zbus(property)]
     fn shuffle(&self) -> bool {
@@ -206,6 +206,7 @@ fn discovery_and_all_actions_on_private_bus() -> Result<()> {
     assert_eq!(snapshot.players.len(), 1);
     let p = &snapshot.players[0];
     assert_eq!(p.identity, "Test player");
+    assert_eq!(p.rate, 1.0, "a paused browser's rate of 0 is not a fault");
     assert_eq!(p.metadata.artist, ["Artist"]);
     assert_eq!(p.metadata.length_us, Some(10000));
     assert_eq!(p.metadata.album, None);
