@@ -515,7 +515,7 @@ A `path` is antialiased, and one at rest is placed on whole physical pixels.
 ### `shader`
 
 `{"kind":"shader","bounds":[...],"shader":{name, images, params, camera_of, fps, progress}}`
-runs the file `name` (ending `.wgsl`) from the shader root: at most four asset images, sixteen parameters, the
+runs the file `name` (ending `.wgsl`) from the shader root: at most four asset images, 64 parameters, the
 camera of the graph `camera_of`, `fps` (default 30) and `progress:{from,to,ms,easing}`. The
 file defines `@fragment fn fragment(input: VertexOut) -> @location(0) vec4<f32>` returning
 premultiplied linear colour; the renderer supplies `VertexOut{position, uv}`, the uniform

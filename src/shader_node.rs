@@ -14,7 +14,8 @@ use std::{collections::HashMap, io::Read, path::Path, sync::OnceLock};
 use wgpu::util::DeviceExt;
 
 pub const MAX_IMAGES: usize = 4;
-pub const MAX_PARAMS: usize = 16;
+/// As in `HEADER`, four to a vector.
+pub const MAX_PARAMS: usize = 64;
 const MAX_SOURCE: u64 = 64 * 1024;
 const MAX_FILES: usize = 64;
 
@@ -131,7 +132,7 @@ struct Uniforms {
     progress: f32,
     pad: vec2<f32>,
     camera: vec4<f32>,
-    params: array<vec4<f32>, 4>,
+    params: array<vec4<f32>, 16>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var samp: sampler;
@@ -313,7 +314,7 @@ impl ShaderNodeRenderer {
             return;
         };
         let b = frame.bounds;
-        let mut values = [0.0f32; 28];
+        let mut values = [0.0f32; 12 + MAX_PARAMS];
         values[..6].copy_from_slice(&[
             b.width,
             b.height,
