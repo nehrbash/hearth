@@ -1922,6 +1922,12 @@ impl InteractiveScene {
                 .is_none_or(|n| n.definition != definition || n.image != image || n.extra != extra);
             let mut node = if let Some(old) = previous.get(definition.key.as_str()) {
                 let mut node = (*old).clone();
+                // Each kind reads `color` its own way: easing an image's white tint into a
+                // clear rect would flash white.
+                if node.definition.kind != definition.kind {
+                    let (rest, ..) = style(&definition, false, false, false);
+                    node.color = Prop::new(Rgba(rest.map(f64::from)))?;
+                }
                 node.definition = definition;
                 node.image = image;
                 node
@@ -4344,6 +4350,16 @@ mod tests {
         scene.advance(Seconds::new(0.05)?);
         assert!(!scene.is_active());
         assert_eq!(first(&scene).color, [0.3, 0.6, 0.9, 1.0]);
+        Ok(())
+    }
+    #[test]
+    fn a_new_kind_does_not_ease_from_the_old_colour() -> Result<()> {
+        let mut scene = InteractiveScene::new();
+        scene.apply(&[json!({"key":"frame","kind":"text","bounds":[0,0,40,60],"text":"I"})])?;
+        scene.apply(&[
+            json!({"key":"frame","kind":"rect","bounds":[0,0,40,60],"color":[0,0,0,0]}),
+        ])?;
+        assert!(!scene.is_active());
         Ok(())
     }
     #[test]
