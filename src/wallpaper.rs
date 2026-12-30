@@ -178,22 +178,42 @@ pub fn render_overlay(image: &Path, width: u32, height: u32) -> Result<Vec<u8>> 
     convert_rgba(image, overlay_args(image, width, height), width, height)
 }
 
-/// The tone in `file`; none where it is missing, `null` or malformed.
-pub fn read_tone(file: &Path) -> Option<Tone> {
+/// How an overlay is recoloured: by its brightness, or in one linear colour through its alpha.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Ink {
+    Flat { flat: [f32; 3] },
+    Tone(Tone),
+}
+
+impl Ink {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Flat { flat } => flat.iter().all(|v| (0.0..=1.0).contains(v)),
+            Self::Tone(tone) => tone.valid(),
+        }
+    }
+}
+
+/// The ink in `file`; none where it is missing, `null` or malformed.
+pub fn read_ink(file: &Path) -> Option<Ink> {
     let text = fs::read(file).ok()?;
-    serde_json::from_slice::<Option<Tone>>(&text)
+    serde_json::from_slice::<Option<Ink>>(&text)
         .ok()?
-        .filter(Tone::valid)
+        .filter(Ink::valid)
 }
 
 /// Recolours straight-alpha RGBA `pixels`.
-pub fn recolour(pixels: &mut [u8], tone: &Tone) {
+pub fn recolour(pixels: &mut [u8], ink: &Ink) {
     let linear: [f32; 256] = std::array::from_fn(|byte| to_linear(byte as u8));
     for pixel in pixels.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
             continue;
         }
-        let color = tone.apply(std::array::from_fn(|i| linear[usize::from(pixel[i])]));
+        let color = match ink {
+            Ink::Flat { flat } => *flat,
+            Ink::Tone(tone) => tone.apply(std::array::from_fn(|i| linear[usize::from(pixel[i])])),
+        };
         for (channel, value) in pixel.iter_mut().zip(color) {
             *channel = to_srgb(value);
         }
@@ -394,13 +414,15 @@ mod tests {
             strength: 1.0,
         };
         let mut pixels = [40, 40, 40, 128, 90, 60, 30, 0];
-        recolour(&mut pixels, &tone);
+        recolour(&mut pixels, &Ink::Tone(tone));
         assert!(pixels[2] > 100 && pixels[0] < 40 && pixels[3] == 128);
         assert_eq!(pixels[4..], [90, 60, 30, 0]);
         tone.strength = 0.0;
         let mut same = [90, 60, 30, 255];
-        recolour(&mut same, &tone);
+        recolour(&mut same, &Ink::Tone(tone));
         assert_eq!(same, [90, 60, 30, 255]);
+        recolour(&mut same, &serde_json::from_str(r#"{"flat":[1,0,0]}"#).unwrap());
+        assert_eq!(same, [255, 0, 0, 255]);
     }
 
     #[test]

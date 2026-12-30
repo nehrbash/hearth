@@ -4,8 +4,7 @@
 use anyhow::{Context, Result, bail};
 use hearth::{
     config::Overlay,
-    scene::Tone,
-    wallpaper::{self, video},
+    wallpaper::{self, Ink, video},
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
@@ -128,8 +127,8 @@ struct Fade {
 #[derive(PartialEq)]
 struct Drawn {
     selection: Option<PathBuf>,
-    tones: Vec<Option<Tone>>,
     width: u32,
+    tones: Vec<Option<Ink>>,
     height: u32,
     video: bool,
 }
@@ -146,15 +145,15 @@ struct Wallpapers {
     /// A slot empties once its overlay fails, so it is reported only once.
     overlays: Vec<Option<Overlay>>,
     /// The tone of each overlay.
-    tones: Vec<Option<Tone>>,
+    tones: Vec<Option<Ink>>,
     transition: Duration,
     qh: QueueHandle<Self>,
 }
 
-fn read_tones(overlays: &[Option<Overlay>]) -> Vec<Option<Tone>> {
+fn read_tones(overlays: &[Option<Overlay>]) -> Vec<Option<Ink>> {
     overlays
         .iter()
-        .map(|slot| wallpaper::read_tone(slot.as_ref()?.tone.as_deref()?))
+        .map(|slot| wallpaper::read_ink(slot.as_ref()?.tone.as_deref()?))
         .collect()
 }
 

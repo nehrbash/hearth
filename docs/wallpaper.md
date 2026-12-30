@@ -49,6 +49,7 @@ and skipped. Changes to the list need a restart of the painter.
 recolours the image, as an image node takes it:
 `{"shade": [r, g, b], "light": [r, g, b], "strength": 0.4}`. The painter follows
 the file; without it, or while it holds `null`, the image keeps its own colours.
+`{"flat": [r, g, b]}` instead fills the image's alpha with one linear colour.
 
 ## Video
 
