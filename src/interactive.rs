@@ -6,7 +6,7 @@ use crate::{
     path::{Command, Fill, FillRule, LineCap, LineJoin, PathData, Stroke},
     resources::{AssetRef, AssetRoots, MAX_CHANNEL_BYTES, Waker},
     scene::{
-        Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene,
+        Bounds, ImageAsset, MAX_PATH_INDICES, MAX_PATH_VERTICES, MAX_SCENE_NODES, Node, Scene, Tone,
     },
     scene_data::TextOverflow,
     shader_node::{MAX_PARAMS, ShaderFrame, ShaderSpec},
@@ -823,6 +823,8 @@ struct Definition {
     #[serde(default)]
     source: Option<[f32; 4]>,
     #[serde(default)]
+    tone: Option<Tone>,
+    #[serde(default)]
     path: Option<PathShape>,
     #[serde(default)]
     parent: Option<String>,
@@ -1066,6 +1068,11 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 );
             }
             ensure!(
+                node.tone.is_none_or(|tone| tone.valid()),
+                "image node {}: tone values must be within 0..1",
+                node.key
+            );
+            ensure!(
                 node.layout.is_some() || (node.bounds[2] > 0.0 && node.bounds[3] > 0.0),
                 "image node {}: display bounds must be positive",
                 node.key
@@ -1106,6 +1113,7 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 "Image field requires image kind"
             );
             ensure!(node.source.is_none(), "Source field requires image kind");
+            ensure!(node.tone.is_none(), "Tone field requires image kind");
         }
         if node.kind == Kind::Path {
             let keyed = |message: String| anyhow::anyhow!("path node {}: {message}", node.key);
@@ -3170,6 +3178,7 @@ impl InteractiveScene {
                                 |[x, y, w, h]| Bounds::new(x, y, w, h),
                             ),
                             opacity: color[3],
+                            tone: definition.tone,
                         });
                     }
                 }

@@ -227,6 +227,7 @@ pub fn build(
         image: art.companions.clone(),
         source: Bounds::new(0.0, 140.0, 313.5, 480.0),
         opacity: 1.0,
+        tone: None,
     });
     let mut slots = Vec::new();
     let mut y = start_y;
@@ -275,6 +276,7 @@ pub fn build(
                 image: art.deck.clone(),
                 source: Bounds::new((index % 5) as f32 * cw, (index / 5) as f32 * ch, cw, ch),
                 opacity: 1.0,
+                tone: None,
             });
             nodes.push(image(
                 if active {
@@ -694,6 +696,7 @@ fn append_live_status(
             image: tray_images.image(identity, icon)?,
             source: Bounds::new(0.0, 0.0, icon.width as f32, icon.height as f32),
             opacity: 1.0,
+            tone: None,
         });
         hits.push(TrayItemControl {
             bounds,
@@ -805,6 +808,7 @@ fn image(asset: &ImageAsset, bounds: Bounds) -> Node {
         image: asset.clone(),
         source: Bounds::new(0.0, 0.0, asset.width() as f32, asset.height() as f32),
         opacity: 1.0,
+        tone: None,
     }
 }
 

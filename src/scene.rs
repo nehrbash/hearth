@@ -96,6 +96,23 @@ impl ImageAsset {
 
 use crate::text::Label;
 
+/// Recolours an image by luminance: `shade` gives the darks their hue, `light` the highlights.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub struct Tone {
+    pub shade: [f32; 3],
+    pub light: [f32; 3],
+    pub strength: f32,
+}
+impl Tone {
+    pub(crate) fn valid(&self) -> bool {
+        self.shade
+            .iter()
+            .chain(&self.light)
+            .chain([&self.strength])
+            .all(|v| (0.0..=1.0).contains(v))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub x: f32,
@@ -167,6 +184,7 @@ pub enum Node {
         image: ImageAsset,
         source: Bounds,
         opacity: f32,
+        tone: Option<Tone>,
     },
     Shader {
         bounds: Bounds,
@@ -226,6 +244,7 @@ pub enum PaintOp {
         image: ImageAsset,
         source: Bounds,
         opacity: f32,
+        tone: Option<Tone>,
     },
     Surface {
         bounds: Bounds,
@@ -317,6 +336,7 @@ impl Scene {
                         image,
                         source,
                         opacity,
+                        tone,
                     } => {
                         anyhow::ensure!(
                             bounds.valid()
@@ -339,6 +359,7 @@ impl Scene {
                             opacity.is_finite() && (0.0..=1.0).contains(opacity),
                             "Invalid image opacity"
                         );
+                        anyhow::ensure!(tone.is_none_or(|t| t.valid()), "Invalid image tone");
                     }
                     Node::Shader {
                         bounds,
@@ -595,6 +616,7 @@ impl Scene {
                         image,
                         source,
                         opacity,
+                        tone,
                     } => {
                         let bounds = bounds.translated(offset);
                         if let Some(clip) = bounds.intersection(clip) {
@@ -604,6 +626,7 @@ impl Scene {
                                 image: image.clone(),
                                 source: *source,
                                 opacity: *opacity,
+                                tone: *tone,
                             });
                         }
                     }
@@ -802,6 +825,7 @@ mod tests {
             image: image.clone(),
             source: Bounds::new(0.0, 0.0, 2.0, 1.0),
             opacity: 1.0,
+            tone: None,
         };
         let mut scene = Scene::new(vec![valid.clone()])?;
         scene.take_damage();

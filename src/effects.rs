@@ -82,11 +82,14 @@ impl Layer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShaderUniforms {
     pub crop: [f32; 4],
     pub viewport: [f32; 4],
     pub parameters: [f32; 4],
+    /// Linear RGB and the tone's strength.
+    pub tone_shade: [f32; 4],
+    pub tone_light: [f32; 4],
 }
 
 const HEADER: &str = r#"
@@ -94,6 +97,8 @@ struct Uniforms {
     crop: vec4<f32>,
     viewport: vec4<f32>,
     parameters: vec4<f32>,
+    tone_shade: vec4<f32>,
+    tone_light: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -211,11 +216,7 @@ impl Shader {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Effect uniforms"),
-                contents: bytemuck::bytes_of(&ShaderUniforms {
-                    crop: [0.0; 4],
-                    viewport: [0.0; 4],
-                    parameters: [0.0; 4],
-                }),
+                contents: bytemuck::bytes_of(&ShaderUniforms::default()),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -372,6 +373,7 @@ impl EffectRenderer {
             crop: [0.0; 4],
             viewport: [size[0] as f32, size[1] as f32, time, (time / 8.0).fract()],
             parameters: [0.0, 0.0, 2.5, 40.0],
+            ..Default::default()
         };
         match mode {
             Mode::Moon => self.moon.render(gpu, view, &self.art.view, uniforms),
@@ -540,6 +542,7 @@ impl NodeSurface {
                 0.0,
             ],
             parameters: [0.0; 4],
+            ..Default::default()
         };
         let output = match node {
             Node::Shader {
@@ -604,6 +607,7 @@ impl NodeSurface {
                 crop: [0.0; 4],
                 viewport: [size[0] as f32, size[1] as f32, 0.0, 0.0],
                 parameters: [bounds.x, bounds.y, bounds.width, bounds.height],
+                ..Default::default()
             },
             Some(clip),
         )
@@ -677,6 +681,7 @@ impl ImageRenderer {
                 crop: [0.0; 4],
                 viewport: [size[0] as f32, size[1] as f32, 0.0, 0.0],
                 parameters: [0.0; 4],
+                ..Default::default()
             },
         )?;
         for level in 1..levels {
@@ -693,6 +698,7 @@ impl ImageRenderer {
                         0.0,
                     ],
                     parameters: [0.0; 4],
+                    ..Default::default()
                 },
             )?;
         }
@@ -713,10 +719,15 @@ impl ImageRenderer {
             image,
             source,
             opacity,
+            tone,
         } = operation
         else {
             anyhow::bail!("Expected image operation")
         };
+        let ([sr, sg, sb], [lr, lg, lb], strength) = tone
+            .map_or(([0.0; 3], [0.0; 3], 0.0), |tone| {
+                (tone.shade, tone.light, tone.strength)
+            });
         let cache = cache.borrow();
         let image = cache.get(&image.id()).context("Image not prepared")?;
         self.composite.pass(
@@ -727,6 +738,8 @@ impl ImageRenderer {
                 crop: [source.x, source.y, source.width, source.height],
                 viewport: [size[0] as f32, size[1] as f32, *opacity, 0.0],
                 parameters: [bounds.x, bounds.y, bounds.width, bounds.height],
+                tone_shade: [sr, sg, sb, strength],
+                tone_light: [lr, lg, lb, 0.0],
             },
             Some(*clip),
         )

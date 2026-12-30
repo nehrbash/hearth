@@ -2,7 +2,7 @@ use anyhow::Result;
 use hearth::{
     gpu::Gpu,
     render,
-    scene::{Bounds, ImageAsset, LayerEffect, Node, Scene, rect},
+    scene::{Bounds, ImageAsset, LayerEffect, Node, Scene, Tone, rect},
 };
 use std::path::Path;
 
@@ -26,6 +26,7 @@ fn image(asset: &ImageAsset, bounds: Bounds, source: Bounds, opacity: f32) -> No
         source,
         image: asset.clone(),
         opacity,
+        tone: None,
     }
 }
 
@@ -137,6 +138,42 @@ fn minification_averages_detail_without_neighboring_atlas_colors() -> Result<()>
             "detail did not average: {rgba:?}"
         );
         assert_eq!(&rgba[1..], &[0, 0, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tone_changes_hue_by_brightness_and_keeps_luminance() -> Result<()> {
+    // A dark brown and a bright gold.
+    let art = ImageAsset::from_rgba(2, 1, vec![48, 36, 24, 255, 230, 200, 140, 255])?;
+    let draw = |x: f32, tone| Node::Image {
+        bounds: Bounds::new(0.0, x * 4.0, 4.0, 4.0),
+        source: Bounds::new(x, 0.0, 1.0, 1.0),
+        image: art.clone(),
+        opacity: 1.0,
+        tone,
+    };
+    let gpu = pollster::block_on(Gpu::request(&Gpu::instance(), None))?;
+    let render = |tone| -> Result<Vec<u8>> {
+        let scene = Scene::new(vec![draw(0.0, tone), draw(1.0, tone)])?;
+        render::offscreen(&gpu, &scene, 4, 8)
+    };
+    let luminance = |p: &[u8]| {
+        let linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+        0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2])
+    };
+    let plain = render(None)?;
+    let toned = render(Some(Tone {
+        shade: [0.02, 0.02, 0.06],
+        light: [0.5, 0.7, 0.5],
+        strength: 1.0,
+    }))?;
+    let (dark, bright) = (&toned[..4], &toned[7 * 16..7 * 16 + 4]);
+    assert!(dark[2] > dark[0] && dark[2] > dark[1], "{dark:?}");
+    assert!(bright[1] > bright[0] && bright[1] > bright[2], "{bright:?}");
+    for (before, after) in [(&plain[..4], dark), (&plain[7 * 16..7 * 16 + 4], bright)] {
+        let (before, after) = (luminance(before), luminance(after));
+        assert!((before - after).abs() < 0.02, "{before} became {after}");
     }
     Ok(())
 }

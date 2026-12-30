@@ -40,6 +40,7 @@ const CAPABILITIES: &[&str] = &[
     "layout",
     "flow_order",
     "image_source",
+    "image_tone",
     "input_region",
     "carry",
     "font",

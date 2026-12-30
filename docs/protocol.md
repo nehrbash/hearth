@@ -21,7 +21,7 @@ A connection begins with:
 
 The response contains `type:"hello"`, `major:2`, a renderer-lifetime `session_id`,
 and capabilities `channels`, `patch`, `inspect`, `input`, `presented`, `subscribe`,
-`path`, `document`, `layout`, `flow_order`, `image_source`, `input_region`, `font`, `letter_spacing`, `context`,
+`path`, `document`, `layout`, `flow_order`, `image_source`, `image_tone`, `input_region`, `font`, `letter_spacing`, `context`,
 and `asset` when the renderer has an asset root.
 An unsupported major or an unsupported entry in optional `required_capabilities`
 receives a rejected hello and the connection closes. The `capabilities` list is
@@ -100,6 +100,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `scroll` | Optional one-shot offset request for a scrolling group; see Scrolling |
 | `layout` | Optional flex style; see Layout below. Requires the `layout` capability |
 | `source` | Optional `[x,y,w,h]` image-pixel crop of an image node; see Source rectangle. Requires the `image_source` capability |
+| `tone` | Optional `{shade, light, strength}` recolouring of an image node; see Tone. Requires the `image_tone` capability |
 | `children` | Optional flow order of a laid-out group's children; see Flow order. Requires the `flow_order` capability |
 
 ### Documents
@@ -371,6 +372,14 @@ the node's bounds. It applies to every image source. `w` and `h` must be positiv
 the rectangle must lie inside the image (for an asset, the size in its PNG header);
 otherwise the patch is rejected. Without `source` the whole image is drawn. A node of
 another kind with `source` is rejected. Requires the `image_source` capability.
+
+### Tone
+
+`tone:{shade:[r,g,b], light:[r,g,b], strength}` moves an image towards two linear colours
+while each pixel keeps its luminance and alpha, so shading and texture survive. Dark
+pixels take the hue of `shade` and bright ones that of `light`; only the hue and
+saturation of either count. `strength`, 0 to 1, is how far. A node of another kind with
+`tone` is rejected. Requires the `image_tone` capability.
 
 ### Asset roots
 
