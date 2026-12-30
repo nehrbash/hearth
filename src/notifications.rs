@@ -31,6 +31,8 @@ const OBJECT: &str = "/org/freedesktop/Notifications";
 const MAX_STATE: usize = 4 * 1024 * 1024;
 const MAX_INPUT: usize = 16384;
 const MAX_CLIENTS: usize = 8;
+/// How many undismissed notifications one application keeps.
+const MAX_PER_APP: usize = 10;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -200,7 +202,7 @@ fn load(path: &Path) -> Result<State> {
             records: Vec::new(),
         }
     };
-    let history = disk
+    let mut history: Vec<Notification> = disk
         .records
         .into_iter()
         .map(|mut n| {
@@ -212,6 +214,7 @@ fn load(path: &Path) -> Result<State> {
             n
         })
         .collect();
+    trim_history(&[], &mut history);
     Ok(State {
         next_id: disk.next_id,
         snapshot: Snapshot {
@@ -351,6 +354,7 @@ impl Core {
             .map_err(|_| anyhow::anyhow!("Notification state poisoned"))?;
         let mut next = state.clone();
         let result = f(&mut next)?;
+        trim_history(&next.snapshot.active, &mut next.snapshot.history);
         next.snapshot.revision = next
             .snapshot
             .revision
@@ -506,6 +510,21 @@ impl Core {
         }
         Ok(())
     }
+}
+/// Drops each application's oldest past notifications beyond `MAX_PER_APP`,
+/// counting its active ones. Dismissed ones count apart, so that dismissing
+/// one never pushes out another still waiting.
+fn trim_history(active: &[Notification], history: &mut Vec<Notification>) {
+    let mut kept: HashMap<(String, bool), usize> = HashMap::new();
+    for n in active {
+        *kept.entry((n.app_name.clone(), false)).or_default() += 1;
+    }
+    history.retain(|n| {
+        let dismissed = matches!(n.closed_reason, Some(2 | 3));
+        let count = kept.entry((n.app_name.clone(), dismissed)).or_default();
+        *count += 1;
+        *count <= MAX_PER_APP
+    });
 }
 fn close_state(s: &mut State, id: u32, reason: u32) -> Result<()> {
     let index = s
@@ -690,12 +709,24 @@ impl Interface {
                     .active
                     .iter()
                     .position(|old| old.id == replaces_id);
-                if existing.is_none()
-                    && s.snapshot.active.len() >= 100
-                    && let Some(oldest) = s.snapshot.active.last().map(|n| n.id)
-                {
-                    close_state(s, oldest, 1)?;
-                    evicted = Some(oldest);
+                if existing.is_none() {
+                    let active = &s.snapshot.active;
+                    // Critical ones wait for the user, however many there are.
+                    let same_app: Vec<_> = active
+                        .iter()
+                        .filter(|old| old.app_name == n.app_name && old.urgency != 2)
+                        .collect();
+                    let oldest = if n.urgency != 2 && same_app.len() >= MAX_PER_APP {
+                        same_app.last().map(|old| old.id)
+                    } else if active.len() >= 100 {
+                        active.last().map(|old| old.id)
+                    } else {
+                        None
+                    };
+                    if let Some(oldest) = oldest {
+                        close_state(s, oldest, 1)?;
+                        evicted = Some(oldest);
+                    }
                 }
                 let id = if existing.is_some() {
                     replaces_id

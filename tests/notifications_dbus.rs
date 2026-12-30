@@ -218,13 +218,19 @@ fn capacity_and_dnd_are_explicit() -> Result<()> {
     let p = proxy(&c)?;
     let s = server.snapshot()?;
     assert_eq!(f.control(serde_json::json!({"request_id":1,"epoch":s.epoch,"revision":s.revision,"command":{"type":"set_dnd","value":true}}))?["status"],"ok");
-    for _ in 0..100 {
+    let expired = notify(&p, 0, "expired", vec![], HashMap::new(), 1)?;
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.snapshot()?.history[0].id, expired);
+    for _ in 0..10 {
         notify(&p, 0, "item", vec![], HashMap::new(), 0)?;
     }
-    let oldest = server.snapshot()?.active.last().expect("oldest").id;
+    let filled = server.snapshot()?;
+    assert!(filled.history.is_empty());
+    let oldest = filled.active.last().expect("oldest").id;
     notify(&p, 0, "overflow", vec![], HashMap::new(), 0)?;
     let full = server.snapshot()?;
-    assert_eq!(full.active.len(), 100);
+    assert_eq!(full.active.len(), 10);
+    assert!(full.history.is_empty());
     assert!(full.active.iter().all(|n| !n.popup && n.id != oldest));
     let id = server.snapshot()?.active[0].id;
     assert_eq!(

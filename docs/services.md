@@ -143,6 +143,8 @@ explicitly in the panel and Weft. Use `--no-hyprland-fullscreen` on other deskto
 server generation and revision; rejected or uncertain actions are never retried.
 
 A five-second popup lifetime hides the popup without expiring an active item.
+Each application keeps its ten newest undismissed notifications; critical ones are never
+closed to make room.
 Client expiry and dismissal emit closure reasons; resident actions preserve the
 item. History is bounded and atomically saved with mode 0600. Restored records
 have no actionable callbacks. Transient records are not persisted.

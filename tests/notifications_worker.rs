@@ -174,11 +174,11 @@ fn slow_subscriber_and_partial_input_do_not_block_another_client() -> Result<()>
         "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications",
     )?;
-    for _ in 0..20 {
+    for index in 0..20 {
         let _: u32 = proxy.call(
             "Notify",
             &(
-                "app",
+                format!("app{index}"),
                 0u32,
                 "",
                 "summary",
