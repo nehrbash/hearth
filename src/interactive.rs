@@ -898,8 +898,20 @@ impl Definition {
         let default = Font::default();
         Font {
             family: self.font_family.as_deref().unwrap_or(default.family),
-            weight: self.font_weight.unwrap_or(default.weight),
+            weight: self.optical_weight(self.font_weight.unwrap_or(default.weight)),
             letter_spacing: self.letter_spacing,
+        }
+    }
+
+    /// Blending in linear light thins dark glyphs and thickens light ones, so opaque dark
+    /// text takes a heavier face to look as bold as light text of the same weight.
+    fn optical_weight(&self, weight: u16) -> u16 {
+        let [r, g, b, a] = self.color;
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if a == 1.0 && luminance < 0.1 {
+            weight.max((weight + 200).min(700))
+        } else {
+            weight
         }
     }
 }

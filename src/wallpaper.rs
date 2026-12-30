@@ -421,7 +421,8 @@ mod tests {
         let mut same = [90, 60, 30, 255];
         recolour(&mut same, &Ink::Tone(tone));
         assert_eq!(same, [90, 60, 30, 255]);
-        recolour(&mut same, &serde_json::from_str(r#"{"flat":[1,0,0]}"#).unwrap());
+        let flat = serde_json::from_str(r#"{"flat":[1,0,0]}"#).expect("flat ink");
+        recolour(&mut same, &flat);
         assert_eq!(same, [255, 0, 0, 255]);
     }
 
