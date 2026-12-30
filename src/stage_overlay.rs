@@ -121,6 +121,8 @@ pub struct StageOptions {
     pub presentation: Presentation,
     /// Draws every other channel as a guest panel on this surface.
     pub host: bool,
+    /// On the top layer, so that overlays opened earlier still cover it.
+    pub under_panels: bool,
     pub assets: Option<std::sync::Arc<crate::resources::AssetRoots>>,
 }
 
@@ -1150,6 +1152,7 @@ struct Stage {
     exit: bool,
     exit_on_hide: bool,
     escaped: bool,
+    under_panels: bool,
     show_with_scene: bool,
     inspection: Option<PendingInspection>,
     inspection_wake: UnixStream,
@@ -1478,7 +1481,11 @@ impl Stage {
                     .create_layer_surface(
                         &self.qh,
                         surface,
-                        Layer::Overlay,
+                        if self.under_panels {
+                            Layer::Top
+                        } else {
+                            Layer::Overlay
+                        },
                         Some("hearth-stage"),
                         target.as_ref(),
                     );
@@ -3125,6 +3132,7 @@ pub fn run(options: StageOptions) -> Result<bool> {
         exit: false,
         exit_on_hide: options.exit_on_hide,
         escaped: false,
+        under_panels: options.under_panels,
         show_with_scene: options.show_with_scene,
         inspection: None,
         inspection_wake,
