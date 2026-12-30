@@ -15,6 +15,7 @@ runs its built-in desktop panels and default theme.
 | `settings.json` | Paths the generic workers read; below. |
 | `lock.json` | Widgets, session buttons and lock/unlock commands of `hearth-lock`. |
 | `assets/`, `shaders/` | Passed to every renderer as `--asset-root` and `--shader-root`. |
+| `fonts/` | `.ttf` and `.otf` files text may name in `font_family`. `families.json`, `{"default": FAMILY, "mono": FAMILY}`, names the fonts of text without a family and of code in documents. |
 | `scheme/`, `ccache/` | The config's own Guile modules, ahead of Hearth's. |
 
 Entry points canonicalize the root once and pass `--config` to every child, so

@@ -5,6 +5,7 @@ use glyphon::{
     Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
     fontdb,
 };
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::gpu::Gpu;
@@ -17,8 +18,42 @@ pub enum Overflow {
     Ellipsis,
 }
 
-pub const DEFAULT_FAMILY: &str = "DejaVu Sans";
-pub const MONO_FAMILY: &str = "DejaVu Sans Mono";
+const BUNDLED_FAMILIES: Families = Families {
+    default: Cow::Borrowed("DejaVu Sans"),
+    mono: Cow::Borrowed("DejaVu Sans Mono"),
+};
+
+/// `fonts/families.json` of a config root.
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Families {
+    default: Cow<'static, str>,
+    mono: Cow<'static, str>,
+}
+
+impl Default for Families {
+    fn default() -> Self {
+        BUNDLED_FAMILIES
+    }
+}
+
+/// The family of text that names none.
+pub fn default_family() -> &'static str {
+    static BUNDLED: Families = BUNDLED_FAMILIES;
+    &CONFIG_FONTS
+        .get()
+        .map_or(&BUNDLED, |fonts| &fonts.families)
+        .default
+}
+
+/// The family of code in documents.
+pub fn mono_family() -> &'static str {
+    static BUNDLED: Families = BUNDLED_FAMILIES;
+    &CONFIG_FONTS
+        .get()
+        .map_or(&BUNDLED, |fonts| &fonts.families)
+        .mono
+}
 
 pub const MAX_LETTER_SPACING: f32 = 100.0;
 
@@ -43,7 +78,7 @@ impl Eq for Font<'_> {}
 impl Default for Font<'_> {
     fn default() -> Self {
         Self {
-            family: DEFAULT_FAMILY,
+            family: default_family(),
             weight: 400,
             letter_spacing: 0.0,
         }
@@ -91,7 +126,7 @@ impl Label {
             bounds,
             font_size,
             color,
-            family: DEFAULT_FAMILY.into(),
+            family: default_family().into(),
             weight: 400,
             letter_spacing: 0.0,
             overflow: Overflow::Clip,
@@ -199,7 +234,13 @@ fn valid_bounds([x, y, width, height]: [f32; 4]) -> bool {
 
 const MAX_FONT_FILES: usize = 64;
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
-static CONFIG_FONTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+const MAX_FAMILIES_BYTES: u64 = 4096;
+
+struct ConfigFonts {
+    files: Vec<Vec<u8>>,
+    families: Families,
+}
+static CONFIG_FONTS: std::sync::OnceLock<ConfigFonts> = std::sync::OnceLock::new();
 
 /// Loads the config root's fonts for this process. Call it before any text is shaped:
 /// measuring and drawing must agree on the font set, so a second call is refused.
@@ -233,8 +274,23 @@ pub fn load_config_fonts(directory: &std::path::Path) -> Result<()> {
         ensure!(!probe.is_empty(), "{} is not a font", path.display());
         fonts.push(bytes);
     }
+    let path = directory.join("families.json");
+    let families = if path.exists() {
+        ensure!(
+            std::fs::metadata(&path)?.len() <= MAX_FAMILIES_BYTES,
+            "{} exceeds {MAX_FAMILIES_BYTES} bytes",
+            path.display()
+        );
+        serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("{} is malformed", path.display()))?
+    } else {
+        Families::default()
+    };
     CONFIG_FONTS
-        .set(fonts)
+        .set(ConfigFonts {
+            files: fonts,
+            families,
+        })
         .map_err(|_| anyhow::anyhow!("Config fonts are already loaded"))
 }
 
@@ -243,7 +299,11 @@ fn font_system(include_system_fonts: bool) -> FontSystem {
     if include_system_fonts {
         database.load_system_fonts();
     }
-    for bytes in CONFIG_FONTS.get().into_iter().flatten() {
+    for bytes in CONFIG_FONTS
+        .get()
+        .into_iter()
+        .flat_map(|fonts| &fonts.files)
+    {
         database.load_font_data(bytes.clone());
     }
     for bytes in [
@@ -259,6 +319,19 @@ fn font_system(include_system_fonts: bool) -> FontSystem {
     database.set_sans_serif_family("DejaVu Sans");
     database.set_serif_family("DejaVu Serif");
     FontSystem::new_with_locale_and_db("en-US".into(), database)
+}
+
+/// The weight FAMILY has nearest to WEIGHT. Without an exact face cosmic-text leaves the
+/// family for any other font.
+fn nearest_weight(font_system: &FontSystem, family: &str, weight: u16) -> Weight {
+    font_system
+        .db()
+        .faces()
+        .filter(|face| face.style == fontdb::Style::Normal)
+        .filter(|face| face.families.iter().any(|(name, _)| name == family))
+        .map(|face| face.weight)
+        .min_by_key(|own| own.0.abs_diff(weight))
+        .unwrap_or(Weight(weight))
 }
 
 fn shape(font_system: &mut FontSystem, label: &Label) -> Buffer {
@@ -284,7 +357,7 @@ fn shape_with_height(font_system: &mut FontSystem, label: &Label, height: Option
     );
     let mut attrs = Attrs::new()
         .family(Family::Name(&label.family))
-        .weight(Weight(label.weight));
+        .weight(nearest_weight(font_system, &label.family, label.weight));
     if label.letter_spacing != 0.0 {
         // cosmic-text tracks in em.
         attrs = attrs.letter_spacing(label.letter_spacing / label.font_size);
@@ -300,14 +373,17 @@ fn shape_with_height(font_system: &mut FontSystem, label: &Label, height: Option
             }
             at = span.range.end;
             let [r, g, b, a] = span.color;
+            let family = if span.mono {
+                mono_family()
+            } else {
+                &label.family
+            };
             let mut own = attrs
                 .clone()
+                .family(Family::Name(family))
                 .color(Color::rgba(r, g, b, a))
-                .weight(Weight(span.weight))
+                .weight(nearest_weight(font_system, family, span.weight))
                 .metadata(index);
-            if span.mono {
-                own = own.family(Family::Name(MONO_FAMILY));
-            }
             if span.italic {
                 own = own.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
             }
@@ -1284,6 +1360,22 @@ mod tests {
         assert!(fits_width(&buffer, label.bounds[2]));
         label.bounds[2] = 1.0;
         assert!(shape(&mut fonts, &label).lines[0].text().is_empty());
+    }
+
+    #[test]
+    fn a_missing_weight_keeps_the_family() {
+        let mut fonts = font_system(false);
+        let mut label =
+            Label::new("29", [0.0, 0.0, 100.0, 40.0], 20.0, [255; 4]).with_family("DejaVu Serif");
+        label.weight = 600;
+        let buffer = shape(&mut fonts, &label);
+        for glyph in buffer.layout_runs().flat_map(|run| run.glyphs) {
+            let family = fonts
+                .db()
+                .face(glyph.font_id)
+                .map(|face| &face.families[0].0);
+            assert_eq!(family.map(String::as_str), Some("DejaVu Serif"));
+        }
     }
 
     #[test]

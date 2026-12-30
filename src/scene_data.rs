@@ -49,7 +49,7 @@ pub enum SceneData {
 }
 
 fn default_family() -> String {
-    "DejaVu Sans".into()
+    crate::text::default_family().into()
 }
 fn default_weight() -> u16 {
     400

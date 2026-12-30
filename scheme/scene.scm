@@ -7,10 +7,11 @@
     (color . ,(list->vector color))))
 
 (define* (scene-text text bounds font-size color #:key
-                    (family "DejaVu Sans") (weight 400) (overflow 'clip))
+                    family (weight 400) (overflow 'clip))
   `((type . "text") (text . ,text) (bounds . ,(list->vector bounds))
     (font_size . ,font-size) (color . ,(list->vector color))
-    (family . ,family) (weight . ,weight) (overflow . ,(symbol->string overflow))))
+    ,@(if family `((family . ,family)) '())
+    (weight . ,weight) (overflow . ,(symbol->string overflow))))
 
 (define (scene-group offset children)
   `((type . "group") (offset . ,(list->vector offset))
