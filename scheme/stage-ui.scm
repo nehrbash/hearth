@@ -2704,11 +2704,20 @@
                               (alist-delete 'scroll-remainder (stage-ui st))))
       (unless (zero? lines) (stage-input! st `(conversation scroll ,lines) message)))))
 
+;; Typing outruns the redraw it causes, so a key for a scene already replaced still counts
+;; where the same field is still being typed in.
+(define (late-typing? st client message)
+  (and (stage-key-event? message) (integer? (f message "seq")) (< (f message "seq") (ui-applied-seq client))
+       (match (assoc-ref current-actions (f message "key"))
+         (('repl-focus) #t)
+         (('conversation 'focus 'chat) #t)
+         ((and action (or ('focus _ _) ('decision-focus _))) (equal? (field-focus action #f) (stage-focus st)))
+         (_ #f))))
 (define (stage-handle-renderer! st client message send!)
   (match (f message "type")
     ("input"
      (when (and (equal? (f message "channel") stage-channel) (equal? (f message "epoch") (ui-epoch client))
-                (equal? (f message "seq") (ui-applied-seq client))
+                (or (equal? (f message "seq") (ui-applied-seq client)) (late-typing? st client message))
                 (or (not (equal? (f message "event") "activate"))
                     (equal? (f message "seq") (ui-seq client))))
        (let* ((event (f message "event")) (action (assoc-ref current-actions (f message "key"))))

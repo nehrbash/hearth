@@ -172,8 +172,12 @@
              (set! presented-seq (max presented-seq (f message "seq")))))
           ("input"
            (when (and visible? (equal? (f message "epoch") (ui-epoch client))
-                      (equal? (f message "seq") (ui-applied-seq client))
-                      (equal? (f message "seq") (ui-seq client)))
+                      (or (and (equal? (f message "seq") (ui-applied-seq client))
+                               (equal? (f message "seq") (ui-seq client)))
+                          ;; Typing outruns the redraw it causes.
+                          (and (member (f message "event") '("text" "keypress"))
+                               (integer? (f message "seq")) (<= (f message "seq") (ui-applied-seq client))
+                               (equal? (assoc-ref actions (f message "key")) '(conversation focus chat)))))
              (let ((action (assoc-ref actions (f message "key"))))
                (cond
                  ((or (and (equal? (f message "event") "activate")

@@ -128,6 +128,12 @@
 
 ;; Returns the code to evaluate, or #f when the key only edited.
 (define (repl-key! repl message)
+  (let* ((lines (lambda () (string-count (editor-text (repl-editor repl)) #\newline))) (before (lines))
+         (code (edit-key! repl message)))
+    ;; A taller input shortens the log, which would hide its newest lines.
+    (when (and (not (= before (lines))) (equal? "bottom" (car (repl-scroll repl)))) (repl-scroll-to! repl "bottom"))
+    code))
+(define (edit-key! repl message)
   (let* ((editor (repl-editor repl)) (name (f message "name"))
          (modifiers (let ((m (f message "modifiers"))) (if (vector? m) (vector->list m) '())))
          (held? (lambda (names) (any (lambda (m) (member (string-downcase m) names)) modifiers))))
