@@ -42,7 +42,9 @@ including while it is suspended for a capture. Each non-zero edge is a
 one-pixel transparent `hearth-reserve` layer surface without input.
 
 `"keyboard": "none"` in the channel `data` keeps pointer input but never takes
-keyboard focus. With `--stage-escape-status` the process exits with status 10
+keyboard focus. `"keyboard": "shared"` takes it when the scene appears, then lets
+windows on other outputs have it; the pointer returning gives it back. With
+`--stage-escape-status` the process exits with status 10
 when Escape hides it. A right click on an input node sends a `context` event.
 
 Before the first show, the reported size is the named output's logical size or

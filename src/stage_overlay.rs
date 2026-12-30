@@ -1108,6 +1108,8 @@ struct Stage {
     focus_epoch: u64,
     shm: Shm,
     keyboard: Option<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    keyboard_inside: bool,
+    keyboard_taken: Option<u64>,
     pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
     pointer_inside: bool,
     modifiers: Modifiers,
@@ -1600,6 +1602,8 @@ impl Stage {
         self.motion = None;
         self.idle_deadline = None;
         self.pointer_inside = false;
+        self.keyboard_inside = false;
+        self.keyboard_taken = None;
         self.send_viewport();
         for waiter in self.show_waiters.drain(..) {
             let _ =
@@ -1767,7 +1771,7 @@ impl Stage {
             view.refresh_region(visible.logical);
         }
         // A pass-through overlay must not hold the keyboard while the pointer works the desktop.
-        let keyboard = guests::keyboard(&self.views);
+        let keyboard = guests::claim(&self.views, self.keyboard_inside, &mut self.keyboard_taken);
         if visible.keyboard != Some(keyboard) {
             layer.set_keyboard_interactivity(keyboard);
             visible.keyboard = Some(keyboard);
@@ -2757,6 +2761,9 @@ impl KeyboardHandler for Stage {
         _: &[Keysym],
     ) {
         self.invalidate_focus_epoch();
+        self.keyboard_inside = true;
+        self.apply_input_region();
+        self.redraw();
     }
     fn leave(
         &mut self,
@@ -2768,6 +2775,7 @@ impl KeyboardHandler for Stage {
     ) {
         self.repeater.clear();
         self.invalidate_focus_epoch();
+        self.keyboard_inside = false;
     }
     fn press_key(
         &mut self,
@@ -3097,6 +3105,8 @@ pub fn run(options: StageOptions) -> Result<bool> {
         keyboard: None,
         pointer: None,
         pointer_inside: false,
+        keyboard_inside: false,
+        keyboard_taken: None,
         modifiers: Modifiers::default(),
         repeater: Repeater::default(),
         visible: None,

@@ -132,6 +132,14 @@ impl View {
     fn keyboard(&self) -> KeyboardInteractivity {
         keyboard_for(self.data(), self.region.as_ref())
     }
+
+    /// Whether it gives up its exclusive claim once it has had the keyboard.
+    fn shares_keyboard(&self) -> bool {
+        self.data()
+            .and_then(|data| data.get("keyboard"))
+            .and_then(Value::as_str)
+            == Some("shared")
+    }
 }
 
 fn contains(region: Option<&[[i32; 4]]>, (x, y): (f64, f64)) -> bool {
@@ -176,6 +184,37 @@ fn key_view(views: &[View], owner: Option<u64>) -> usize {
 /// The strongest claim of any guest, or that of the surface's own scene.
 pub(super) fn keyboard(views: &[View]) -> KeyboardInteractivity {
     views[key_view(views, None)].keyboard()
+}
+
+/// The surface's claim on the keyboard, given whether it has it now and the view that has
+/// `taken` it.
+pub(super) fn claim(
+    views: &[View],
+    focused: bool,
+    taken: &mut Option<u64>,
+) -> KeyboardInteractivity {
+    let view = &views[key_view(views, None)];
+    let sharing = view.shares_keyboard().then_some(view.id);
+    share(keyboard(views), sharing, focused, taken)
+}
+
+/// A `sharing` view claims the keyboard exclusively until it has had it, then on demand, so
+/// that windows on other outputs can take it.
+fn share(
+    keyboard: KeyboardInteractivity,
+    sharing: Option<u64>,
+    focused: bool,
+    taken: &mut Option<u64>,
+) -> KeyboardInteractivity {
+    if keyboard != KeyboardInteractivity::Exclusive
+        || sharing.is_none()
+        || !focused && *taken != sharing
+    {
+        *taken = None;
+        return keyboard;
+    }
+    *taken = sharing;
+    KeyboardInteractivity::OnDemand
 }
 
 /// Every view's input region together; `None` as soon as one takes the whole surface.
@@ -586,5 +625,20 @@ mod tests {
             guest.suspended = Some("token".into());
         }
         assert_eq!(key_view(&views, Some(2)), 1, "a suspended guest is skipped");
+    }
+
+    #[test]
+    fn a_sharing_view_holds_the_keyboard_only_until_it_has_it() {
+        use KeyboardInteractivity::{Exclusive, OnDemand};
+        let mut taken = None;
+        assert_eq!(share(Exclusive, None, true, &mut taken), Exclusive);
+        assert_eq!(share(Exclusive, Some(1), false, &mut taken), Exclusive);
+        assert_eq!(share(Exclusive, Some(1), true, &mut taken), OnDemand);
+        assert_eq!(share(Exclusive, Some(1), false, &mut taken), OnDemand);
+        assert_eq!(
+            share(Exclusive, Some(2), false, &mut taken),
+            Exclusive,
+            "the next panel claims it anew"
+        );
     }
 }
