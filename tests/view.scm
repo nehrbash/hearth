@@ -1,4 +1,5 @@
 (use-modules (hearth view) (hearth view-host) ((hearth theme) #:select (theme-install! theme-color))
+             (hearth view-wire) (json)
              (ice-9 match) (srfi srfi-1) (srfi srfi-9))
 (define (check value message) (unless value (error message)))
 (define (fails? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))
@@ -80,6 +81,13 @@
   (check (and (field (node "/2/fill") 'input) (>= (field (node "/2") 'order) (field (node "/0") 'order)))
          "and covers them for the pointer too"))
 (check (fails? (lambda () (render-view (row #:press 'a #:edit 'b (text "x"))))) "one node takes one kind of input")
+(let* ((nodes (rendering-nodes (render-view (row (row #:at #(4 8) #:glide 250 #:lift 1 #:fill (tint 'primary 0.5)) (text "a")))))
+       (node (lambda (key) (find (lambda (n) (equal? key (field n 'key))) nodes))) (disc (node "view/0")))
+  (check (equal? '(#(4 8) #("view/1")) (list (field disc 'offset) (field (node "view") 'children))) "a placed part leaves the flow")
+  (check (equal? #(4 7) (field (field (field disc 'states) 'hover) 'offset)) "and lifts from its place")
+  (check (= 0.5 (vector-ref (field (node "view/0/fill") 'color) 3)) "a tint sets the opacity"))
+(let ((tree (expansion-tree (expand-view (row #:fill (tint 'primary 0.5) (row #:at #(1 2)) (text "a" #:tone 'accent))))))
+  (check (equal? tree (check-tree (json->tree (json-string->scm (scm->json-string (tree->json tree)))))) "tints and places survive the wire"))
 (check (fails? (lambda () (check-tree (expansion-tree (expand-view (row #:edit 'b (text "x"))))))) "a tree from elsewhere takes no text")
 
 ;;; State

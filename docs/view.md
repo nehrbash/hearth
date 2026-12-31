@@ -44,6 +44,8 @@ leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children
 | `#:grow` `#:shrink` | everything | a number |
 | `#:width` `#:height` `#:min-…` `#:max-…` `#:basis` | everything | pixels, `"50%"` or `"auto"` |
 | `#:self` | everything | `"start"` `"center"` `"end"` `"stretch"` |
+| `#:at` | everything but components | `#(x y)` in the container it is in, taking no space there; put it before what it goes behind |
+| `#:glide` | everything but components | milliseconds it takes to move when `#:at` changes |
 | `#:align` | containers | as `#:self`; `"stretch"` by default |
 | `#:justify` | containers | `"start"` `"center"` `"end"` `"between"` `"around"` |
 | `#:wrap` | containers | `#t` moves children that do not fit to a new line |
@@ -52,6 +54,7 @@ leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children
 | `#:radius` | containers | pixels |
 | `#:lift` | containers | pixels to rise under the pointer and sink when pressed |
 | `#:press` | containers | a procedure without arguments, or any value the host understands |
+| `#:tip` | containers with `#:press` | a string shown while the pointer rests on it |
 | `#:edit` | containers | the same for typed text: the host gets the action and each `text` or `keypress` event |
 | `#:tone` | `text` | a colour |
 | `#:focus` | `text` | its colour while what it is in has the keyboard |
@@ -60,7 +63,8 @@ leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children
 | `#:overflow` | `text` | `"ellipsis"` (default), `"clip"` or `"wrap"` |
 
 - Colours: `background surface surface-raised primary primary-soft on-primary accent text
-  text-muted danger on-danger scrim`, or a linear RGBA vector. A host may add names.
+  text-muted danger on-danger scrim`, `(tint 'primary 0.3)` for one at an opacity, or a linear RGBA
+  vector. A host may add names.
 - Spacings: `extra-small` 4, `small` 8, `medium` 12, `large` 16, `large-increased` 20, `extra-large` 28.
 - Font sizes: `small` 11, `smaller` 12, `normal` 13, `larger` 15, `large` 18, `extra-large` 28.
 
@@ -116,7 +120,7 @@ Weft's `view` zones work this way: an agent calls `view-show!` in the isolated w
 the components with `(hearth pure)`, `(hearth view)` and `(hearth view-tree)`, and the stage paints
 what arrives. `(hearth view-wire)` has the JSON form. Weft loads these four modules and
 nothing else of Hearth's, so they must not import anything outside themselves and Guile.
-Such a tree cannot use `#:edit`.
+Such a tree cannot use `#:edit` or `#:tip`.
 
 A render takes effect only if it succeeds: after an error, state, kept drawings and actions are
 those of the last good one. State that a successful render does not reach is dropped.

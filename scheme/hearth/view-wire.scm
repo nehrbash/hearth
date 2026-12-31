@@ -4,7 +4,8 @@
 
 ;; The JSON form of a drawn tree, for a view whose components run in another process:
 ;; {type, key, options: {name: value}, children: [node]}, or text: string for a text. Colour,
-;; spacing and font size names become strings; nothing else that takes one is a symbol.
+;; spacing and font size names become strings; nothing else that takes one is a symbol. A tint is
+;; [colour name, opacity].
 
 (define named-options '(fill border hover focus tone gap pad size))
 
@@ -14,7 +15,11 @@
      `(("type" . ,(symbol->string type)) ("key" . ,key)
        ("options" . ,(map (match-lambda
                             ((name . value)
-                             (cons (symbol->string name) (if (symbol? value) (symbol->string value) value))))
+                             (cons (symbol->string name)
+                                   (match value
+                                     ((? symbol?) (symbol->string value))
+                                     (#((? symbol? tone) opacity) (vector (symbol->string tone) opacity))
+                                     (_ value)))))
                           options))
        ,(if (eq? type 'text)
             (cons "text" (car rest))
@@ -25,7 +30,13 @@
   (define (field name) (assoc-ref node name))
   (define (option entry)
     (let ((name (string->symbol (car entry))) (value (cdr entry)))
-      (cons name (if (and (string? value) (memq name named-options)) (string->symbol value) value))))
+      (cons name
+            (if (memq name named-options)
+                (match value
+                  ((? string?) (string->symbol value))
+                  (#((? string? tone) opacity) (vector (string->symbol tone) opacity))
+                  (_ value))
+                value))))
   (let ((type (string->symbol (field "type"))))
     (cons* type (field "key") (map option (or (field "options") '()))
            (if (eq? type 'text)

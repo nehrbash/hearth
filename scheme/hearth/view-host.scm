@@ -98,10 +98,13 @@ root's key in those of the nodes, so that trees made with the same one can share
                 short)))))
 
   (define (tone name)
-    (if (vector? name)
-        name
-        (or (hashq-ref tones name)
-            (let ((color ((current-tones) name))) (hashq-set! tones name color) color))))
+    (match name
+      (#(base opacity) (with-opacity (tone base) opacity))
+      ((? vector?) name)
+      (_ (or (hashq-ref tones name)
+             (let ((color ((current-tones) name))) (hashq-set! tones name color) color)))))
+  (define (with-opacity color opacity)
+    (vector (vector-ref color 0) (vector-ref color 1) (vector-ref color 2) opacity))
 
   (define (space value) (if (symbol? value) (theme-spacing value) value))
 
@@ -109,10 +112,24 @@ root's key in those of the nodes, so that trees made with the same one can share
     (define (field option name convert)
       (match (assq option options) (#f '()) ((_ . value) (list (cons name (convert value))))))
     (append (field 'gap 'gap space) (field 'pad 'padding space)
+            (if (assq-ref options 'at) '((position . "absolute") (left . 0) (top . 0)) '())
             (append-map (match-lambda ((option . name) (field option name identity))) flex-options)))
 
-  (define (veil alpha)
-    (let ((ink (tone 'text))) (vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) alpha)))
+  (define (in-flow? tree)
+    (not (or (eq? 'overlay (tree-type tree)) (assq-ref (tree-options tree) 'at))))
+
+  ;; A lifted state replaces the offset, so it has to repeat the place.
+  (define (motion options)
+    (let* ((at (assq-ref options 'at)) (lift (assq-ref options 'lift))
+           (glide (or (assq-ref options 'glide) (and lift 80)))
+           (raised (lambda (by) (match (or at #(0 0)) (#(x y) (vector x (+ y by)))))))
+      (append (if at `((offset . ,at)) '())
+              (if glide `((transitions . ((offset . ,glide)))) '())
+              (if lift
+                  `((states . ((hover . ((offset . ,(raised (- lift))))) (pressed . ((offset . ,(raised lift)))))))
+                  '()))))
+
+  (define (veil alpha) (with-opacity (tone 'text) alpha))
 
   (define (states . entries)
     (match (filter identity entries) (() '()) (entries `((states . ,entries)))))
@@ -154,12 +171,13 @@ root's key in those of the nodes, so that trees made with the same one can share
         (node (if overlay? 1 0)
           `((key . ,name) ,@parent (kind . "group")
             ,@(cond (press? '((input . #t) (input_role . "button"))) (edit? '((input . #t))) (else '()))
-            ,@(match (assq-ref options 'lift)
+            ,@(match (and press? (assq-ref options 'tip))
                 (#f '())
-                (lift `((transitions . ((offset . 80)))
-                        (states . ((hover . ((offset . ,(vector 0 (- lift))))) (pressed . ((offset . ,(vector 0 lift)))))))))
+                (tip `((tooltip . ((text . ,tip) (color . ,(tone 'text)) (background . ,(tone 'background)) (radius . 8)
+                                   (font_size . ,(theme-font-size 'smaller)))))))
+            ,@(motion options)
             (children . ,(list->vector (filter-map (lambda (child)
-                                                     (and (not (eq? 'overlay (tree-type child))) (node-key (tree-key child))))
+                                                     (and (in-flow? child) (node-key (tree-key child))))
                                                    children)))
             (layout . ((direction . ,(if (eq? 'row (tree-type tree)) "row" "column"))
                        ,@(if (eq? 'scroll (tree-type tree)) '((overflow . "scroll")) '())
@@ -179,6 +197,7 @@ root's key in those of the nodes, so that trees made with the same one can share
         (color . ,(tone (or (assq-ref options 'tone) 'text)))
         (overflow . ,(or (assq-ref options 'overflow) "ellipsis"))
         ,@(states (focus-state options))
+        ,@(motion options)
         ,@(match (assq-ref options 'weight) (#f '()) (weight `((font_weight . ,weight))))
         ,@(match (assq-ref options 'family) (#f '()) (family `((font_family . ,family))))
         (layout . ,(flex options)))))
@@ -186,6 +205,7 @@ root's key in those of the nodes, so that trees made with the same one can share
   (define (paint-box key options parent)
     (node 0
       `((key . ,(node-key key)) ,@parent
+        ,@(motion options)
         ,@(if (or (assq-ref options 'fill) (assq-ref options 'border))
               `((kind . "rect") ,@(box-paint options))
               '((kind . "group") (children . #())))
@@ -244,6 +264,7 @@ root's key in those of the nodes, so that trees made with the same one can share
   (define (refuse why . what) (error (string-append "Refused view: " why) what))
   (define (color? v)
     (or (symbol? v)
+        (match v (#((? symbol?) (? real? opacity)) (<= 0 opacity 1)) (_ #f))
         (and (vector? v) (= 4 (vector-length v))
              (every (lambda (c) (and (real? c) (<= 0 c 1))) (vector->list v)))))
   (define (size? v) (and (real? v) (<= 0 v 16384)))
@@ -256,6 +277,8 @@ root's key in those of the nodes, so that trees made with the same one can share
       ((pad) (or (symbol? v) (size? v) (edges? v)))
       ((radius grow shrink) (size? v))
       ((lift) (or (not v) (and (real? v) (<= 0 v 16))))
+      ((at) (or (not v) (match v (#(x y) (and (size? x) (size? y))) (_ #f))))
+      ((glide) (or (not v) (and (real? v) (<= 0 v 2000))))
       ((size) (or (symbol? v) (and (real? v) (<= 1 v 256))))
       ((weight) (or (not v) (and (exact-integer? v) (<= 100 v 900))))
       ((family) (or (not v) (and (string? v) (<= 1 (string-length v) 128))))
@@ -264,8 +287,9 @@ root's key in those of the nodes, so that trees made with the same one can share
       ((overflow) (member v '("clip" "wrap" "ellipsis")))
       ((wrap) (boolean? v))
       ((press) (eq? v #t))
-      ;; A press is all that can go back to the process that made the tree.
-      ((edit) #f)
+      ;; A press is all that can go back to the process that made the tree, and a tip would show
+      ;; outside the place the host gave it.
+      ((edit tip) #f)
       (else (or (size? v) (equal? v "auto")
                 (and (string? v) (<= (string-length v) 8) (string-suffix? "%" v)
                      (size? (string->number (string-drop-right v 1))))))))

@@ -21,9 +21,9 @@
     (min-width . min_width) (min-height . min_height)
     (max-width . max_width) (max-height . max_height)))
 (define option-groups
-  '((flex key) (box key fill radius border)
-    (container key fill radius border gap pad hover focus lift press edit)
-    (text key tone focus size weight family overflow)))
+  '((flex key at glide) (box key at glide fill radius border)
+    (container key at glide fill radius border gap pad hover focus lift press tip edit)
+    (text key at glide tone focus size weight family overflow)))
 (define (option-allowed? group name)
   "Whether NAME is an option of GROUP: flex, box, container or text."
   (->bool (or (assq name flex-options) (memq name (assq-ref option-groups group)))))

@@ -3,7 +3,7 @@
   #:use-module (hearth view-tree)
   #:use-module (ice-9 match)
   #:use-module (srfi srfi-1)
-  #:export (row column scroll overlay text dot divider spacer button each
+  #:export (row column scroll overlay text dot divider spacer button each tint
             define-component define-unchecked-component with-state))
 
 ;; The language components are written in. It exports nothing that draws or changes anything, so
@@ -165,6 +165,10 @@
      (map (lambda (item) (with-key key body)) items))))
 
 ;;; Elements
+
+(define (tint tone opacity)
+  "The colour named TONE at OPACITY, 0 to 1."
+  (vector tone opacity))
 
 ;; NAME takes the options of GROUP and is the view (CONSTRUCT SOURCE OPTIONS CHILDREN) returns.
 (define-syntax-rule (define-element name group construct)
