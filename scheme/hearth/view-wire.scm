@@ -4,11 +4,12 @@
 
 ;; The JSON form of a drawn tree, for a view whose components run in another process:
 ;; {type, key, options: {name: value}, children: [node]}, or text: string for a text and for the name
-;; of an icon or part. Colour,
-;; spacing and font size names become strings; nothing else that takes one is a symbol. A tint is
-;; [colour name, opacity].
+;; of an icon or part. Colour, spacing and font size names become strings; nothing else that takes one
+;; is a symbol. A tint is [colour name, opacity]. The host refuses input other than a press, and tips,
+;; from another process, so they stay behind.
 
 (define named-options '(fill border hover focus tone gap pad size))
+(define home-options '(input tip autofocus capture))
 
 (define (tree->json tree)
   (match tree
@@ -21,7 +22,7 @@
                                      ((? symbol?) (symbol->string value))
                                      (#((? symbol? tone) opacity) (vector (symbol->string tone) opacity))
                                      (_ value)))))
-                          options))
+                          (filter (lambda (option) (not (memq (car option) home-options))) options)))
        ,(if (memq type '(text icon part))
             (cons "text" (car rest))
             (cons "children" (list->vector (map tree->json rest))))))))

@@ -14,10 +14,13 @@
 ;; theme (`edge', `track', `row') and never how those look.
 ;;
 ;; An ACTION is whatever the host understands; #f disables the control. One that picks a value
-;; adds it to the end of its action: (slider '(volume 3) 0.4) gives (volume 3 0.52).
+;; adds it to the end of its action: (slider '(volume 3) 0.4) gives (volume 3 0.52). A procedure
+;; gets it as its argument.
 
 (define (with-value action value)
-  (append (if (list? action) action (list action)) (list value)))
+  (if (procedure? action)
+      (action value)
+      (append (if (list? action) action (list action)) (list value))))
 
 (define (field event name)
   "What an input EVENT holds under NAME, a string."
@@ -265,7 +268,10 @@
 ;; Adds the new value to ACTION.
 (define-component (form-stepper label value action #:key detail (from 0) (to 99) (step 1) (show number-text))
   (let ((button (lambda (glyph tip by possible?)
-                  (icon-button glyph tip (and action possible? (with-value action (stepped value by from to)))
+                  (icon-button glyph tip
+                               (and action possible?
+                                    (let ((next (lambda () (with-value action (stepped value by from to)))))
+                                      (if (procedure? action) next (next))))
                                #:fill 'surface-raised))))
     (form-row
       (form-text label detail action)

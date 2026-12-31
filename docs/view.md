@@ -159,10 +159,10 @@ process that made them. For a tree from another process, call `check-tree`, pain
 only the pressed KEY; an unknown colour name fails while painting.
 
 Weft's `view` zones work this way: an agent calls `view-show!` in the isolated workspace, which runs
-the components with `(hearth pure)`, `(hearth view)` and `(hearth view-tree)`, and the stage paints
-what arrives. `(hearth view-wire)` has the JSON form. Weft loads these four modules and
-nothing else of Hearth's, so they must not import anything outside themselves and Guile.
-Such a tree cannot use `#:input`, `#:tip`, `native` or what builds on it.
+the components with `(hearth pure)`, `(hearth view)`, `(hearth components)` and `(hearth view-tree)`,
+and the stage paints what arrives. `(hearth view-wire)` has the JSON form. Weft loads these five
+modules and nothing else of Hearth's, so they must not import anything outside themselves and Guile.
+Such a tree cannot use `native` or what builds on it, and its `#:input` and `#:tip` do nothing.
 
 A render takes effect only if it succeeds: after an error, state, kept drawings and actions are
 those of the last good one. State that a successful render does not reach is dropped.

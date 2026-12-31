@@ -1,5 +1,6 @@
 ;; The controls of (hearth components), driven as a panel drives them.
-(use-modules (hearth components) (hearth panel-view) (hearth view) ((hearth view-tree) #:select (expand-view))
+(use-modules (hearth components) (hearth panel-view) (hearth view) (hearth view-wire)
+             ((hearth view-tree) #:select (expand-view expansion-tree)) ((hearth view-host) #:select (check-tree))
              (ice-9 match) (srfi srfi-1))
 (define (check value message) (unless value (error message)))
 
@@ -55,5 +56,10 @@
 (let ((drawn (panel-view-nodes! (make-panel-view) "s" (form-row #:input 'typed #:capture '("Escape") (text "x")))))
   (check (any (lambda (node) (equal? #("Escape") (assq-ref node 'capture_keys))) (vector->list drawn))
          "a captured key is asked of the renderer"))
+
+(let ((tree (expansion-tree (expand-view (form (form-toggle "Sync" #t 'sync) (form-stepper "Speed" 3 (lambda (n) n))
+                                               (form-select "Unit" '("C" "F") 0 'unit) (form-field "City" "" #f 'city)
+                                               (icon-button "close" "Close" 'close) (progress 0.4))))))
+  (check (check-tree (json->tree (tree->json tree))) "the controls can come from another process"))
 
 (display "Component tests passed\n")
