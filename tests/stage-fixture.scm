@@ -1,5 +1,5 @@
 ;; Helpers the stage suites include.
-(use-modules ((hearth view) #:select (verify-views)) (stage) (stage-ui) (conversation) (theme) (ui) (json) (srfi srfi-1) (ice-9 textual-ports) (ice-9 regex))
+(use-modules ((hearth view-host) #:select (verify-views)) (stage) (stage-ui) (conversation) (theme) (ui) (json) (srfi srfi-1) (ice-9 textual-ports) (ice-9 regex))
 (define (check value message) (unless value (error message)))
 (verify-views #t)
 (define (fails? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))

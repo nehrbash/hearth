@@ -13,7 +13,7 @@
   #:use-module (graph-layout)
   #:use-module ((hearth controls) #:select (control-key-activate? layout-row layout-column layout-scroll layout-fill with-scroll))
   #:use-module (hearth links)
-  #:use-module ((hearth view) #:select (current-tones make-view-store render-view rendering-nodes rendering-actions))
+  #:use-module ((hearth view-host) #:select (current-tones make-view-store make-painter render-view rendering-nodes rendering-actions))
   #:use-module (stage-sidebar)
   #:use-module (json)
   #:use-module (ice-9 match)
@@ -1310,15 +1310,15 @@
 ;; Draws VIEW in BOUNDS, or one line saying why it cannot be. Its components keep their state
 ;; under KEY in ST. A view is drawn whole: the renderer rejects a group missing a listed child.
 (define (mount! st key bounds view)
-  (let* ((stores (stage-ui-ref st 'view-stores '()))
-         (store (or (assoc-ref stores key)
-                    (let ((new (make-view-store))) (ui-put! st 'view-stores (acons key new stores)) new)))
+  (let* ((mounts (stage-ui-ref st 'mounts '()))
+         (mount (or (assoc-ref mounts key)
+                    (let ((new (cons (make-view-store) (make-painter)))) (ui-put! st 'mounts (acons key new mounts)) new)))
          (drawn (catch #t
                   (lambda ()
                     (parameterize ((current-tones stage-tone))
-                      (render-view view #:key key #:store store
-                                   #:context (list order-bias counter bark hairline)
-                                   #:finish (lambda (order node) (scene-node order (acons 'bounds #(0 0 0 0) node))))))
+                      (render-view view #:key key #:store (car mount) #:painter (cdr mount)
+                                   #:context (list bark hairline)
+                                   #:finish (lambda (node) (cons* '(transition_ms . 0) '(bounds . #(0 0 0 0)) node)))))
                   (lambda (tag . args)
                     (when (memq tag '(quit interrupt)) (apply throw tag args))
                     (set! scene-errors (cons (string-append key ": " (error-text tag args)) scene-errors))
@@ -1332,8 +1332,12 @@
               (begin
                 (set! node-count (+ node-count size))
                 (set! actions (append-reverse (rendering-actions drawn) actions))
+                ;; `order' ranks siblings, so only the root's place in the scene depends on what
+                ;; was drawn before it.
                 (set! nodes (append-reverse (cdr drawn-nodes)
-                                            (cons (acons 'bounds bounds (alist-delete 'bounds (car drawn-nodes)))
+                                            (cons (scene-node 0 (acons 'bounds bounds
+                                                                       (remove (lambda (p) (memq (car p) '(bounds order transition_ms)))
+                                                                               (car drawn-nodes))))
                                                   nodes)))))))))
 (define* (repl-text key text color #:key (size 13) (face mono) (layout '()) (overflow "wrap"))
   (list `((key . ,key) (kind . "text") (order . 1) (text . ,text) (font_size . ,size) (color . ,(lin color))

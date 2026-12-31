@@ -1,0 +1,15 @@
+;; The component module view_purity.scm tries to escape from.
+(define-module (sealed-fixture) #:pure #:use-module (hearth pure) #:use-module (hearth view))
+(define-record-type <item> (make-item name) item? (name item-name))
+(define-component (panel title #:key (items '()) . children)
+  (with-state ((open? #t))
+    (column #:fill 'surface #:pad 'small
+      (row (text title #:grow 1) (button "Toggle" #:press (lambda () (set! open? (not open?)))))
+      (and open? (each (item items #:key (item-name item))
+                   (text (format #f "~a!" (item-name item)))))
+      children)))
+(define-component (page)
+  (column (panel "One" #:grow 1 #:items (list (make-item "a") (make-item "b")) (divider) (text "end"))
+          (spacer)))
+(define-component (chosen selected items)
+  (column (each (item items #:key (car item)) (text (if (eq? selected item) "*" "-") (car item)))))

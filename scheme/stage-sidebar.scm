@@ -1,7 +1,7 @@
 (define-module (stage-sidebar)
+  #:pure
+  #:use-module (hearth pure)
   #:use-module (hearth view)
-  #:use-module (srfi srfi-1)
-  #:use-module (srfi srfi-9)
   #:export (sidebar make-person))
 
 (define-record-type <person>
@@ -9,7 +9,7 @@
   (id person-id) (name person-name) (presence person-presence)
   (retired? person-retired?) (press person-press))
 
-(define strong '((font_weight . 600)))
+(define strong 600)
 (define rows-at-once 60)
 
 (define (past? person) (or (person-retired? person) (equal? "offline" (person-presence person))))
@@ -35,7 +35,7 @@
            (extra (- (length shown) most-rows)))
       (column #:gap 8 #:grow 1 #:basis 0 #:min-height 0
         (row #:align "center" #:height 26 #:shrink 0
-          (text "Participants" #:size 14 #:face strong)
+          (text "Participants" #:size 14 #:weight strong)
           (spacer)
           (and chat (button (car chat) #:fill 'primary-soft #:press (cdr chat))))
         (scroll #:grow 1 #:basis 0 #:min-height 0
@@ -51,8 +51,8 @@
 (define-component (waiting-section items effects warning)
   (column #:gap 8 #:grow 1 #:basis 0 #:min-height 0
     (if (null? items)
-        (text "Nothing needs you" #:size 14 #:face strong #:tone 'text-muted)
-        (text "Waiting for you: " (length items) #:size 14 #:face strong #:tone 'accent))
+        (text "Nothing needs you" #:size 14 #:weight strong #:tone 'text-muted)
+        (text "Waiting for you: " (length items) #:size 14 #:weight strong #:tone 'accent))
     (scroll #:gap 6 #:grow 1 #:basis 0 #:min-height 0
       (each (item items #:key (cdr item))
         (button (car item) #:fill 'primary-soft #:press (cdr item) #:height 34)))
@@ -63,5 +63,5 @@
 (define-component (sidebar people #:key chat (waiting '()) effects warning)
   (column #:fill 'surface #:border 'hairline #:radius 12 #:pad #(8 12 12 12) #:gap 10
     (people-section (or people '()) chat)
-    (and people (divider))
+    (and people (divider 'hairline))
     (and people (waiting-section waiting effects warning))))

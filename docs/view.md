@@ -1,60 +1,124 @@
 # Views
 
-`(hearth view)` describes a UI as nested Scheme forms and lowers them to keyed layout nodes
-([protocol.md](protocol.md)). `scheme/stage-sidebar.scm` is the worked example.
+A UI as nested Scheme forms. `examples/design-board.scm` and `scheme/stage-sidebar.scm` are worked examples.
 
 ```scheme
+(define-module (my counters)
+  #:pure
+  #:use-module (hearth pure)
+  #:use-module (hearth view)
+  #:export (counters))
+
 (define-component (counter name)
   (with-state ((n 0))
     (row #:gap 'small #:align "center"
       (text name #:grow 1)
-      (button (number->string n) #:press (lambda () (set! n (+ n 1)))))))
+      (button n #:press (lambda () (set! n (+ n 1)))))))
 
 (define-component (counters names)
   (column #:fill 'surface #:pad 'medium
     (each (name names #:key name) (counter name))))
 ```
 
+## Writing components
+
 | Form | Meaning |
 | --- | --- |
-| `row`, `column`, `scroll` | Flex containers; options and children may be mixed |
-| `text` | Its children joined into one string |
-| `button`, `dot`, `divider`, `spacer` | Built from the forms above |
-| `(each (item items #:key key) view)` | One view per item, whose keys and state follow `key` |
-| `(define-component (name . parameters) body ...)` | `lambda*` parameters; the body returns one view and runs at every render |
-| `(with-state ((name init) ...) body ...)` | Variables kept between renders; `set!` changes them |
-| `(define-element name group construct)` | A new element: `(construct source options children)` returns its view; `group` is the options it takes, `flex`, `box`, `container` or `text` |
+| `(row child ...)`, `(column child ...)` | Flex containers |
+| `(scroll child ...)` | A column that scrolls; give it a height, or `#:grow 1 #:basis 0 #:min-height 0` |
+| `(text part ...)` | Strings and numbers joined into one string |
+| `(button part ...)` | A row with one label and the container options; see below |
+| `(dot tone)`, `(dot tone size)` | A filled circle, 8 pixels wide by default |
+| `(divider)`, `(divider tone)` | A 1 pixel line across a column |
+| `(spacer)` | Takes the free space |
+| `(each (item items #:key key) view)` | One view per item; its state follows `key`, a string, symbol or number |
+| `(define-component (name . parameters) body ...)` | `lambda*` parameters; the body returns one view |
+| `(with-state ((name init) ...) body ...)` | Variables kept between renders; only an action may `set!` them |
 
-Options: the flex fields of the protocol, with hyphens (`#:min-height`); `#:gap` and `#:pad`, which
-take pixels or a theme spacing; `#:fill`, `#:border`, `#:hover` and `#:tone`, which take a theme
-colour name or a linear RGBA vector; `#:radius`, `#:size`, `#:face`, `#:overflow`, `#:press`, `#:key`.
-A wrong, repeated or valueless option is refused when the form is expanded, as is a keyword a
-component does not take. Options passed with `apply` are checked when they run.
+Options and children may be mixed. A child that is `#f`, `'()` or unspecified draws nothing and
+leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children are spliced.
 
-A child that is `#f`, `'()` or unspecified draws nothing and leaves its siblings' keys alone, so
-`(and test view)` is safe anywhere. A component with keywords and a rest parameter can pass the
-rest on as children. To size a component where it is used, wrap it: `(row #:grow 1 (item "x"))`.
+| Options | Taken by | Values |
+| --- | --- | --- |
+| `#:grow` `#:shrink` | everything | a number |
+| `#:width` `#:height` `#:min-…` `#:max-…` `#:basis` | everything | pixels, `"50%"` or `"auto"` |
+| `#:self` | everything | `"start"` `"center"` `"end"` `"stretch"` |
+| `#:align` | containers | as `#:self`; `"stretch"` by default |
+| `#:justify` | containers | `"start"` `"center"` `"end"` `"between"` `"around"` |
+| `#:wrap` | containers | `#t` moves children that do not fit to a new line |
+| `#:gap` `#:pad` | containers | pixels or a spacing; `#:pad` also `#(top right bottom left)` |
+| `#:fill` `#:border` `#:hover` | containers | a colour, or `#f` for none; borders are 1 pixel wide |
+| `#:radius` | containers | pixels |
+| `#:press` | containers | a procedure without arguments, or any value the host understands |
+| `#:tone` | `text` | a colour |
+| `#:size` | `text` | pixels or a font size |
+| `#:weight` `#:family` | `text` | 100 to 900; a font name |
+| `#:overflow` | `text` | `"ellipsis"` (default), `"clip"` or `"wrap"` |
 
-`(render-view view #:key key #:store store)` returns the nodes, the `(KEY . ACTION)` list and, for
-each node, the component and source location that drew it. An action is any value; the host
-decides what it means. Keep one `make-view-store` per place a view is drawn: state that a render
-does not reach is dropped. `current-tones` maps colour names, `theme-color` by default.
+- Colours: `background surface surface-raised primary primary-soft on-primary accent text
+  text-muted danger on-danger scrim`, or a linear RGBA vector. A host may add names.
+- Spacings: `extra-small` 4, `small` 8, `medium` 12, `large` 16, `large-increased` 20, `extra-large` 28.
+- Font sizes: `small` 11, `smaller` 12, `normal` 13, `larger` 15, `large` 18, `extra-large` 28.
+
+A component also takes the "everything" options where it is used, as in `(counter "x" #:grow 1)`;
+they override those of the view its body returns. A wrong, repeated or valueless option is an
+error when the form is expanded, or when it runs if passed with `apply`.
+
+- Colour, spacing and font size names are symbols: `#:pad 'medium`, `#:size 'large`.
+- `row`, `column`, `scroll` and `button` are containers. Children shrink by default: give a part that must
+  keep its size `#:shrink 0`, and one that should share a row evenly or wrap its text
+  `#:grow 1 #:basis 0 #:min-width 0`. What does not fit spills over, except in a `scroll`.
+- A `button` has a `surface-raised` fill, radius 7 and `#(4 10 4 10)` padding, and picks a label
+  colour that reads on its fill. For any other label, use a `row` with `#:press`.
+- Anything with `#:press` is tinted under the pointer; `#:hover` picks another colour. With one inside
+  another, only the innermost is pressed.
+- An action sees the current state, not that of the render it came from. A component may pass
+  one that sets its own state to a child: `(item "x" (lambda () (set! selected "x")))`. The child then
+  runs whenever its parent does, and keeps its own state.
+
+## Component modules
+
+`define-component` works only in a `#:pure` module that uses nothing but `(hearth pure)`,
+`(hearth view)` and other such modules. `(hearth pure)` is ordinary Scheme (`match`, SRFI-1,
+strings, `format #f`) without anything that changes or differs between runs:
+
+- no clock, random numbers, files, output, parameters, hash tables or mutation;
+- `set!` works on `with-state` variables only;
+- `define-record-type` makes records without setters: `(define-record-type <item> (make-item name) item? (name item-name))`;
+- `eq?` and `eqv?` are `equal?`, and `assq` and `memq` follow.
+
+Pass such values in as arguments. This guards against mistakes; it is not a sandbox. The one gap is
+a host that changes data after passing it in.
+
+`define-unchecked-component` works in any module and leaves all of this to its author.
+
+## Hosts
+
+`(hearth view-host)` draws in two halves, which may be in different processes:
+
+| Procedure | Meaning |
+| --- | --- |
+| `(expand-view view #:key #:store)` | Runs components. `expansion-tree` is plain data, `(TYPE KEY OPTIONS . CHILDREN)`; `expansion-actions` is `((KEY . ACTION) ...)` |
+| `(paint-tree tree #:painter #:context #:finish)` | `painting-nodes` for the renderer ([protocol.md](protocol.md)) and `painting-presses`, `((NODE-KEY . KEY) ...)` |
+| `(render-view view ...)` | Both, with `rendering-nodes`, `rendering-actions` and `rendering-sources` |
+| `(check-tree tree #:key #:most-nodes #:most-text)` | The tree, or an error unless `expand-view` could have made it |
+
+Keep one `make-view-store` and one `make-painter` per place a view is drawn. A tree holds colour
+names, not colours, and `(press . #t)` where there is an action, so actions never leave the
+process that made them. For a tree from another process, call `check-tree`, paint it, and send back
+only the pressed KEY; an unknown colour name fails while painting.
+
+A render takes effect only if it succeeds: after an error, state, kept drawings and actions are
+those of the last good one. State that a successful render does not reach is dropped.
 
 ## Reuse
 
-A component is not run again while everything its output depends on is unchanged:
+A component is not run again while its arguments, the state it read and its definition are
+unchanged. Data is compared by value; procedures, and objects that can change, by identity. When only a
+component inside it changed, that one runs and the rest is kept. Painting keeps the nodes of every
+unchanged part, and starts over when the theme or `#:context` changes: put there whatever
+`#:finish` or your own `current-tones` depends on.
 
-- its arguments, compared with `equal?`; a new closure counts as a change;
-- the state its body read, its own or another component's, by version;
-- its place in the tree, the theme, the component definitions and the host's `#:context`.
-
-When only a component inside it changed, that one is drawn again and the rest is kept. A kept
-node is the same object as before.
-
-This is exact as long as a body reads nothing else that can change: no clock, no file, no mutable
-global, and no data that is modified in place. Pass such values as arguments. Setting state while
-drawing is an error. `(verify-views #t)` draws what would be reused and fails when the result
-differs; the stage tests run with it. After redefining a plain procedure that bodies call, call
-`forget-drawings!`; redefining a component needs nothing.
-
-A host that passes `#:finish` or its own `current-tones` puts what they depend on in `#:context`.
+In component modules this is exact by construction. For unchecked ones, `(verify-views #t)` also runs
+every body without reuse and fails when the result differs; the stage tests run with it. After
+redefining a plain procedure that bodies call, call `forget-drawings!`.
