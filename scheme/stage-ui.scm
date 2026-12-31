@@ -91,11 +91,11 @@
 (define (emit! node)
   (if (budget-full? 1)
       (note-overflow!)
-      ;; Patches retain arrival order; positional keys also must not crossfade.
       (begin (set! node-count (+ node-count 1))
-      (set! nodes (cons (acons 'transition_ms 0
-                              (acons 'order (+ (* (+ (f node "order") order-bias) node-budget) counter)
-                                     (alist-delete 'order node))) nodes)))))
+             (set! nodes (cons (scene-node (f node "order") (alist-delete 'order node)) nodes)))))
+;; Patches retain arrival order; positional keys also must not crossfade.
+(define (scene-node order node)
+  (acons 'transition_ms 0 (acons 'order (+ (* (+ order order-bias) node-budget) counter) node)))
 ;; Native keys are capped at 128 bytes while a zone id alone may be 128, so images get short
 ;; tokens. A token stays with its (zone . sha) while drawn and has a fixed order, so the PNG is
 ;; resent only when it or its bounds change; tokens are never reused within a process.
@@ -1315,18 +1315,26 @@
                     (let ((new (make-view-store))) (ui-put! st 'view-stores (acons key new stores)) new)))
          (drawn (catch #t
                   (lambda ()
-                    (parameterize ((current-tones stage-tone)) (render-view view #:key key #:store store)))
+                    (parameterize ((current-tones stage-tone))
+                      (render-view view #:key key #:store store
+                                   #:context (list order-bias counter bark hairline)
+                                   #:finish (lambda (order node) (scene-node order (acons 'bounds #(0 0 0 0) node))))))
                   (lambda (tag . args)
                     (when (memq tag '(quit interrupt)) (apply throw tag args))
                     (set! scene-errors (cons (string-append key ": " (error-text tag args)) scene-errors))
                     #f))))
-    (cond ((not drawn)
-           (text! (+ 12 (vector-ref bounds 0)) (+ 12 (vector-ref bounds 1)) (- (vector-ref bounds 2) 24)
-                  (string-append "Cannot draw " key) 13 danger 1))
-          ((budget-full? (length (rendering-nodes drawn))) (note-overflow!))
-          (else
-           (set! actions (append (reverse (rendering-actions drawn)) actions))
-           (tree! bounds (rendering-nodes drawn))))))
+    (if (not drawn)
+        (text! (+ 12 (vector-ref bounds 0)) (+ 12 (vector-ref bounds 1)) (- (vector-ref bounds 2) 24)
+               (string-append "Cannot draw " key) 13 danger 1)
+        (let* ((drawn-nodes (rendering-nodes drawn)) (size (length drawn-nodes)))
+          (if (budget-full? size)
+              (note-overflow!)
+              (begin
+                (set! node-count (+ node-count size))
+                (set! actions (append-reverse (rendering-actions drawn) actions))
+                (set! nodes (append-reverse (cdr drawn-nodes)
+                                            (cons (acons 'bounds bounds (alist-delete 'bounds (car drawn-nodes)))
+                                                  nodes)))))))))
 (define* (repl-text key text color #:key (size 13) (face mono) (layout '()) (overflow "wrap"))
   (list `((key . ,key) (kind . "text") (order . 1) (text . ,text) (font_size . ,size) (color . ,(lin color))
           (overflow . ,overflow) ,@face (layout . ,layout))))

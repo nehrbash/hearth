@@ -23,12 +23,13 @@
 | `(each (item items #:key key) view)` | One view per item, whose keys and state follow `key` |
 | `(define-component (name . parameters) body ...)` | `lambda*` parameters; the body returns one view and runs at every render |
 | `(with-state ((name init) ...) body ...)` | Variables kept between renders; `set!` changes them |
-| `define-element` | Names a procedure that also receives the place it was written |
+| `(define-element name group construct)` | A new element: `(construct source options children)` returns its view; `group` is the options it takes, `flex`, `box`, `container` or `text` |
 
 Options: the flex fields of the protocol, with hyphens (`#:min-height`); `#:gap` and `#:pad`, which
 take pixels or a theme spacing; `#:fill`, `#:border`, `#:hover` and `#:tone`, which take a theme
 colour name or a linear RGBA vector; `#:radius`, `#:size`, `#:face`, `#:overflow`, `#:press`, `#:key`.
-An unknown option is an error that names the form's file and line.
+A wrong, repeated or valueless option is refused when the form is expanded, as is a keyword a
+component does not take. Options passed with `apply` are checked when they run.
 
 A child that is `#f`, `'()` or unspecified draws nothing and leaves its siblings' keys alone, so
 `(and test view)` is safe anywhere. A component with keywords and a rest parameter can pass the
@@ -38,3 +39,22 @@ rest on as children. To size a component where it is used, wrap it: `(row #:grow
 each node, the component and source location that drew it. An action is any value; the host
 decides what it means. Keep one `make-view-store` per place a view is drawn: state that a render
 does not reach is dropped. `current-tones` maps colour names, `theme-color` by default.
+
+## Reuse
+
+A component is not run again while everything its output depends on is unchanged:
+
+- its arguments, compared with `equal?`; a new closure counts as a change;
+- the state its body read, its own or another component's, by version;
+- its place in the tree, the theme, the component definitions and the host's `#:context`.
+
+When only a component inside it changed, that one is drawn again and the rest is kept. A kept
+node is the same object as before.
+
+This is exact as long as a body reads nothing else that can change: no clock, no file, no mutable
+global, and no data that is modified in place. Pass such values as arguments. Setting state while
+drawing is an error. `(verify-views #t)` draws what would be reused and fails when the result
+differs; the stage tests run with it. After redefining a plain procedure that bodies call, call
+`forget-drawings!`; redefining a component needs nothing.
+
+A host that passes `#:finish` or its own `current-tones` puts what they depend on in `#:context`.

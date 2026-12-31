@@ -5,6 +5,7 @@
   #:export (core-color-tokens theme-install! theme-installed? theme-reset! theme-load-json!
             theme-color theme-linear-color theme-spacing theme-font-size
             theme-spacings theme-font-sizes
+            theme-revision
             theme-frame-set! theme-frame theme-merge-set! theme-merge
             theme-merge-frame
             theme-watch-set! theme-poll!))
@@ -45,6 +46,7 @@
 (define spacings default-spacing)
 (define font-sizes default-font-size)
 (define installed? #f)
+(define revision 0)
 (define frame-proc #f)
 (define merge #f)
 (define watch-proc #f)
@@ -84,9 +86,12 @@
     (set! %colors (overlay default-colors colors))
     (set! spacings (overlay default-spacing spacing))
     (set! font-sizes (overlay default-font-size font-size))
+    (set! revision (+ 1 revision))
     (set! installed? #t)))
 
 (define (theme-installed?) installed?)
+;; Changes whenever a colour, spacing or font size may have.
+(define (theme-revision) revision)
 
 (define (theme-reset!)
   (set! %colors default-colors)
@@ -95,6 +100,7 @@
   (set! frame-proc #f)
   (set! merge #f)
   (set! watch-proc #f)
+  (set! revision (+ 1 revision))
   (set! installed? #f))
 
 (define (parse-hex name text)
