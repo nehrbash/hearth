@@ -74,9 +74,10 @@
 
 (define key-limit 96)
 
-(define* (paint-tree tree #:key (painter (make-painter)) context (finish identity))
+(define* (paint-tree tree #:key (painter (make-painter)) name context (finish identity))
   "The renderer's nodes for TREE. PAINTER keeps what did not change since its last tree. FINISH
-completes each node; what it or `current-tones' depends on belongs in CONTEXT."
+completes each node; what it or `current-tones' depends on belongs in CONTEXT. NAME replaces the
+root's key in those of the nodes, so that trees made with the same one can share a scene."
   (define groups (painter-groups painter))
   (define names (painter-names painter))
   (define tones (painter-tones painter))
@@ -84,15 +85,17 @@ completes each node; what it or `current-tones' depends on belongs in CONTEXT."
 
   ;; The renderer takes keys of at most 128 bytes. "#" starts no path segment, so a short name
   ;; equals no path, and no number is used twice.
+  (define root-key (tree-key tree))
+  (define root-name (or name root-key))
   (define (node-key key)
-    (if (<= (bytevector-length (string->utf8 key)) key-limit)
-        key
-        (or (hash-ref names key)
-            (let ((short (string-append (substring key 0 (string-index key #\/)) "/#"
-                                        (number->string (painter-count painter)))))
-              (set-painter-count! painter (+ 1 (painter-count painter)))
-              (hash-set! names key short)
-              short))))
+    (let ((full (string-append root-name (substring key (string-length root-key)))))
+      (if (<= (bytevector-length (string->utf8 full)) key-limit)
+          full
+          (or (hash-ref names key)
+              (let ((short (string-append root-name "/#" (number->string (painter-count painter)))))
+                (set-painter-count! painter (+ 1 (painter-count painter)))
+                (hash-set! names key short)
+                short)))))
 
   (define (tone name)
     (if (vector? name)
@@ -203,7 +206,7 @@ completes each node; what it or `current-tones' depends on belongs in CONTEXT."
                             (hash-map->list (lambda (key _) key) table)))
                 (list groups names))))
 
-  (let ((context (list context (theme-revision))))
+  (let ((context (list context name (theme-revision))))
     (unless (equal? context (painter-context painter))
       (hash-clear! groups)
       (hash-clear! tones)

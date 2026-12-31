@@ -21,9 +21,13 @@
   (or (hash-ref node-heights size) (ceiling (* 1.35 size))))
 
 (define (error-text key args)
-  (cond ((and (pair? args) (pair? (cdr args)) (equal? (cadr args) "~A") (pair? (cddr args))
-              (pair? (caddr args)) (string? (car (caddr args))))
-         (car (caddr args)))
+  (cond ((and (pair? args) (pair? (cdr args)) (string? (cadr args)) (string-prefix? "~A" (cadr args))
+              (pair? (cddr args)) (pair? (caddr args)) (string? (car (caddr args))))
+         (string-join (cons (car (caddr args))
+                            (map (lambda (irritant)
+                                   (let ((text (object->string irritant)))
+                                     (if (> (string-length text) 80) (string-append (substring text 0 80) "…") text)))
+                                 (cdr (caddr args))))))
         ((and (pair? args) (pair? (cdr args)) (string? (cadr args))) (cadr args))
         (else (symbol->string key))))
 ;; Text the owner must read in full is drawn exactly as `hearth text-layout` broke it, never re-wrapped here.

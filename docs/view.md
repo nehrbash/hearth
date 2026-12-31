@@ -99,7 +99,7 @@ a host that changes data after passing it in.
 | Procedure | Meaning |
 | --- | --- |
 | `(expand-view view #:key #:store)` | Runs components. `expansion-tree` is plain data, `(TYPE KEY OPTIONS . CHILDREN)`; `expansion-actions` is `((KEY . ACTION) ...)` |
-| `(paint-tree tree #:painter #:context #:finish)` | `painting-nodes` for the renderer ([protocol.md](protocol.md)) and `painting-presses`, `((NODE-KEY . KEY) ...)` |
+| `(paint-tree tree #:painter #:name #:context #:finish)` | `painting-nodes` for the renderer ([protocol.md](protocol.md)) and `painting-presses`, `((NODE-KEY . KEY) ...)`. `#:name` replaces the root's key, so that several trees can share a scene |
 | `(render-view view ...)` | Both, with `rendering-nodes`, `rendering-actions` and `rendering-sources` |
 | `(check-tree tree #:key #:most-nodes #:most-text)` | The tree, or an error unless `expand-view` could have made it |
 
@@ -107,6 +107,11 @@ Keep one `make-view-store` and one `make-painter` per place a view is drawn. A t
 names, not colours, and `(press . #t)` where there is an action, so actions never leave the
 process that made them. For a tree from another process, call `check-tree`, paint it, and send back
 only the pressed KEY; an unknown colour name fails while painting.
+
+Weft's `view` zones work this way: an agent calls `view-show!` in the isolated workspace, which runs
+the components with `(hearth pure)`, `(hearth view)` and `(hearth view-tree)`, and the stage paints
+what arrives. `(hearth view-wire)` has the JSON form. Weft loads these four modules and
+nothing else of Hearth's, so they must not import anything outside themselves and Guile.
 
 A render takes effect only if it succeeds: after an error, state, kept drawings and actions are
 those of the last good one. State that a successful render does not reach is dropped.

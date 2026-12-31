@@ -26,7 +26,7 @@
 
 (define supported-kinds
   '("text" "metric" "stats" "table" "form" "controls" "log" "code" "diff" "transcript" "timeline"
-    "job" "chart" "inspector" "wiring" "image" "graph" "document"))
+    "job" "chart" "inspector" "wiring" "image" "graph" "document" "view"))
 (define unsupported-kinds
   '(("map" . "needs tile and projection primitives")
     ("audio" . "no audio output primitive") ("video" . "no video primitive")

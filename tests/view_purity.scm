@@ -1,5 +1,5 @@
 ;; What a component module can and cannot do, and what a host accepts from another process.
-(use-modules (hearth view-host) (srfi srfi-1))
+(use-modules (hearth view-host) (hearth view-wire) (json) (srfi srfi-1))
 (define (check value message) (unless value (error message)))
 (define (fails? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))
 
@@ -34,10 +34,9 @@
 
 ;; A tree is data, so it survives being written and read.
 (let* ((tree (expansion-tree (expand-view (in '(page)))))
-       (copy (call-with-input-string (object->string tree) read)))
-  (check (equal? tree (check-tree copy)) "an expanded tree crosses as text")
+       (copy (check-tree (json->tree (json-string->scm (scm->json-string (tree->json tree)))))))
   (check (equal? (painting-nodes (paint-tree tree #:finish identity)) (painting-nodes (paint-tree copy)))
-         "and is painted the same"))
+         "an expanded tree crosses as JSON and is painted the same"))
 
 (for-each
   (lambda (tree) (check (fails? (lambda () (check-tree tree #:most-nodes 5))) (format #f "accepted ~s" tree)))
