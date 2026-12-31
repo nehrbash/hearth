@@ -34,7 +34,7 @@
 
 (define-record-type <painting> (make-painting nodes presses) painting?
   (nodes painting-nodes)       ; the root first
-  (presses painting-presses))  ; (NODE-KEY . TREE-KEY) for each that takes a press
+  (presses painting-presses))  ; (NODE-KEY . TREE-KEY) for each that takes a press or text
 
 (define tree-type car)
 (define tree-key cadr)
@@ -114,6 +114,11 @@ root's key in those of the nodes, so that trees made with the same one can share
   (define (veil alpha)
     (let ((ink (tone 'text))) (vector (vector-ref ink 0) (vector-ref ink 1) (vector-ref ink 2) alpha)))
 
+  (define (states . entries)
+    (match (filter identity entries) (() '()) (entries `((states . ,entries)))))
+  (define (focus-state options)
+    (match (assq-ref options 'focus) (#f #f) (name `(focus . ((color . ,(tone name)))))))
+
   (define (box-paint options)
     `((color . ,(match (assq-ref options 'fill) (#f (veil 0)) (name (tone name))))
       (radius . ,(or (assq-ref options 'radius) 0))
@@ -124,32 +129,45 @@ root's key in those of the nodes, so that trees made with the same one can share
   ;; Pieces are nodes, presses and, for the children of a group, a vector of their pieces.
   (define (node order fields) (list (finish (acons 'order order fields))))
 
-  (define (fill options name parent press?)
+  (define (fill options name parent press? blocks?)
     (let ((paint (box-paint options)))
       (node -1
         `((key . ,(string-append name "/fill")) ,@parent (kind . "rect") ,@paint
           ,@(if press?
-                `((states . ((hover . ((color . ,(match (assq-ref options 'hover)
-                                                   (#f (if (assq-ref options 'fill)
-                                                           (tone-mix (assq-ref paint 'color) (tone 'text) 0.10)
-                                                           (veil 0.06)))
-                                                   (name (tone name)))))))))
-                '())
+                (states `(hover . ((color . ,(match (assq-ref options 'hover)
+                                               (#f (if (assq-ref options 'fill)
+                                                       (tone-mix (assq-ref paint 'color) (tone 'text) 0.10)
+                                                       (veil 0.06)))
+                                               (name (tone name))))))
+                        (focus-state options))
+                (states (focus-state options)))
+          ,@(if blocks? '((input . #t)) '())
           (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)))))))
 
   (define (paint-group tree parent)
     (let* ((key (tree-key tree)) (options (tree-options tree)) (children (tree-children tree))
-           (name (node-key key)) (press? (assq-ref options 'press)) (here `((parent . ,name))))
+           (name (node-key key)) (press? (assq-ref options 'press)) (edit? (assq-ref options 'edit))
+           (overlay? (eq? 'overlay (tree-type tree))) (here `((parent . ,name))))
       (append
-        (if press? (list (cons name key)) '())
-        (node 0
+        (if (or press? edit?) (list (cons name key)) '())
+        ;; Level with text, so that a host's frame around the whole view stays above it.
+        (node (if overlay? 1 0)
           `((key . ,name) ,@parent (kind . "group")
-            ,@(if press? '((input . #t) (input_role . "button")) '())
-            (children . ,(list->vector (map (lambda (child) (node-key (tree-key child))) children)))
+            ,@(cond (press? '((input . #t) (input_role . "button"))) (edit? '((input . #t))) (else '()))
+            ,@(match (assq-ref options 'lift)
+                (#f '())
+                (lift `((transitions . ((offset . 80)))
+                        (states . ((hover . ((offset . ,(vector 0 (- lift))))) (pressed . ((offset . ,(vector 0 lift)))))))))
+            (children . ,(list->vector (filter-map (lambda (child)
+                                                     (and (not (eq? 'overlay (tree-type child))) (node-key (tree-key child))))
+                                                   children)))
             (layout . ((direction . ,(if (eq? 'row (tree-type tree)) "row" "column"))
                        ,@(if (eq? 'scroll (tree-type tree)) '((overflow . "scroll")) '())
+                       ,@(if overlay? '((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)) '())
                        ,@(flex options)))))
-        (if (or press? (assq-ref options 'fill) (assq-ref options 'border)) (fill options name here press?) '())
+        (if (or press? overlay? (any (lambda (option) (assq-ref options option)) '(fill border focus)))
+            (fill options name here press? overlay?)
+            '())
         (list (list->vector (map (lambda (child) (paint child here)) children))))))
 
   (define (paint-text key options text parent)
@@ -160,6 +178,7 @@ root's key in those of the nodes, so that trees made with the same one can share
                         (size size)))
         (color . ,(tone (or (assq-ref options 'tone) 'text)))
         (overflow . ,(or (assq-ref options 'overflow) "ellipsis"))
+        ,@(states (focus-state options))
         ,@(match (assq-ref options 'weight) (#f '()) (weight `((font_weight . ,weight))))
         ,@(match (assq-ref options 'family) (#f '()) (family `((font_family . ,family))))
         (layout . ,(flex options)))))
@@ -231,11 +250,12 @@ root's key in those of the nodes, so that trees made with the same one can share
   (define (edges? v) (and (vector? v) (= 4 (vector-length v)) (every size? (vector->list v))))
   (define (valid? name v)
     (case name
-      ((fill border hover) (or (not v) (color? v)))
+      ((fill border hover focus) (or (not v) (color? v)))
       ((tone) (color? v))
       ((gap) (or (symbol? v) (size? v)))
       ((pad) (or (symbol? v) (size? v) (edges? v)))
       ((radius grow shrink) (size? v))
+      ((lift) (or (not v) (and (real? v) (<= 0 v 16))))
       ((size) (or (symbol? v) (and (real? v) (<= 1 v 256))))
       ((weight) (or (not v) (and (exact-integer? v) (<= 100 v 900))))
       ((family) (or (not v) (and (string? v) (<= 1 (string-length v) 128))))
@@ -244,6 +264,8 @@ root's key in those of the nodes, so that trees made with the same one can share
       ((overflow) (member v '("clip" "wrap" "ellipsis")))
       ((wrap) (boolean? v))
       ((press) (eq? v #t))
+      ;; A press is all that can go back to the process that made the tree.
+      ((edit) #f)
       (else (or (size? v) (equal? v "auto")
                 (and (string? v) (<= (string-length v) 8) (string-suffix? "%" v)
                      (size? (string->number (string-drop-right v 1))))))))
@@ -271,7 +293,8 @@ root's key in those of the nodes, so that trees made with the same one can share
          (refuse "key" node-key))
        (hash-set! seen node-key #t)
        (case type
-         ((row column scroll)
+         ((row column scroll overlay)
+          (when (and (eq? type 'overlay) (not parent)) (refuse "an overlay with nothing beneath"))
           (check-options! 'container options)
           (for-each (lambda (child) (loop child node-key (+ depth 1))) children))
          ((box)
@@ -293,7 +316,7 @@ root's key in those of the nodes, so that trees made with the same one can share
 (define (rendering-nodes rendering) (painting-nodes (rendering-painting rendering)))
 (define (rendering-sources rendering) (expansion-sources (rendering-expansion rendering)))
 (define (rendering-actions rendering)
-  "(NODE-KEY . ACTION) for each node that takes a press."
+  "(NODE-KEY . ACTION) for each node that takes a press or typed text."
   (let ((actions (make-hash-table)))
     (for-each (match-lambda ((key . action) (hash-set! actions key action)))
               (expansion-actions (rendering-expansion rendering)))

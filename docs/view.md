@@ -26,6 +26,7 @@ A UI as nested Scheme forms. `examples/design-board.scm` and `scheme/stage-sideb
 | --- | --- |
 | `(row child ...)`, `(column child ...)` | Flex containers |
 | `(scroll child ...)` | A column that scrolls; give it a height, or `#:grow 1 #:basis 0 #:min-height 0` |
+| `(overlay child ...)` | Put last in a container, a column that covers it and takes no space there; what is beneath gets no clicks. Children are centred |
 | `(text part ...)` | Strings and numbers joined into one string |
 | `(button part ...)` | A row with one label and the container options; see below |
 | `(dot tone)`, `(dot tone size)` | A filled circle, 8 pixels wide by default |
@@ -47,10 +48,13 @@ leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children
 | `#:justify` | containers | `"start"` `"center"` `"end"` `"between"` `"around"` |
 | `#:wrap` | containers | `#t` moves children that do not fit to a new line |
 | `#:gap` `#:pad` | containers | pixels or a spacing; `#:pad` also `#(top right bottom left)` |
-| `#:fill` `#:border` `#:hover` | containers | a colour, or `#f` for none; borders are 1 pixel wide |
+| `#:fill` `#:border` `#:hover` `#:focus` | containers | a colour, or `#f` for none; borders are 1 pixel wide. `#:focus` is the fill while it, or what it is in, has the keyboard |
 | `#:radius` | containers | pixels |
+| `#:lift` | containers | pixels to rise under the pointer and sink when pressed |
 | `#:press` | containers | a procedure without arguments, or any value the host understands |
+| `#:edit` | containers | the same for typed text: the host gets the action and each `text` or `keypress` event |
 | `#:tone` | `text` | a colour |
+| `#:focus` | `text` | its colour while what it is in has the keyboard |
 | `#:size` | `text` | pixels or a font size |
 | `#:weight` `#:family` | `text` | 100 to 900; a font name |
 | `#:overflow` | `text` | `"ellipsis"` (default), `"clip"` or `"wrap"` |
@@ -65,7 +69,7 @@ they override those of the view its body returns. A wrong, repeated or valueless
 error when the form is expanded, or when it runs if passed with `apply`.
 
 - Colour, spacing and font size names are symbols: `#:pad 'medium`, `#:size 'large`.
-- `row`, `column`, `scroll` and `button` are containers. Children shrink by default: give a part that must
+- `row`, `column`, `scroll`, `overlay` and `button` are containers. Children shrink by default: give a part that must
   keep its size `#:shrink 0`, and one that should share a row evenly or wrap its text
   `#:grow 1 #:basis 0 #:min-width 0`. What does not fit spills over, except in a `scroll`.
 - A `button` has a `surface-raised` fill, radius 7 and `#(4 10 4 10)` padding, and picks a label
@@ -112,6 +116,7 @@ Weft's `view` zones work this way: an agent calls `view-show!` in the isolated w
 the components with `(hearth pure)`, `(hearth view)` and `(hearth view-tree)`, and the stage paints
 what arrives. `(hearth view-wire)` has the JSON form. Weft loads these four modules and
 nothing else of Hearth's, so they must not import anything outside themselves and Guile.
+Such a tree cannot use `#:edit`.
 
 A render takes effect only if it succeeds: after an error, state, kept drawings and actions are
 those of the last good one. State that a successful render does not reach is dropped.

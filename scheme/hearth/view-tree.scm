@@ -11,7 +11,7 @@
             flex-options option-allowed?))
 
 ;; Turns components into a tree of plain data, (TYPE KEY OPTIONS . CHILDREN), with TYPE one of
-;; row, column, scroll, box and text. It holds no procedure and no colour value of the theme, so
+;; row, column, scroll, overlay, box and text. It holds no procedure and no colour value of the theme, so
 ;; it can leave the process; actions stay here, listed by KEY.
 
 ;; (OPTION . FIELD) for the options that are fields of the renderer's `layout'.
@@ -22,8 +22,8 @@
     (max-width . max_width) (max-height . max_height)))
 (define option-groups
   '((flex key) (box key fill radius border)
-    (container key fill radius border gap pad hover press)
-    (text key tone size weight family overflow)))
+    (container key fill radius border gap pad hover focus lift press edit)
+    (text key tone focus size weight family overflow)))
 (define (option-allowed? group name)
   "Whether NAME is an option of GROUP: flex, box, container or text."
   (->bool (or (assq name flex-options) (memq name (assq-ref option-groups group)))))
@@ -180,7 +180,7 @@
   (let loop ((instance root) (rest '()))
     (append (field instance) (fold-right loop rest (nested (instance-tree instance))))))
 (define (expansion-actions expansion)
-  "(KEY . ACTION) for each node that takes a press."
+  "(KEY . ACTION) for each node that takes a press or typed text."
   (gather instance-actions (expansion-root expansion)))
 (define (expansion-sources expansion)
   "(KEY COMPONENT . SOURCE) for each node: the component and form that drew it."
@@ -253,16 +253,17 @@ it is left as it was when a body fails."
     (define (expand view key depth owner)
       (if (component? (view-type view))
           (expand-component view key depth)
-          (let* ((options (view-options view)) (press (assq-ref options 'press)))
+          (let* ((options (view-options view)) (press (assq-ref options 'press)) (edit (assq-ref options 'edit)))
+            (when (and press edit) (error "A view takes presses or text, not both" (view-source view)))
             (set-instance-sources! owner
               (cons (cons* key (component-id (instance-component owner)) (view-source view)) (instance-sources owner)))
-            (when press (set-instance-actions! owner (acons key press (instance-actions owner))))
+            (when (or press edit) (set-instance-actions! owner (acons key (or press edit) (instance-actions owner))))
             (cons* (view-type view) key
                    ;; The first of an option's values counts; an element's defaults come last.
                    (delete-duplicates
                      (filter-map (match-lambda
                                    (('key . _) #f)
-                                   (('press . action) (and action '(press . #t)))
+                                   (((and name (or 'press 'edit)) . action) (and action (cons name #t)))
                                    (option option))
                                  options)
                      (lambda (a b) (eq? (car a) (car b))))

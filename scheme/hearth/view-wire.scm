@@ -6,7 +6,7 @@
 ;; {type, key, options: {name: value}, children: [node]}, or text: string for a text. Colour,
 ;; spacing and font size names become strings; nothing else that takes one is a symbol.
 
-(define named-options '(fill border hover tone gap pad size))
+(define named-options '(fill border hover focus tone gap pad size))
 
 (define (tree->json tree)
   (match tree

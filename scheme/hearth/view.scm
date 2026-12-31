@@ -3,7 +3,7 @@
   #:use-module (hearth view-tree)
   #:use-module (ice-9 match)
   #:use-module (srfi srfi-1)
-  #:export (row column scroll text dot divider spacer button each
+  #:export (row column scroll overlay text dot divider spacer button each
             define-component define-unchecked-component with-state))
 
 ;; The language components are written in. It exports nothing that draws or changes anything, so
@@ -173,10 +173,13 @@
 (define (make-row source options children) (make-view 'row source options children))
 (define (make-column source options children) (make-view 'column source options children))
 (define (make-scroll source options children) (make-view 'scroll source options children))
+(define (make-overlay source options children)
+  (make-view 'overlay source (append options '((align . "center") (justify . "center"))) children))
 (define (make-text source options children) (make-view 'text source options children))
 (define-element row container make-row)
 (define-element column container make-column)
 (define-element scroll container make-scroll)
+(define-element overlay container make-overlay)
 (define-element text text make-text)
 
 (define (make-box source options defaults) (make-view 'box source (append options defaults) '()))

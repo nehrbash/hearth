@@ -71,6 +71,17 @@
                                   (alphas (row #:fill 'surface (text "a")))))
          "a group covers what is behind it only when it is filled"))
 
+(let* ((drawn (render-view (column (text "beneath") (row #:edit 'search (text "query"))
+                                   (overlay #:fill 'scrim (button "Yes" #:press 'yes #:lift 1 #:focus 'accent)))))
+       (node (lambda (suffix) (find (lambda (n) (equal? (string-append "view" suffix) (field n 'key))) (rendering-nodes drawn)))))
+  (check (equal? '(("view/1" . search) ("view/2/0" . yes)) (rendering-actions drawn)) "text and presses reach their actions")
+  (check (and (field (node "/1") 'input) (not (field (node "/1") 'input_role))) "a text input gets Space as text")
+  (check (equal? #("view/0" "view/1") (field (node "") 'children)) "an overlay takes no space beside its siblings")
+  (check (and (field (node "/2/fill") 'input) (>= (field (node "/2") 'order) (field (node "/0") 'order)))
+         "and covers them for the pointer too"))
+(check (fails? (lambda () (render-view (row #:press 'a #:edit 'b (text "x"))))) "one node takes one kind of input")
+(check (fails? (lambda () (check-tree (expansion-tree (expand-view (row #:edit 'b (text "x"))))))) "a tree from elsewhere takes no text")
+
 ;;; State
 (define-unchecked-component (twice) (with-state ((n 0)) (with-state ((n 1)) (text n))))
 (check (fails? (lambda () (render-view (twice)))) "one name is one state")
