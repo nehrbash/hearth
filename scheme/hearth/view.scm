@@ -47,9 +47,10 @@
   (unless (current-instance) (error "with-state is only available in a component" name))
   (let* ((id (cons name (current-instance)))
          (cell (or (hash-ref (current-store) id)
-                   (let ((new (make-cell (init) #t)))
+                   (let ((new (make-cell (init) #f)))
                      (hash-set! (current-store) id new)
                      new))))
+    (when (cell-live? cell) (error "A component declares this state twice" name))
     (set-cell-live! cell #t)
     cell))
 
@@ -135,8 +136,9 @@
      (map (lambda (item) (with-key key body)) items))))
 
 (define (with-key key view)
-  (make-view (view-type view) (view-source view)
-             (acons 'key key (view-options view)) (view-children view)))
+  (and (view? view)
+       (make-view (view-type view) (view-source view)
+                  (acons 'key key (view-options view)) (view-children view))))
 
 ;; (define-component (NAME . PARAMETERS) BODY ...) takes PARAMETERS as `lambda*' does. Each
 ;; use is an instance with its own state; BODY runs again at every render.
@@ -188,15 +190,28 @@
 
 (define (part->string value) (if (string? value) value (object->string value display)))
 
+;; An item's own key as one path segment, which no position or other item can equal.
+(define (key-segment value)
+  (string-concatenate
+    (cons "=" (map (lambda (c) (case c ((#\~) "~0") ((#\/) "~1") (else (string c))))
+                   (string->list (part->string value))))))
+
+;; The rest list of a `lambda*' that also takes keywords still holds them.
+(define (without-keywords children)
+  (match children
+    (() '())
+    (((? keyword?) _ . rest) (without-keywords rest))
+    ((child . rest) (cons child (without-keywords rest)))))
+
 (define (place children key)
   "CHILDREN as (KEY . VIEW). A child keeps its position's key whether or not its siblings are drawn."
   (append-map
     (lambda (child index)
       (cond ((view? child)
              (let ((own (assq-ref (view-options child) 'key)))
-               (list (cons (child-key key (if own (string-append "=" (part->string own)) (number->string index)))
+               (list (cons (child-key key (if own (key-segment own) (number->string index)))
                            child))))
-            ((pair? child) (place child (child-key key (number->string index))))
+            ((pair? child) (place (without-keywords child) (child-key key (number->string index))))
             ((or (not child) (null? child) (unspecified? child)) '())
             (else (error "Not a view" child))))
     children (iota (length children))))

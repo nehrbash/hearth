@@ -113,6 +113,15 @@
          "auto-placed zones never overlap"))
 
 ;;; console and input region
+(let* ((many (list->vector (map (lambda (i) `((id . ,(format #f "p~a" i)) (kind . "agent") (origin . "h") (presence . "idle"))) (iota 70))))
+       (st (let ((s (make-stage))) (handshake! s #t (put (fixture) "participants" many)) s)))
+  (check (not (has-text? (stage-scene st) "p69")) "a long list starts short")
+  (press st "Show 10 more")
+  (check (has-text? (stage-scene st) "p69") "and every participant can be reached"))
+(let ((st (ready #t)))
+  ((@@ (stage-ui) reset-scene!))
+  ((@@ (stage-ui) mount!) st "broken" #(0 0 100 100) "not a view")
+  (check (pair? (@@ (stage-ui) scene-errors)) "a view that fails is reported and the stage goes on"))
 (let* ((st (ready #t)) (data (lambda () (stage-scene st) ((@@ (stage-ui) stage-data) st))))
   (check (equal? #() (ui-field (data) "input_region")) "the open console takes the whole surface")
   (check (has-text? (stage-scene st) "Waiting for you") "the open console shows the sidebar")

@@ -38,4 +38,18 @@
      (check (assq-ref source 'line) "and the line it was written on"))))
 
 (check (catch #t (lambda () (render-view (row #:colour 'text)) #f) (lambda _ #t)) "a misspelt option is an error")
+
+(define-component (section title #:key note . children)
+  (column (text title) (and note (text note)) children))
+(check (equal? '("Title" "why" "body")
+               (texts (render-view (section "Title" #:note "why" (text "body")))))
+       "a component passes its children on")
+(check (equal? '("b") (texts (render-view (column (each (n '(1 2) #:key n) (and (= n 2) (text "b")))))))
+       "an item may draw nothing")
+(let ((keys (map (lambda (n) (field n 'key))
+                 (rendering-nodes (render-view (column (each (n '("a" "a/fill" "a~1fill") #:key n)
+                                                         (row #:fill 'surface (text n)))))))))
+  (check (= (length keys) (length (delete-duplicates keys))) "item keys cannot collide with generated ones"))
+(define-component (twice) (with-state ((n 0)) (with-state ((n 1)) (text n))))
+(check (catch #t (lambda () (render-view (twice)) #f) (lambda _ #t)) "one name is one state")
 (display "view tests passed\n")

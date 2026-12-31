@@ -1307,14 +1307,26 @@
     ((bark) (lin bark))
     ((hairline) (lin hairline))
     (else (theme-color name))))
-;; Draws VIEW in BOUNDS. Its components keep their state under KEY in ST.
+;; Draws VIEW in BOUNDS, or one line saying why it cannot be. Its components keep their state
+;; under KEY in ST. A view is drawn whole: the renderer rejects a group missing a listed child.
 (define (mount! st key bounds view)
   (let* ((stores (stage-ui-ref st 'view-stores '()))
          (store (or (assoc-ref stores key)
                     (let ((new (make-view-store))) (ui-put! st 'view-stores (acons key new stores)) new)))
-         (drawn (parameterize ((current-tones stage-tone)) (render-view view #:key key #:store store))))
-    (set! actions (append (reverse (rendering-actions drawn)) actions))
-    (tree! bounds (rendering-nodes drawn))))
+         (drawn (catch #t
+                  (lambda ()
+                    (parameterize ((current-tones stage-tone)) (render-view view #:key key #:store store)))
+                  (lambda (tag . args)
+                    (when (memq tag '(quit interrupt)) (apply throw tag args))
+                    (set! scene-errors (cons (string-append key ": " (error-text tag args)) scene-errors))
+                    #f))))
+    (cond ((not drawn)
+           (text! (+ 12 (vector-ref bounds 0)) (+ 12 (vector-ref bounds 1)) (- (vector-ref bounds 2) 24)
+                  (string-append "Cannot draw " key) 13 danger 1))
+          ((budget-full? (length (rendering-nodes drawn))) (note-overflow!))
+          (else
+           (set! actions (append (reverse (rendering-actions drawn)) actions))
+           (tree! bounds (rendering-nodes drawn))))))
 (define* (repl-text key text color #:key (size 13) (face mono) (layout '()) (overflow "wrap"))
   (list `((key . ,key) (kind . "text") (order . 1) (text . ,text) (font_size . ,size) (color . ,(lin color))
           (overflow . ,overflow) ,@face (layout . ,layout))))

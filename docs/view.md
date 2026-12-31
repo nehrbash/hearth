@@ -31,7 +31,8 @@ colour name or a linear RGBA vector; `#:radius`, `#:size`, `#:face`, `#:overflow
 An unknown option is an error that names the form's file and line.
 
 A child that is `#f`, `'()` or unspecified draws nothing and leaves its siblings' keys alone, so
-`(and test view)` is safe anywhere.
+`(and test view)` is safe anywhere. A component with keywords and a rest parameter can pass the
+rest on as children. To size a component where it is used, wrap it: `(row #:grow 1 (item "x"))`.
 
 `(render-view view #:key key #:store store)` returns the nodes, the `(KEY . ACTION)` list and, for
 each node, the component and source location that drew it. An action is any value; the host

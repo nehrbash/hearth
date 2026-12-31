@@ -10,7 +10,7 @@
   (retired? person-retired?) (press person-press))
 
 (define strong '((font_weight . 600)))
-(define most-rows 60)
+(define rows-at-once 60)
 
 (define (past? person) (or (person-retired? person) (equal? "offline" (person-presence person))))
 
@@ -29,7 +29,7 @@
             #:tone (if (equal? presence "working") 'text (presence-tone presence))))))
 
 (define-component (people-section people chat)
-  (with-state ((history? #f))
+  (with-state ((history? #f) (most-rows rows-at-once))
     (let* ((hidden (count past? people))
            (shown (if history? people (remove past? people)))
            (extra (- (length shown) most-rows)))
@@ -41,7 +41,9 @@
         (scroll #:grow 1 #:basis 0 #:min-height 0
           (each (person (if (> extra 0) (take shown most-rows) shown) #:key (person-id person))
             (person-row person))
-          (and (> extra 0) (text "and " extra " more" #:tone 'text-muted)))
+          (and (> extra 0)
+               (button (format #f "Show ~a more" (min extra rows-at-once)) #:fill 'bark
+                       #:press (lambda () (set! most-rows (+ most-rows rows-at-once))))))
         (and (or history? (> hidden 0))
              (button (if history? "Hide past participants" (format #f "Past participants (~a)" hidden))
                      #:fill 'bark #:press (lambda () (set! history? (not history?)))))))))
