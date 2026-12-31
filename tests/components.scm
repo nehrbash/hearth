@@ -1,5 +1,6 @@
 ;; The controls of (hearth components), driven as a panel drives them.
-(use-modules (hearth components) (hearth panel-view) (hearth view) (ice-9 match) (srfi srfi-1))
+(use-modules (hearth components) (hearth panel-view) (hearth view) ((hearth view-tree) #:select (expand-view))
+             (ice-9 match) (srfi srfi-1))
 (define (check value message) (unless value (error message)))
 
 (define panel (make-panel-view))
@@ -49,5 +50,10 @@
 (send! (assq-ref (assoc-ref tips "More") 'key))
 (check (equal? '((speed 100)) done) "a stepper stops at its end")
 (check (not (key-of "Awake")) "a control without an action takes no press")
+
+(check (expand-view (toggle-row "Sync" #t 'sync)) "a switch and a toggle row expand")
+(let ((drawn (panel-view-nodes! (make-panel-view) "s" (form-row #:input 'typed #:capture '("Escape") (text "x")))))
+  (check (any (lambda (node) (equal? #("Escape") (assq-ref node 'capture_keys))) (vector->list drawn))
+         "a captured key is asked of the renderer"))
 
 (display "Component tests passed\n")

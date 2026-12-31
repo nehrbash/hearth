@@ -188,6 +188,9 @@ STILL? nothing glides, comes in or fades out."
           `((key . ,name) ,@parent (kind . "group")
             ,@(cond (press? '((input . #t) (input_role . "button"))) (input? '((input . #t))) (else '()))
             ,@(if (and (or press? input?) (assq-ref options 'autofocus)) '((autofocus . #t)) '())
+            ,@(match (and input? (assq-ref options 'capture))
+                (#f '())
+                (keys `((capture_keys . ,(list->vector keys)))))
             ,@(match (and (or press? input?) (assq-ref options 'tip))
                 (#f '())
                 (tip `((tooltip . ((text . ,tip) (color . ,(tone 'text)) (background . ,(tone 'background)) (radius . 8)
@@ -355,7 +358,7 @@ STILL? nothing glides, comes in or fades out."
       ((press) (eq? v #t))
       ;; A press is all that can go back to the process that made the tree, and a tip would show
       ;; outside the place the host gave it.
-      ((input tip autofocus) #f)
+      ((input tip autofocus capture) #f)
       (else (or (size? v) (equal? v "auto")
                 (and (string? v) (<= (string-length v) 8) (string-suffix? "%" v)
                      (size? (string->number (string-drop-right v 1))))))))

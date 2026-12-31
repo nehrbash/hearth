@@ -23,7 +23,8 @@
 (define option-groups
   '((flex key at glide enter leave)
     (box key at glide enter leave ease fill radius border)
-    (container key at glide enter leave ease fill radius border gap pad hover focus lift press tip input autofocus)
+    (container key at glide enter leave ease fill radius border gap pad hover focus lift press tip input autofocus
+               capture)
     (text key at glide enter leave ease tone focus size weight family spacing overflow)
     (icon key at glide enter leave ease tone focus size filled)
     (part key at glide enter leave tone)

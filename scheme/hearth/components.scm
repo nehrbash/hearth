@@ -2,11 +2,12 @@
   #:pure
   #:use-module (hearth pure)
   #:use-module (hearth view)
-  #:export (pill icon-button spinner rule
+  #:replace (rule)
+  #:export (pill small-pill button-row pager icon-button spinner
             card labelled title heading caption notice confirmation panel-body placeholder
             switch toggle-row radio radio-row slider progress
             form section note form-row form-text form-toggle form-link form-info form-item form-stepper
-            form-select form-slider form-field field-text
+            form-select form-slider form-field field-text form-button form-placeholder
             with-value plain-key))
 
 ;; Controls and layouts any panel can use, in the language of docs/view.md. They name roles of the
@@ -44,13 +45,32 @@
 ;; Shows disabled without an ACTION. BUSY? puts a spinner where the icon is.
 (define-component (pill label action #:key (tone 'surface-raised) (size 'normal) glyph busy? tip
                         (pad #(8 16 8 16)))
-  (row #:press action #:tip tip #:fill tone #:hover tone #:focus 'accent #:lift (and action 1)
-       #:border (and (not (member tone '(primary danger))) 'edge)
-       #:radius 999 #:pad pad #:gap 8 #:align "center" #:justify "center" #:shrink 0
-    (cond (busy? (spinner #:tone (ink tone #t)))
-          (glyph (icon glyph #:size 16 #:focus 'background #:tone (ink tone action)))
-          (else #f))
-    (text label #:size size #:focus 'background #:tone (ink tone action))))
+  (let* ((live? (or action busy?))
+         (accent? (member tone '(primary danger)))
+         ;; Muted text is unreadable on an accent fill.
+         (tone (if (and accent? (not live?)) 'surface-raised tone)))
+    (row #:press action #:tip tip #:fill tone #:hover tone #:focus 'accent #:lift (and action 1)
+         #:border (and live? (not accent?) 'edge)
+         #:radius 999 #:pad pad #:gap 8 #:align "center" #:justify "center" #:shrink 0
+      (cond (busy? (spinner #:tone (ink tone #t)))
+            (glyph (icon glyph #:size 16 #:focus 'background #:tone (ink tone action)))
+            (else #f))
+      (text label #:size size #:focus 'background #:tone (ink tone action)))))
+
+;; As tall with an icon as without, for rows of buttons in a narrow panel.
+(define-component (small-pill label action #:key (tone 'surface-raised) glyph busy?)
+  (pill label action #:tone tone #:glyph glyph #:busy? busy? #:height 32 #:pad #(0 14 0 14)))
+
+(define-component (button-row #:rest buttons)
+  (row #:justify "center" #:align "stretch" #:wrap #t #:gap 8 #:pad #(6 0 6 0) #:shrink 0 buttons))
+
+;; A view, or #f when there is one page. PAGE counts from 0.
+(define (pager page pages previous next)
+  (and (> pages 1)
+       (row #:justify "center" #:align "center" #:gap 12 #:pad #(6 0 6 0) #:shrink 0
+         (pill "Previous" (and (> page 0) previous))
+         (text "Page " (+ 1 page) " of " pages #:tone 'text-muted)
+         (pill "Next" (and (< (+ 1 page) pages) next)))))
 
 ;; LABEL says what the button does. FILL is what it stands on, if anything.
 (define-component (icon-button glyph label action #:key checked? fill (tone 'text) (size 32) (icon-size 18)
@@ -107,14 +127,20 @@
 
 ;;; Choices
 
-(define-component (switch on? action #:key tip)
-  (row #:press action #:tip tip #:width 44 #:height 24 #:radius 12 #:shrink 0 #:ease 150
-       #:fill (if on? 'primary 'track) #:border (and (not on?) 'track-edge)
-       #:hover (if on? 'primary 'track) #:focus (if on? 'accent 'primary-soft)
-    (switch-thumb on? action)))
 (define-component (switch-thumb on? enabled?)
   (row #:at (vector (if on? 23 3) 3) #:glide 150 #:ease 150 #:width 18 #:height 18 #:radius 9
-       #:fill (cond (on? 'on-primary) (enabled? 'thumb) (else (tint 'text-muted 0.4)))))
+       #:fill (cond (on? (if enabled? 'on-primary (tint 'on-primary 0.45)))
+                    (enabled? 'thumb)
+                    (else (tint 'text-muted 0.4)))))
+
+(define (track-fill on? enabled?)
+  (cond ((not on?) 'track) (enabled? 'primary) (else (tint 'primary 0.45))))
+
+(define-component (switch on? action #:key tip)
+  (row #:press action #:tip tip #:width 44 #:height 24 #:radius 12 #:shrink 0 #:ease 150
+       #:fill (track-fill on? action) #:border (and (not on?) 'track-edge)
+       #:hover (track-fill on? action) #:focus (if on? 'accent 'primary-soft)
+    (switch-thumb on? action)))
 
 (define-component (toggle-row label on? action #:key detail)
   (row #:align "center" #:gap 12 #:min-height 28
@@ -183,13 +209,20 @@
 (define-component (note label #:key (tone 'text-muted))
   (column #:pad #(4 8 4 8) #:shrink 0 (text label #:tone tone #:overflow "wrap")))
 
+(define-component (form-button label action #:key (tone 'surface-raised) glyph busy?)
+  (pill label action #:tone tone #:glyph glyph #:busy? busy? #:pad #(10 20 10 20)))
+
 ;; A framed line. With PRESS or INPUT the whole of it is the control.
-(define-component (form-row #:key press input selected? (height 52) autofocus #:rest children)
-  (row #:press press #:input input #:autofocus autofocus
-       #:fill (if selected? 'row-selected 'row) #:border 'row-edge
+(define-component (form-row #:key press input capture selected? (height 52) autofocus #:rest children)
+  (row #:press press #:input input #:capture capture #:autofocus autofocus
+       #:fill (if selected? 'row-selected 'row) #:border (if selected? (tint 'primary 0.7) 'row-edge)
        #:hover (and (or press input) 'row-hover) #:focus (and (or press input) 'primary-soft)
        #:align "center" #:gap 12 #:pad #(8 20 8 20) #:min-height height #:shrink 0
     children))
+
+;; Stands where a list has nothing to show.
+(define-component (form-placeholder glyph label)
+  (form-row (placeholder glyph label #:grow 1)))
 
 (define-component (form-text label detail enabled?)
   (column #:grow 1 #:basis 0 #:min-width 0
@@ -202,7 +235,7 @@
   (form-row #:press action
     (form-text label detail action)
     (row #:width 44 #:height 24 #:radius 12 #:shrink 0 #:ease 150
-         #:fill (if on? 'primary 'track) #:border (and (not on?) 'track-edge)
+         #:fill (track-fill on? action) #:border (and (not on?) 'track-edge)
       (switch-thumb on? action))))
 
 (define-component (form-link glyph label action #:key detail)
@@ -244,24 +277,25 @@
 ;; of them, or a string to show instead.
 (define-component (form-select label options current action #:key detail)
   (with-state ((open? #f))
-    (column #:gap 2 #:shrink 0
-      (form-row #:press (and action (lambda () (set! open? (not open?)) #t))
-                #:input (and open? (lambda (event)
-                                     (and (equal? "Escape" (plain-key event)) (begin (set! open? #f) #t))))
-        (form-text label detail action)
-        (text (cond ((string? current) current)
-                    ((and current (< -1 current (length options))) (list-ref options current))
-                    (else "—"))
-              #:tone 'primary)
-        (icon (if open? "expand_less" "expand_more") #:tone 'text-muted))
-      (and open? action
-           (map (lambda (option index)
-                  (form-row #:press (lambda () (set! open? #f) (with-value action index))
-                            #:height 40 #:selected? (equal? index current)
-                    (row #:width 22 #:shrink 0
-                      (and (equal? index current) (icon "check_circle" #:tone 'primary)))
-                    (text option #:grow 1)))
-                options (iota (length options)))))))
+    (let ((escape (lambda (event)
+                    (and (equal? "Escape" (plain-key event)) (begin (set! open? #f) #t)))))
+      (column #:gap 2 #:shrink 0
+        (form-row #:press (and action (lambda () (set! open? (not open?)) #t))
+                  #:input (and open? escape) #:capture '("Escape")
+          (form-text label detail action)
+          (text (cond ((string? current) current)
+                      ((and current (< -1 current (length options))) (list-ref options current))
+                      (else "—"))
+                #:tone 'primary)
+          (icon (if open? "expand_less" "expand_more") #:tone 'text-muted))
+        (and open? action
+             (map (lambda (option index)
+                    (form-row #:press (lambda () (set! open? #f) (with-value action index))
+                              #:input escape #:capture '("Escape") #:height 40 #:selected? (equal? index current)
+                      (row #:width 22 #:shrink 0
+                        (and (equal? index current) (icon "check_circle" #:tone 'primary)))
+                      (text option #:grow 1)))
+                  options (iota (length options))))))))
 
 (define-component (form-slider glyph label shown fraction action #:key (step 0.05))
   (form-row #:height 72

@@ -66,6 +66,7 @@ leaves its siblings' keys alone, so `(and test view)` is safe. Lists of children
 | `#:input` | containers | the same for every other event it gets, `press`, `drag`, `release`, `scroll`, `text`, `keypress`: a procedure of the event, or a value the host gets with it. May go with `#:press` |
 | `#:tip` | containers with either | a string shown while the pointer rests on it |
 | `#:autofocus` | containers with either | `#t` gives it the keyboard when it appears |
+| `#:capture` | containers with `#:input` | a list of `"Escape"` and `"Tab"`, which it then gets as a `keypress` instead of closing the panel or moving on; or `#f` |
 | `#:tone` | `text`, `icon`, `part`, `native` and what builds on it | a colour |
 | `#:focus` | `text`, `icon` | its colour while what it is in has the keyboard |
 | `#:size` | `text`, `icon` | pixels or a font size |
