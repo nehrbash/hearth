@@ -7,12 +7,12 @@
             make-component component? component-id component-body register-component! forget-drawings!
             state-cell cell-ref cell-set! with-key without-keywords
             make-view-store expand-view verify-views
-            expansion-tree expansion-actions expansion-sources
-            flex-options option-allowed?))
+            expansion-tree expansion-actions expansion-inputs expansion-sources
+            flex-options option-allowed? leaf-type?))
 
 ;; Turns components into a tree of plain data, (TYPE KEY OPTIONS . CHILDREN), with TYPE one of
-;; row, column, scroll, overlay, box and text. It holds no procedure and no colour value of the theme, so
-;; it can leave the process; actions stay here, listed by KEY.
+;; row, column, scroll, overlay, box, text, icon, part, native and embed. It holds no procedure and no
+;; colour value of the theme, so it can leave the process; actions stay here, listed by KEY.
 
 ;; (OPTION . FIELD) for the options that are fields of the renderer's `layout'.
 (define flex-options
@@ -21,12 +21,20 @@
     (min-width . min_width) (min-height . min_height)
     (max-width . max_width) (max-height . max_height)))
 (define option-groups
-  '((flex key at glide) (box key at glide fill radius border)
-    (container key at glide fill radius border gap pad hover focus lift press tip edit)
-    (text key at glide tone focus size weight family overflow)))
+  '((flex key at glide enter leave)
+    (box key at glide enter leave ease fill radius border)
+    (container key at glide enter leave ease fill radius border gap pad hover focus lift press tip input autofocus)
+    (text key at glide enter leave ease tone focus size weight family spacing overflow)
+    (icon key at glide enter leave ease tone focus size filled)
+    (part key at glide enter leave tone)
+    (native key at glide enter leave tone)))
 (define (option-allowed? group name)
-  "Whether NAME is an option of GROUP: flex, box, container or text."
+  "Whether NAME is an option of GROUP: flex, box, container, text, icon, part or native."
   (->bool (or (assq name flex-options) (memq name (assq-ref option-groups group)))))
+
+(define (leaf-type? type)
+  "Whether what follows the options of a TYPE is one value rather than children."
+  (memq type '(text icon part native embed)))
 
 ;; What it is (one of those types or a component), where it was written, its options, and its
 ;; children or, for a component, its arguments.
@@ -86,7 +94,7 @@
   (cells instance-cells set-instance-cells!)       ; (NAME . CELL)
   (reads instance-reads set-instance-reads!)       ; (CELL . VERSION)
   (tree instance-tree set-instance-tree!)
-  (actions instance-actions set-instance-actions!) ; (KEY . ACTION), its own nodes only
+  (actions instance-actions set-instance-actions!) ; (KEY press|input . ACTION), its own nodes only
   (sources instance-sources set-instance-sources!) ; (KEY NAME . SOURCE), likewise
   (output instance-output set-instance-output!)
   (checked instance-checked set-instance-checked!) ; the render that last asked whether it is
@@ -175,13 +183,19 @@
   "The instances in TREE that are not inside another."
   (match tree
     ((? instance? instance) (list instance))
-    ((_ _ _ . children) (if (every string? children) '() (append-map nested children)))))
+    ((type _ _ . children) (if (leaf-type? type) '() (append-map nested children)))))
 (define (gather field root)
   (let loop ((instance root) (rest '()))
     (append (field instance) (fold-right loop rest (nested (instance-tree instance))))))
+(define (gather-actions kind expansion)
+  (filter-map (match-lambda ((key a-kind . action) (and (eq? kind a-kind) (cons key action))))
+              (gather instance-actions (expansion-root expansion))))
 (define (expansion-actions expansion)
-  "(KEY . ACTION) for each node that takes a press or typed text."
-  (gather instance-actions (expansion-root expansion)))
+  "(KEY . ACTION) for each node that can be pressed."
+  (gather-actions 'press expansion))
+(define (expansion-inputs expansion)
+  "(KEY . ACTION) for each node that takes other events."
+  (gather-actions 'input expansion))
 (define (expansion-sources expansion)
   "(KEY COMPONENT . SOURCE) for each node: the component and form that drew it."
   (gather instance-sources (expansion-root expansion)))
@@ -190,7 +204,7 @@
   (match tree
     ((? instance? instance) (instance-output instance))
     ((type key options . children)
-     (if (eq? type 'text) tree (cons* type key options (map filled children))))))
+     (if (leaf-type? type) tree (cons* type key options (map filled children))))))
 
 ;; When set, each render is repeated without any reuse and must give the same tree.
 (define verify-views (make-parameter #f))
@@ -230,7 +244,7 @@ it is left as it was when a body fails."
                (match (instance-id inner)
                  ((depth . key) (if (clean? inner) inner (expand-component (instance-view inner) key depth)))))
               ((type key options . children)
-               (if (eq? type 'text) tree (cons* type key options (map again children)))))))))
+               (if (leaf-type? type) tree (cons* type key options (map again children)))))))))
 
     (define (expand-component view key depth)
       (let* ((id (cons depth key)) (component (view-type view)) (found (hash-ref instances id))
@@ -253,25 +267,28 @@ it is left as it was when a body fails."
     (define (expand view key depth owner)
       (if (component? (view-type view))
           (expand-component view key depth)
-          (let* ((options (view-options view)) (press (assq-ref options 'press)) (edit (assq-ref options 'edit)))
-            (when (and press edit) (error "A view takes presses or text, not both" (view-source view)))
+          (let* ((options (view-options view)) (press (assq-ref options 'press)) (input (assq-ref options 'input)))
             (set-instance-sources! owner
               (cons (cons* key (component-id (instance-component owner)) (view-source view)) (instance-sources owner)))
-            (when (or press edit) (set-instance-actions! owner (acons key (or press edit) (instance-actions owner))))
+            (when input (set-instance-actions! owner (acons key (cons 'input input) (instance-actions owner))))
+            (when press (set-instance-actions! owner (acons key (cons 'press press) (instance-actions owner))))
             (cons* (view-type view) key
                    ;; The first of an option's values counts; an element's defaults come last.
                    (delete-duplicates
                      (filter-map (match-lambda
                                    (('key . _) #f)
-                                   (((and name (or 'press 'edit)) . action) (and action (cons name #t)))
+                                   (((and name (or 'press 'input)) . action) (and action (cons name #t)))
                                    (option option))
                                  options)
                      (lambda (a b) (eq? (car a) (car b))))
-                   (if (eq? 'text (view-type view))
-                       (list (string-concatenate (map part->string (view-children view))))
+                   (cond
+                      ((eq? 'text (view-type view))
+                       (list (string-concatenate (map part->string (view-children view)))))
+                      ((leaf-type? (view-type view)) (view-children view))
+                      (else
                        (let ((children (place (view-children view) key)))
                          (check-distinct! children)
-                         (map (match-lambda ((key . child) (expand child key 0 owner))) children)))))))
+                         (map (match-lambda ((key . child) (expand child key 0 owner))) children))))))))
 
     (set-store-serial! store serial)
     (parameterize ((drawing? #t)) (expand-component outermost key 0)))
@@ -288,7 +305,7 @@ it is left as it was when a body fails."
 
   (define (comparable root)
     (cons (instance-output root)
-          (map (match-lambda ((key . action) (cons key (if (procedure? action) 'procedure action))))
+          (map (match-lambda ((key kind . action) (list key kind (if (procedure? action) 'procedure action))))
                (gather instance-actions root))))
 
   ;; An element on its own is drawn by a component, so that every node has an owner.

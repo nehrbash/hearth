@@ -3,7 +3,8 @@
   #:export (tree->json json->tree))
 
 ;; The JSON form of a drawn tree, for a view whose components run in another process:
-;; {type, key, options: {name: value}, children: [node]}, or text: string for a text. Colour,
+;; {type, key, options: {name: value}, children: [node]}, or text: string for a text and for the name
+;; of an icon or part. Colour,
 ;; spacing and font size names become strings; nothing else that takes one is a symbol. A tint is
 ;; [colour name, opacity].
 
@@ -21,7 +22,7 @@
                                      (#((? symbol? tone) opacity) (vector (symbol->string tone) opacity))
                                      (_ value)))))
                           options))
-       ,(if (eq? type 'text)
+       ,(if (memq type '(text icon part))
             (cons "text" (car rest))
             (cons "children" (list->vector (map tree->json rest))))))))
 
@@ -39,6 +40,6 @@
                 value))))
   (let ((type (string->symbol (field "type"))))
     (cons* type (field "key") (map option (or (field "options") '()))
-           (if (eq? type 'text)
+           (if (memq type '(text icon part))
                (list (field "text"))
                (map json->tree (vector->list (or (field "children") #())))))))

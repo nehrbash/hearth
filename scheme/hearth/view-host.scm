@@ -6,10 +6,10 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:re-export (make-view-store expand-view verify-views forget-drawings!
-               expansion-tree expansion-actions expansion-sources)
+               expansion-tree expansion-actions expansion-inputs expansion-sources)
   #:export (make-painter paint-tree check-tree render-view current-tones
             painting-nodes painting-presses
-            rendering-nodes rendering-actions rendering-sources))
+            rendering-nodes rendering-actions rendering-inputs rendering-sources))
 
 ;; Paints the trees of (hearth view-tree) as keyed renderer nodes.
 
@@ -34,12 +34,12 @@
 
 (define-record-type <painting> (make-painting nodes presses) painting?
   (nodes painting-nodes)       ; the root first
-  (presses painting-presses))  ; (NODE-KEY . TREE-KEY) for each that takes a press or text
+  (presses painting-presses))  ; (NODE-KEY . TREE-KEY) for each that takes a press or other input
 
 (define tree-type car)
 (define tree-key cadr)
 (define tree-options caddr)
-(define tree-children cdddr) ; of a text, its string
+(define tree-children cdddr) ; of a leaf, its one value
 
 (define (find-by-key trees)
   "A procedure that finds one of TREES by key, trying first where it is told to look."
@@ -58,7 +58,7 @@
   (cond
     ((not old) new)
     ((eq? new old) old)
-    ((or (eq? 'text (tree-type new)) (eq? 'text (tree-type old))) (if (equal? new old) old new))
+    ((or (leaf-type? (tree-type new)) (leaf-type? (tree-type old))) (if (equal? new old) old new))
     (else
      (let* ((find-old (find-by-key (tree-children old)))
             (shared (let loop ((children (tree-children new)) (guess (tree-children old)) (out '()))
@@ -74,10 +74,11 @@
 
 (define key-limit 96)
 
-(define* (paint-tree tree #:key (painter (make-painter)) name context (finish identity))
+(define* (paint-tree tree #:key (painter (make-painter)) name context still? (finish identity))
   "The renderer's nodes for TREE. PAINTER keeps what did not change since its last tree. FINISH
 completes each node; what it or `current-tones' depends on belongs in CONTEXT. NAME replaces the
-root's key in those of the nodes, so that trees made with the same one can share a scene."
+root's key in those of the nodes, so that trees made with the same one can share a scene. With
+STILL? nothing glides, comes in or fades out."
   (define groups (painter-groups painter))
   (define names (painter-names painter))
   (define tones (painter-tones painter))
@@ -118,16 +119,30 @@ root's key in those of the nodes, so that trees made with the same one can share
   (define (in-flow? tree)
     (not (or (eq? 'overlay (tree-type tree)) (assq-ref (tree-options tree) 'at))))
 
-  ;; A lifted state replaces the offset, so it has to repeat the place.
-  (define (motion options)
+  ;; A lifted state replaces the offset, so it has to repeat the place. EASED? says whether the
+  ;; node itself has the colour that `#:ease' is about.
+  (define* (motion options #:key eased? sized?)
     (let* ((at (assq-ref options 'at)) (lift (assq-ref options 'lift))
-           (glide (or (assq-ref options 'glide) (and lift 80)))
-           (raised (lambda (by) (match (or at #(0 0)) (#(x y) (vector x (+ y by)))))))
+           (glide (and=> (assq-ref options 'glide) (lambda (ms) (if still? 0 ms))))
+           (raised (lambda (by) (match (or at #(0 0)) (#(x y) (vector x (+ y by))))))
+           (transitions
+            (append (cond ((and glide at) `((offset . ,glide)))
+                          (glide `((place . ,glide) ,@(if sized? `((size . ,glide)) '()) (easing . "out_cubic")))
+                          (else '()))
+                    (if (and lift (not (and glide at))) '((offset . 80)) '())
+                    (if eased? (ease options) '()))))
       (append (if at `((offset . ,at)) '())
-              (if glide `((transitions . ((offset . ,glide)))) '())
+              (if (null? transitions) '() `((transitions . ,transitions)))
+              (match (and (not still?) (assq-ref options 'enter))
+                (#f '())
+                (ms `((enter . ((ms . ,ms) (offset . #(0 8)))))))
+              (match (and (not still?) (assq-ref options 'leave)) (#f '()) (ms `((leave . ,ms))))
               (if lift
                   `((states . ((hover . ((offset . ,(raised (- lift))))) (pressed . ((offset . ,(raised lift)))))))
                   '()))))
+
+  (define (ease options)
+    (match (assq-ref options 'ease) (#f '()) (ms `((color . ,(if still? 0 ms))))))
 
   (define (veil alpha) (with-opacity (tone 'text) alpha))
 
@@ -150,7 +165,7 @@ root's key in those of the nodes, so that trees made with the same one can share
     (let ((paint (box-paint options)))
       (node -1
         `((key . ,(string-append name "/fill")) ,@parent (kind . "rect") ,@paint
-          ,@(if press?
+          ,@(if (or press? (assq-ref options 'hover))
                 (states `(hover . ((color . ,(match (assq-ref options 'hover)
                                                (#f (if (assq-ref options 'fill)
                                                        (tone-mix (assq-ref paint 'color) (tone 'text) 0.10)
@@ -159,21 +174,24 @@ root's key in those of the nodes, so that trees made with the same one can share
                         (focus-state options))
                 (states (focus-state options)))
           ,@(if blocks? '((input . #t)) '())
+          ,@(match (ease options) (() '()) (color `((transitions . ,color))))
           (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)))))))
 
   (define (paint-group tree parent)
     (let* ((key (tree-key tree)) (options (tree-options tree)) (children (tree-children tree))
-           (name (node-key key)) (press? (assq-ref options 'press)) (edit? (assq-ref options 'edit))
+           (name (node-key key)) (press? (assq-ref options 'press)) (input? (assq-ref options 'input))
            (overlay? (eq? 'overlay (tree-type tree))) (here `((parent . ,name))))
       (append
-        (if (or press? edit?) (list (cons name key)) '())
+        (if (or press? input?) (list (cons name key)) '())
         ;; Level with text, so that a host's frame around the whole view stays above it.
         (node (if overlay? 1 0)
           `((key . ,name) ,@parent (kind . "group")
-            ,@(cond (press? '((input . #t) (input_role . "button"))) (edit? '((input . #t))) (else '()))
-            ,@(match (and press? (assq-ref options 'tip))
+            ,@(cond (press? '((input . #t) (input_role . "button"))) (input? '((input . #t))) (else '()))
+            ,@(if (and (or press? input?) (assq-ref options 'autofocus)) '((autofocus . #t)) '())
+            ,@(match (and (or press? input?) (assq-ref options 'tip))
                 (#f '())
                 (tip `((tooltip . ((text . ,tip) (color . ,(tone 'text)) (background . ,(tone 'background)) (radius . 8)
+                                   (border . ((width . 1) (color . ,(tone 'tip-edge))))
                                    (font_size . ,(theme-font-size 'smaller)))))))
             ,@(motion options)
             (children . ,(list->vector (filter-map (lambda (child)
@@ -183,7 +201,7 @@ root's key in those of the nodes, so that trees made with the same one can share
                        ,@(if (eq? 'scroll (tree-type tree)) '((overflow . "scroll")) '())
                        ,@(if overlay? '((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0)) '())
                        ,@(flex options)))))
-        (if (or press? overlay? (any (lambda (option) (assq-ref options option)) '(fill border focus)))
+        (if (or press? overlay? (any (lambda (option) (assq-ref options option)) '(fill border focus hover)))
             (fill options name here press? overlay?)
             '())
         (list (list->vector (map (lambda (child) (paint child here)) children))))))
@@ -197,15 +215,55 @@ root's key in those of the nodes, so that trees made with the same one can share
         (color . ,(tone (or (assq-ref options 'tone) 'text)))
         (overflow . ,(or (assq-ref options 'overflow) "ellipsis"))
         ,@(states (focus-state options))
-        ,@(motion options)
+        ,@(motion options #:eased? #t)
         ,@(match (assq-ref options 'weight) (#f '()) (weight `((font_weight . ,weight))))
         ,@(match (assq-ref options 'family) (#f '()) (family `((font_family . ,family))))
+        ,@(match (assq-ref options 'spacing) (#f '()) (spacing `((letter_spacing . ,spacing))))
         (layout . ,(flex options)))))
 
+  (define (paint-icon key options name parent)
+    (let ((glyph (theme-icon name (assq-ref options 'filled))))
+      (paint-text key
+                  (append (if glyph `((family . ,(cdr glyph))) '()) `((shrink . 0) (overflow . "clip"))
+                          (if (assq 'size options) '() '((size . 18))) options)
+                  (if glyph (car glyph) "") parent)))
+
+  ;; Fields without a key or a parent get one here.
+  (define* (paint-nodes key options nodes parent #:optional (style '()))
+    (let* ((name (node-key key))
+           (nodes (map (lambda (node index)
+                         (let ((node (if (assq 'key node) node
+                                         (acons 'key (string-append name "/" (number->string index)) node))))
+                           (if (assq 'parent node) node (acons 'parent name node))))
+                       nodes (iota (length nodes))))
+           (flows? (lambda (node)
+                     (and (equal? name (assq-ref node 'parent))
+                          (and=> (assq-ref node 'layout)
+                                 (lambda (layout) (not (equal? "absolute" (assq-ref layout 'position)))))))))
+      (append (node 0 `((key . ,name) ,@parent (kind . "group") ,@(motion options)
+                        (children . ,(list->vector (map (lambda (node) (assq-ref node 'key)) (filter flows? nodes))))
+                        (layout . (,@style ,@(flex options)))))
+              nodes)))
+
+  (define (paint-native key options fields parent)
+    (define (given? name) (assq name fields))
+    (list (finish
+           (append `((key . ,(node-key key)) ,@parent (layout . ,(flex options)))
+                   (if (given? 'order) '() '((order . 1)))
+                   (cond ((assq-ref options 'tone) => (lambda (name) `((color . ,(tone name)))))
+                         ((and (not (given? 'color)) (equal? "document" (assq-ref fields 'kind)))
+                          `((color . ,(tone 'text))))
+                         (else '()))
+                   (if (and (equal? "document" (assq-ref fields 'kind)) (not (given? 'palette)))
+                       `((palette . ((muted . ,(tone 'text-muted)) (link . ,(tone 'primary))
+                                     (accent . ,(tone 'accent)) (code . ,(tone 'accent)))))
+                       '())
+                   (motion options #:eased? #t)
+                   (remove (lambda (field) (memq (car field) '(key parent layout))) fields)))))
   (define (paint-box key options parent)
     (node 0
       `((key . ,(node-key key)) ,@parent
-        ,@(motion options)
+        ,@(motion options #:eased? #t #:sized? #t)
         ,@(if (or (assq-ref options 'fill) (assq-ref options 'border))
               `((kind . "rect") ,@(box-paint options))
               '((kind . "group") (children . #())))
@@ -215,6 +273,12 @@ root's key in those of the nodes, so that trees made with the same one can share
     (match tree
       (('text key options text) (paint-text key options text parent))
       (('box key options) (paint-box key options parent))
+      (('icon key options name) (paint-icon key options name parent))
+      (('native key options fields) (paint-native key options fields parent))
+      (('embed key options nodes) (paint-nodes key options nodes parent))
+      (('part key options name)
+       (paint-nodes key options ((theme-part name) (tone (or (assq-ref options 'tone) 'primary)) still?) parent
+                    '((direction . "row") (align . "center"))))
       ((_ key . _)
        (let ((old (hash-ref groups key)))
          (if (and old (eq? tree (car old)) (equal? parent (cadr old)))
@@ -239,13 +303,13 @@ root's key in those of the nodes, so that trees made with the same one can share
     (let ((live (make-hash-table)))
       (let loop ((tree tree))
         (hash-set! live (tree-key tree) #t)
-        (unless (eq? 'text (tree-type tree)) (for-each loop (tree-children tree))))
+        (unless (leaf-type? (tree-type tree)) (for-each loop (tree-children tree))))
       (for-each (lambda (table)
                   (for-each (lambda (key) (unless (hash-ref live key) (hash-remove! table key)))
                             (hash-map->list (lambda (key _) key) table)))
                 (list groups names))))
 
-  (let ((context (list context name (theme-revision))))
+  (let ((context (list context name still? (theme-revision))))
     (unless (equal? context (painter-context painter))
       (hash-clear! groups)
       (hash-clear! tones)
@@ -278,10 +342,12 @@ root's key in those of the nodes, so that trees made with the same one can share
       ((radius grow shrink) (size? v))
       ((lift) (or (not v) (and (real? v) (<= 0 v 16))))
       ((at) (or (not v) (match v (#(x y) (and (size? x) (size? y))) (_ #f))))
-      ((glide) (or (not v) (and (real? v) (<= 0 v 2000))))
+      ((glide ease enter leave) (or (not v) (and (real? v) (<= 0 v 2000))))
       ((size) (or (symbol? v) (and (real? v) (<= 1 v 256))))
       ((weight) (or (not v) (and (exact-integer? v) (<= 100 v 900))))
       ((family) (or (not v) (and (string? v) (<= 1 (string-length v) 128))))
+      ((spacing) (or (not v) (and (real? v) (<= 0 v 32))))
+      ((filled) (boolean? v))
       ((align self) (member v '("start" "center" "end" "stretch")))
       ((justify) (member v '("start" "center" "end" "between" "around")))
       ((overflow) (member v '("clip" "wrap" "ellipsis")))
@@ -289,7 +355,7 @@ root's key in those of the nodes, so that trees made with the same one can share
       ((press) (eq? v #t))
       ;; A press is all that can go back to the process that made the tree, and a tip would show
       ;; outside the place the host gave it.
-      ((edit tip) #f)
+      ((input tip autofocus) #f)
       (else (or (size? v) (equal? v "auto")
                 (and (string? v) (<= (string-length v) 8) (string-suffix? "%" v)
                      (size? (string->number (string-drop-right v 1))))))))
@@ -329,6 +395,11 @@ root's key in those of the nodes, so that trees made with the same one can share
           (match children
             (((? string? text)) (when (> (string-length text) most-text) (refuse "text too long")))
             (_ (refuse "text"))))
+         ((icon part)
+          (check-options! type options)
+          (match children
+            (((? string? name)) (when (> (string-length name) 64) (refuse "name too long")))
+            (_ (refuse "name"))))
          (else (refuse "type" type))))
       (_ (refuse "node" tree))))
   tree)
@@ -339,16 +410,21 @@ root's key in those of the nodes, so that trees made with the same one can share
   (painting rendering-painting) (expansion rendering-expansion))
 (define (rendering-nodes rendering) (painting-nodes (rendering-painting rendering)))
 (define (rendering-sources rendering) (expansion-sources (rendering-expansion rendering)))
+(define (by-node actions rendering)
+  (let ((table (make-hash-table)))
+    (for-each (match-lambda ((key . action) (hash-set! table key action))) actions)
+    (filter-map (match-lambda ((name . key) (and=> (hash-ref table key) (lambda (action) (cons name action)))))
+                (painting-presses (rendering-painting rendering)))))
 (define (rendering-actions rendering)
-  "(NODE-KEY . ACTION) for each node that takes a press or typed text."
-  (let ((actions (make-hash-table)))
-    (for-each (match-lambda ((key . action) (hash-set! actions key action)))
-              (expansion-actions (rendering-expansion rendering)))
-    (map (match-lambda ((name . key) (cons name (hash-ref actions key))))
-         (painting-presses (rendering-painting rendering)))))
+  "(NODE-KEY . ACTION) for each node that can be pressed."
+  (by-node (expansion-actions (rendering-expansion rendering)) rendering))
+(define (rendering-inputs rendering)
+  "(NODE-KEY . ACTION) for each node that takes other events."
+  (by-node (expansion-inputs (rendering-expansion rendering)) rendering))
 
 (define* (render-view view #:key (key "view") (store (make-view-store)) (painter (make-painter)) context
-                      (finish identity))
+                      still? (finish identity))
   (let ((expansion (expand-view view #:key key #:store store)))
-    (make-rendering (paint-tree (expansion-tree expansion) #:painter painter #:context context #:finish finish)
+    (make-rendering (paint-tree (expansion-tree expansion) #:painter painter #:context context #:still? still?
+                                #:finish finish)
                     expansion)))

@@ -3,7 +3,8 @@
   #:use-module (hearth view-tree)
   #:use-module (ice-9 match)
   #:use-module (srfi srfi-1)
-  #:export (row column scroll overlay text dot divider spacer button each tint
+  #:export (row column scroll overlay text icon part image path document native embed
+            dot divider spacer button each tint
             define-component define-unchecked-component with-state))
 
 ;; The language components are written in. It exports nothing that draws or changes anything, so
@@ -207,6 +208,60 @@
   (unless (null? children) (error "A spacer takes no children" source))
   (make-box source options '((grow . 1))))
 (define-element spacer flex make-spacer)
+
+;; What the theme draws under a name: a glyph of its icon font, or one of its parts.
+(define (named-leaf type)
+  (lambda (source options children)
+    (match children
+      (((? string? name)) (make-view type source options children))
+      (_ (error "Takes one name" type source)))))
+(define make-icon (named-leaf 'icon))
+(define make-part (named-leaf 'part))
+(define-element icon icon make-icon)
+(define-element part part make-part)
+
+;; The way out of this language: one node of the renderer's, given as its FIELDS.
+(define (make-native source options children)
+  (match children
+    ((((? pair? field) ...)) (make-view 'native source options children))
+    (_ (error "native takes the fields of one node" source))))
+(define-element native native make-native)
+(define (native-of source options . fields)
+  (make-native source options (list (filter identity fields))))
+
+;; PICTURE is what the renderer takes, such as ((asset . "art/moon.png")).
+(define (make-image source options children)
+  (match children
+    ((picture) (native-of source options '(kind . "image") `(image . ,picture)))
+    ((picture opacity)
+     (native-of source options '(kind . "image") `(image . ,picture) `(color . ,(vector 1.0 1.0 1.0 opacity))))
+    (_ (error "An image takes a picture and perhaps an opacity" source))))
+(define-element image native make-image)
+
+;; COMMANDS in a box WIDTH by HEIGHT, filled, or drawn as a line STROKE wide.
+(define (make-path source options children)
+  (define (shape commands width height . stroke)
+    (native-of source (append options `((width . ,width) (height . ,height) (shrink . 0)))
+               '(kind . "path") `(bounds . ,(vector 0 0 width height))
+               `(path . ((commands . ,(if (vector? commands) commands (list->vector commands)))
+                         (fill . ,(null? stroke))
+                         ,@(if (null? stroke) '() `((stroke . ((width . ,(car stroke))))))))))
+  (apply shape children))
+(define-element path native make-path)
+
+(define (make-document source options children)
+  (match children
+    ((format markup)
+     (native-of source options '(kind . "document") `(format . ,format) `(markup . ,markup)))
+    (_ (error "A document takes its format and markup" source))))
+(define-element document native make-document)
+
+;; Several of the renderer's nodes, which keep the keys they have.
+(define (make-embed source options children)
+  (match children
+    ((nodes) (make-view 'embed source options (list (if (vector? nodes) (vector->list nodes) nodes))))
+    (_ (error "embed takes one list of nodes" source))))
+(define-element embed flex make-embed)
 
 (define (label-tone fill)
   (case fill ((primary) 'on-primary) ((danger) 'on-danger) (else 'text)))

@@ -413,6 +413,14 @@ struct Durations {
 fn white() -> [f32; 4] {
     [1.0; 4]
 }
+/// How a node comes in when a scene adds it under a parent that was already there.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+struct Enter {
+    ms: u32,
+    /// Where it starts, from its place.
+    #[serde(default)]
+    offset: [f32; 2],
+}
 fn one() -> f32 {
     1.0
 }
@@ -844,6 +852,8 @@ struct Definition {
     #[serde(default)]
     leave: Option<u32>,
     #[serde(default)]
+    enter: Option<Enter>,
+    #[serde(default)]
     text: String,
     #[serde(default = "font_size")]
     font_size: f32,
@@ -1261,11 +1271,17 @@ fn parse(values: &[Value], roots: Option<&AssetRoots>) -> Result<Parsed> {
                 node.transitions.scale.unwrap_or(0),
                 node.transitions.place.unwrap_or(0),
                 node.transitions.size.unwrap_or(0),
-                node.leave.unwrap_or(0)
+                node.leave.unwrap_or(0),
+                node.enter.map_or(0, |enter| enter.ms)
             ]
             .iter()
             .all(|ms| *ms <= 10000),
             "Transition exceeds 10000 ms"
+        );
+        ensure!(
+            node.enter.is_none_or(|enter| bounded(&enter.offset)),
+            "node {}: invalid enter offset",
+            node.key
         );
         for (name, style) in &node.states {
             ensure!(!name.is_empty() && name.len() <= 128, "Invalid state name");
@@ -1495,6 +1511,8 @@ struct Retained {
     slide: [Prop<f64>; 2],
     /// How much larger the node still is than the last scene made it.
     growth: [Prop<f64>; 2],
+    /// Below 1 while the node comes in.
+    presence: Prop<f64>,
     /// Switches with the state; borders do not tween.
     border: Option<graph::Line>,
     /// Rects Rust adds to a blob's declared ones; they survive patches.
@@ -1526,6 +1544,7 @@ impl Retained {
             scale: Prop::new(f64::from(scale))?,
             slide: [Prop::new(0.0)?; 2],
             growth: [Prop::new(0.0)?; 2],
+            presence: Prop::new(1.0)?,
         })
     }
     /// A tween over `ms` with the node's easing.
@@ -1594,6 +1613,25 @@ impl Retained {
         }
         Ok(())
     }
+    /// Starts fading in, for a node its parent did not have before.
+    fn come_in(&mut self) -> Result<()> {
+        let Some(enter) = self.definition.enter.filter(|enter| enter.ms > 0) else {
+            return Ok(());
+        };
+        let tween = |easing| -> Result<Transition> {
+            Ok(Transition::Tween {
+                duration: Seconds::new(f64::from(enter.ms) / 1000.0)?,
+                easing,
+            })
+        };
+        self.presence = Prop::new(0.0)?;
+        self.presence.transition_to(1.0, tween(Easing::EaseInOut)?)?;
+        for (left, from) in self.slide.iter_mut().zip(enter.offset) {
+            *left = Prop::new(f64::from(from))?;
+            left.transition_to(0.0, tween(Easing::OutCubic)?)?;
+        }
+        Ok(())
+    }
     /// Starts the glide from a place and size that differed `by` this much.
     fn slide_from(&mut self, by: [f32; 4]) -> Result<()> {
         let place = self.definition.transitions.place.unwrap_or(0);
@@ -1602,12 +1640,13 @@ impl Retained {
             (place, self.eased(place)?, [by[0], by[1]]),
             (size, self.eased(size)?, [by[2], by[3]]),
         ];
+        let coming = self.presence.is_active();
         for (left, (ms, transition, by)) in
             [&mut self.slide, &mut self.growth].into_iter().zip(moves)
         {
-            if ms == 0 {
+            if ms == 0 && !coming {
                 *left = [Prop::new(0.0)?; 2];
-            } else if by != [0.0; 2] {
+            } else if ms > 0 && by != [0.0; 2] {
                 for (left, by) in left.iter_mut().zip(by) {
                     *left = Prop::new(left.value() + f64::from(by))?;
                     left.transition_to(0.0, transition)?;
@@ -1630,7 +1669,10 @@ impl Retained {
             || self.slide.iter().any(Prop::is_active)
     }
     fn active(&self) -> bool {
-        self.color.is_active() || self.moving() || self.growth.iter().any(Prop::is_active)
+        self.color.is_active()
+            || self.presence.is_active()
+            || self.moving()
+            || self.growth.iter().any(Prop::is_active)
     }
 }
 /// What a dropped node last looked like, fading in its place under its parent.
@@ -2059,6 +2101,11 @@ impl InteractiveScene {
             .collect();
         for (node, bounds) in retained.iter_mut().zip(&resolved) {
             let Some(&old) = placed_at.get(node.definition.key.as_str()) else {
+                if let Some(parent) = &node.definition.parent
+                    && placed_at.contains_key(parent.as_str())
+                {
+                    node.come_in()?;
+                }
                 continue;
             };
             if self.nodes[old].definition.parent == node.definition.parent {
@@ -2749,6 +2796,7 @@ impl InteractiveScene {
             changed |= node.x.advance(delta).changed;
             changed |= node.y.advance(delta).changed;
             changed |= node.scale.advance(delta).changed;
+            changed |= node.presence.advance(delta).changed;
             for left in node.slide.iter_mut().chain(&mut node.growth) {
                 changed |= left.advance(delta).changed;
             }
@@ -3303,6 +3351,29 @@ impl InteractiveScene {
                             tone: definition.tone,
                         });
                     }
+                }
+                let presence = node.presence.value().clamp(0.0, 1.0) as f32;
+                if presence < 1.0 {
+                    let children = output.split_off(first);
+                    let faded = Node::Fade {
+                        opacity: presence,
+                        children,
+                    };
+                    // As for a ghost: the clip keeps the fade's own target small.
+                    let margin = GHOST_MARGIN * s;
+                    output.push(if width > 0.0 && height > 0.0 {
+                        Node::Clip {
+                            bounds: Bounds::new(
+                                x - margin,
+                                y - margin,
+                                width + 2.0 * margin,
+                                height + 2.0 * margin,
+                            ),
+                            children: vec![faded],
+                        }
+                    } else {
+                        faded
+                    });
                 }
                 if keepsakes.wanted.contains(&index) {
                     keepsakes.kept.push((
@@ -4607,6 +4678,34 @@ mod tests {
         assert_eq!(scene.scene()?.quads(view).len(), 1);
         scene.apply(&[])?;
         assert!(scene.scene()?.paint_ops(view).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_node_added_to_a_parent_that_was_there_fades_in_and_rises() -> Result<()> {
+        let nodes = |rows: &[&str]| {
+            let mut nodes = vec![json!({"key":"list","kind":"group","layout":{"width":40}})];
+            nodes.extend(rows.iter().map(|key| {
+                json!({"key":key,"parent":"list","kind":"rect","color":[1,1,1,1],
+                       "enter":{"ms":100,"offset":[0,8]},
+                       "layout":{"width":40,"height":20,"shrink":0}})
+            }));
+            nodes
+        };
+        let mut scene = InteractiveScene::new();
+        scene.apply(&nodes(&["a"]))?;
+        assert!(!scene.is_active(), "what the first scene holds is there");
+        scene.apply(&nodes(&["a", "b"]))?;
+        assert_eq!(scene.node_rect("a"), Some([0.0, 0.0, 40.0, 20.0]));
+        assert_eq!(scene.node_rect("b"), Some([0.0, 28.0, 40.0, 20.0]));
+        scene.advance(Seconds::new(0.05)?);
+        // Another scene meanwhile neither restarts nor ends it.
+        scene.apply(&nodes(&["a", "b"]))?;
+        assert!(scene.is_active());
+        let [_, y, ..] = scene.node_rect("b").expect("b is there");
+        assert!(y > 20.0 && y < 28.0, "{y}");
+        scene.advance(Seconds::new(0.06)?);
+        assert!(!scene.is_active());
+        assert_eq!(scene.node_rect("b"), Some([0.0, 20.0, 40.0, 20.0]));
         Ok(())
     }
     #[test]

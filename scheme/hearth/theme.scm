@@ -8,6 +8,7 @@
             theme-revision
             theme-frame-set! theme-frame theme-merge-set! theme-merge
             theme-merge-frame
+            theme-roles-set! theme-icons-set! theme-icon theme-parts-set! theme-part
             theme-watch-set! theme-poll!))
 
 (define core-color-tokens
@@ -36,7 +37,7 @@
 (define default-spacing
   '((extra-small . 4) (small . 8) (medium . 12) (large . 16)
     (large-increased . 20) (extra-large . 28) (extra-large-increased . 32)
-    (extra-extra-large . 48)))
+    (extra-extra-large . 48) (panel . 16)))
 
 (define default-font-size
   '((small . 11) (smaller . 12) (normal . 13) (larger . 15)
@@ -100,6 +101,9 @@
   (set! frame-proc #f)
   (set! merge #f)
   (set! watch-proc #f)
+  (set! roles '())
+  (set! icons-proc #f)
+  (set! parts '())
   (set! revision (+ 1 revision))
   (set! installed? #f))
 
@@ -148,7 +152,58 @@ its own."
     (unless entry (error (string-append "Unknown theme " kind " token") name))
     (cdr entry)))
 
-(define (theme-color name) (theme-linear-color (lookup %colors name "colour")))
+(define (theme-color name)
+  "The linear colour of the token or role NAME."
+  (cond ((assq name %colors) => (lambda (entry) (theme-linear-color (cdr entry))))
+        ((or (assq name roles) (assq name default-roles)) => (lambda (entry) ((cdr entry))))
+        (else (error "Unknown theme colour token" name))))
+
+;;; Roles, icons and parts: what a theme may draw its own way, by name
+
+(define (faint name opacity)
+  (lambda ()
+    (let ((color (theme-color name)))
+      (vector (vector-ref color 0) (vector-ref color 1) (vector-ref color 2) opacity))))
+
+;; Colours that follow from others unless the theme says otherwise, each a procedure returning
+;; a linear one.
+(define default-roles
+  `((edge . ,(faint 'text 0.12))              ; round a button or field
+    (tip-edge . ,(faint 'text 0.2))
+    (rule . ,(faint 'text 0.12))
+    (press-focus . ,(faint 'primary 0.2))     ; under what has the keyboard and no fill of its own
+    (track . ,(lambda () (theme-color 'surface-raised))) ; of a slider, or a switch that is off
+    (track-edge . ,(faint 'text 0.2))
+    (thumb . ,(lambda () (theme-color 'text-muted)))
+    (row . ,(lambda () (theme-color 'surface)))          ; a line of a form
+    (row-edge . ,(faint 'text 0.08))
+    (row-hover . ,(lambda () (theme-color 'surface-raised)))
+    (row-selected . ,(lambda () (theme-color 'primary-soft)))))
+(define roles '())
+(define (theme-roles-set! entries)
+  "Lay ENTRIES, (NAME . PROCEDURE), over the roles there are; each returns a linear colour."
+  (set! roles (overlay roles entries))
+  (set! revision (+ 1 revision)))
+
+;; PROC takes an icon's name and whether it is filled, and returns (TEXT . FONT-FAMILY) or #f.
+(define icons-proc #f)
+(define (theme-icons-set! proc) (set! icons-proc proc) (set! revision (+ 1 revision)))
+(define (theme-icon name filled?) (and icons-proc (icons-proc name filled?)))
+
+(define (default-spinner color still?)
+  `(((kind . "rect") (radius . 999) (color . #(0 0 0 0)) (border . ((width . 2) (color . ,color)))
+     (layout . ((position . "absolute") (left . 0) (top . 0) (right . 0) (bottom . 0))))))
+(define (default-rule color still?)
+  `(((kind . "rect") (color . ,(theme-color 'rule)) (layout . ((height . 1) (grow . 1))))))
+(define default-parts `(("spinner" . ,default-spinner) ("rule" . ,default-rule)))
+(define parts '())
+(define (theme-parts-set! entries)
+  "Lay ENTRIES, (NAME . PROCEDURE), over the parts there are. Each takes a linear colour and
+whether it must stand still, and returns nodes for a centred row in the place it is given."
+  (set! parts (append entries parts))
+  (set! revision (+ 1 revision)))
+(define (theme-part name)
+  (or (assoc-ref parts name) (assoc-ref default-parts name) (error "Unknown theme part" name)))
 (define (theme-spacing name) (lookup spacings name "spacing"))
 (define (theme-font-size name) (lookup font-sizes name "font-size"))
 (define (theme-spacings) spacings)

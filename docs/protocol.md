@@ -83,6 +83,7 @@ invalid. Siblings paint in ascending `order`, preserving array order for ties.
 | `scale` | Drawn size, 0 to 2 about the centre of the node's bounds, children included; default 1. Hit testing ignores it, and it does not reach graphs or groups anchored to one (capability `motion`) |
 | `leave` | Milliseconds the node takes to fade where it was, moving with its parent, once a scene drops it but keeps that parent; default none. It takes no input meanwhile, and a node that returns under its key replaces it (capability `motion`) |
 | `color` | Linear float RGBA, default `[1,1,1,1]` |
+| `enter` | `{"ms","offset":[x,y]}`: a node that a scene adds under a parent that was already there fades in over `ms` while it moves from `offset` to its place; default none (capability `enter`) |
 | `text`, `font_size` | Text content and pixel size, defaults `""` and 16 |
 | `markup`, `format`, `palette` | Source, syntax and colours of a `document` node; see Documents |
 | `font_family`, `font_weight` | Text font, defaults the config root's default family (`DejaVu Sans` without one) and 400. A family is a bundled one or one in the config root's `fonts/` directory; an unknown family falls back to a bundled one, and a weight the family lacks to its nearest. Opaque dark text is drawn up to 200 heavier, at most 700, since linear blending thins it. Producers using either list `font` in `required_capabilities` |
