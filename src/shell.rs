@@ -153,11 +153,11 @@ impl Motion {
         self.closing && !self.moving()
     }
     pub(crate) fn shown(&self) -> f64 {
-        let eased = 1.0 - (1.0 - self.elapsed / self.duration()).powi(3);
+        let t = self.elapsed / self.duration();
         if self.closing {
-            self.from * (1.0 - eased)
+            self.from * (1.0 - t * t * (3.0 - 2.0 * t))
         } else {
-            self.from + (1.0 - self.from) * eased
+            self.from + (1.0 - self.from) * (1.0 - (1.0 - t).powi(3))
         }
     }
 }
