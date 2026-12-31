@@ -1625,7 +1625,8 @@ impl Retained {
             })
         };
         self.presence = Prop::new(0.0)?;
-        self.presence.transition_to(1.0, tween(Easing::EaseInOut)?)?;
+        self.presence
+            .transition_to(1.0, tween(Easing::EaseInOut)?)?;
         for (left, from) in self.slide.iter_mut().zip(enter.offset) {
             *left = Prop::new(f64::from(from))?;
             left.transition_to(0.0, tween(Easing::OutCubic)?)?;
